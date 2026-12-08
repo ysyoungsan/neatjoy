@@ -1,6 +1,8 @@
-from marshmallow import Schema, fields
+from pydantic import BaseModel, ConfigDict
 
 
-class HealthSchema(Schema):
-    status = fields.Str(required=True)
-    service = fields.Str(required=True)
+class HealthSchema(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    status: str
+    service: str
