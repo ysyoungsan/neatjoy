@@ -1,64 +1,43 @@
-# NeatJoy API
+# NeatJoy Worker
 
-`GET /health` checks that the Flask API is running. The endpoint works as a standalone service.
+The Worker runs one deterministic CrewAI startup Flow and exits. This check can run without a database or OpenAI credentials.
 
 ## Run locally
 
-Use Python 3.15 to match the [Docker image](Dockerfile). Python 3.13 also works for the current API. Run the commands from the repository root.
+Use Python 3.13 to match the [Docker image](Dockerfile). Run these commands from the repository root.
 
 ### Windows PowerShell
 
 ```powershell
-cd services/api
+cd services/worker
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m flask --app src.app:app --no-debug run --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m src.app
 ```
 
 ### macOS or Linux
 
 ```sh
-cd services/api
-python3 -m venv .venv
+cd services/worker
+python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m flask --app src.app:app --no-debug run --host 127.0.0.1 --port 8000
-```
-
-## Run in Docker
-
-With Docker running, build and start the container from the repository root. All workflows use port 8000, so run one at a time.
-
-```sh
-docker build --pull --tag neatjoy-api:local services/api
-docker run --rm --publish 127.0.0.1:8000:8000 neatjoy-api:local
+.venv/bin/python -m src.app
 ```
 
 ## Run with Docker Compose
 
-From the repository root, use the [local Compose file](../../infra/local/docker-compose.yml) to build and start the `api` service in the background.
+With Docker running, build and run the `worker` service from the repository root using the [local Compose file](../../infra/local/docker-compose.yml). Compose removes the container after the run.
 
 ```sh
-docker compose -f infra/local/docker-compose.yml up --build --detach api
+docker compose -f infra/local/docker-compose.yml run --build --rm worker
 ```
 
-## Verify `/health`
+## Verify the result
 
-Once the API is running, make the request with `curl` (`curl.exe` in Windows PowerShell). Use a second terminal if the server is running in the foreground.
+A successful run prints the following message and exits with code `0`.
 
-```sh
-curl -i http://127.0.0.1:8000/health
+```text
+Worker startup flow completed successfully.
 ```
 
-The response should be HTTP `200 OK` with the following JSON body.
-
-```json
-{"service":"API Service","status":"ok"}
-```
-
-## Stop the API
-
-Press Ctrl+C in the server terminal to stop the local Flask server or standalone Docker container. To stop the Compose `api` service, run this from the repository root.
-
-```sh
-docker compose -f infra/local/docker-compose.yml stop api
-```
+Immediately after the Worker command returns, enter `$LASTEXITCODE` in PowerShell or `echo $?` in a macOS or Linux shell to see the exit code.
