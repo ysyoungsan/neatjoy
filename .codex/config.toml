@@ -1,0 +1,40 @@
+# Project-level development-assistant configuration for Confoli.
+# Coding-model selection is inherited from the user's Codex configuration.
+# The application's local Ollama endpoint and models belong in runtime settings.
+# Project settings load when this checkout is trusted.
+# Preserve the existing approval, sandbox, search, and optional MCP preferences.
+
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "cached"
+
+[windows]
+sandbox = "elevated"
+
+# Optional documentation helper; official framework docs remain the fallback.
+# Use documentation queries, not private user collection content.
+[mcp_servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+startup_timeout_sec = 20
+tool_timeout_sec = 60
+enabled = true
+required = false
+
+# Optional development browser helper; repeatable Playwright tests remain separate.
+# It does not add a capture extension or sharing feature to Confoli.
+[mcp_servers.playwright]
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
+startup_timeout_sec = 30
+tool_timeout_sec = 180
+enabled = true
+required = false
+
+# Optional public-repository orientation helper.
+[mcp_servers.deepwiki]
+url = "https://mcp.deepwiki.com/mcp"
+startup_timeout_sec = 20
+tool_timeout_sec = 60
+enabled = true
+required = false

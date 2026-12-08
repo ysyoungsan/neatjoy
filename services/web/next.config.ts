@@ -1,0 +1,18 @@
+import type { NextConfig } from "next";
+
+import { createSecurityHeaders } from "./lib/security/headers";
+
+const nextConfig: NextConfig = {
+  agentRules: false,
+  poweredByHeader: false,
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: createSecurityHeaders(process.env.NODE_ENV),
+      },
+    ];
+  },
+};
+
+export default nextConfig;

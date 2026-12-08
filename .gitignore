@@ -1,0 +1,38 @@
+# Local recovery copies of documents replaced during review.
+.review-backups/
+
+# Secrets and machine-specific environment values.
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Generated application and Python files, once implementation begins.
+node_modules/
+.next/
+dist/
+build/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+coverage/
+htmlcov/
+.coverage
+test-results/
+playwright-report/
+.playwright-mcp/
+
+# Runtime data belongs in Docker volumes, not the repository.
+.runtime/
+/infra/local-supabase/supabase/.temp/
+/infra/local-supabase/supabase/.branches/
+*.log
+
+# Editable Python installs and test/build tools.
+*.egg-info/
+.wheels/
