@@ -10,3 +10,6 @@ services:
   worker:
     build:
       context: ../../services/worker
+    env_file:
+      - path: ../../services/worker/.env
+        required: false
