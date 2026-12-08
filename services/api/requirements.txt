@@ -1,0 +1,2 @@
+flask==3.0.3
+flask-smorest==0.44.0
