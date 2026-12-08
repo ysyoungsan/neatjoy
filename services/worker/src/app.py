@@ -1,0 +1,27 @@
+import os
+
+from flask import Flask
+
+from src.config import Config
+from src.resources.health import blp as HealthBlueprint
+
+
+def create_app() -> Flask:
+    app = Flask(__name__)
+    app.config.from_object(Config)
+
+    app.register_blueprint(HealthBlueprint)
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    debug = os.getenv("FLASK_DEBUG", "0") == "1"
+    app.run(
+        host="127.0.0.1" if debug else "0.0.0.0",
+        port=8000,
+        debug=debug,
+    )
