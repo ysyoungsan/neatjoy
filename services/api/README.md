@@ -4,7 +4,7 @@
 
 ## Run locally
 
-Use Python 3.15 to match the [Docker image](Dockerfile). Python 3.13 also works for the current API. Run the commands from the repository root.
+Use Python 3.13 to match the [Docker image](Dockerfile). Run the commands from the repository root.
 
 ### Windows PowerShell
 
