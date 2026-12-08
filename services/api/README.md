@@ -26,16 +26,24 @@ python3 -m venv .venv
 
 ## Run in Docker
 
-With Docker running, build and start the container from the repository root. Both workflows use port 8000, so stop the local server before starting the container.
+With Docker running, build and start the container from the repository root. All workflows use port 8000, so run one at a time.
 
 ```sh
 docker build --pull --tag neatjoy-api:local services/api
 docker run --rm --publish 127.0.0.1:8000:8000 neatjoy-api:local
 ```
 
+## Run with Docker Compose
+
+From the repository root, use the [local Compose file](../../infra/local/docker-compose.yml) to build and start the `api` service in the background.
+
+```sh
+docker compose -f infra/local/docker-compose.yml up --build --detach api
+```
+
 ## Verify `/health`
 
-In a second terminal, make the request with `curl` (`curl.exe` in Windows PowerShell).
+Once the API is running, make the request with `curl` (`curl.exe` in Windows PowerShell). Use a second terminal if the server is running in the foreground.
 
 ```sh
 curl -i http://127.0.0.1:8000/health
@@ -47,4 +55,10 @@ The response should be HTTP `200 OK` with the following JSON body.
 {"service":"API Service","status":"ok"}
 ```
 
-Press Ctrl+C in the server terminal to stop the local server or container.
+## Stop the API
+
+Press Ctrl+C in the server terminal to stop the local Flask server or standalone Docker container. To stop the Compose `api` service, run this from the repository root.
+
+```sh
+docker compose -f infra/local/docker-compose.yml stop api
+```
