@@ -7,20 +7,15 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "packages"))
 
-from db_core import db  # shared SQLAlchemy instance
-import platform_db.models  # loads all platform models
+from backend_core.models import Base
 
 config = context.config
 if config.config_file_name:
     fileConfig(config.config_file_name)
 
-print("ALEMBIC DATABASE_URL =", os.getenv("DATABASE_URL"))
-print("ALEMBIC ini sqlalchemy.url =", config.get_main_option("sqlalchemy.url"))
-
-target_metadata = db.metadata
+target_metadata = Base.metadata
 
 
 def get_url() -> str:
