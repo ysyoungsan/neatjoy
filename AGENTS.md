@@ -12,7 +12,7 @@
 - `services/api/` is the Flask HTTP API and webhook entry point. Keep handlers thin and enforce customer and owner permissions in backend operations.
 - `services/worker/` is the independently running Python Worker. It claims durable work and runs CrewAI TicketFlow and JobFlow.
 - `packages/backend_core/` is the shared Python package for business operations, Pydantic contracts, and SQLAlchemy 2 data access with psycopg 3. Flask and the Worker share these operations. Alembic uses the same ORM metadata.
-- `migrations/database/` owns the Alembic history for NeatJoy application objects. `infra/local/` holds the local development setup. Docker Compose runs the application services alongside a separate local Supabase CLI stack. Railway is the intended host for the API and Worker, with Supabase Cloud PostgreSQL external to the application deployment.
+- `migrations/database/` owns the Alembic history for NeatJoy application objects. `infra/local/` holds the local Docker Compose setup for the application services and Supabase. Publish local Supabase ports on loopback. Railway is the intended host for the API and Worker, with Supabase Cloud PostgreSQL external to the application deployment.
 - `.agents/` and `.codex/` hold development tooling. Apply relevant local skills and check their project-specific guidance against the NeatJoy spec and actual manifests.
 
 ## Application boundaries

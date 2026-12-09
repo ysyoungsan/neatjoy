@@ -1,0 +1,28 @@
+_format_version: "2.1"
+
+services:
+  - name: storage
+    url: http://supabase-storage:5000/
+    routes:
+      - name: storage
+        paths: [/storage/v1/]
+        strip_path: true
+    plugins:
+      - name: cors
+      - name: request-transformer
+        config:
+          add:
+            headers: ["X-Forwarded-Prefix: /storage/v1"]
+      - name: response-transformer
+        config:
+          add:
+            headers: ["Content-Security-Policy: default-src 'none'; sandbox"]
+
+  - name: auth
+    url: http://supabase-auth:9999/
+    routes:
+      - name: auth
+        paths: [/auth/v1/]
+        strip_path: true
+    plugins:
+      - name: cors

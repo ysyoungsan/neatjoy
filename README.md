@@ -13,7 +13,7 @@ See the [product and technical specification](docs/spec.md) for MVP scope, archi
 | `services/worker/` | Independent Python Worker for durable CrewAI workflows |
 | `packages/backend_core/` | Shared Python business operations, contracts, and database access |
 | `migrations/database/` | Alembic history for the application schema |
-| `infra/local/` | Local development infrastructure |
+| `infra/local/` | [Local Docker Compose setup for NeatJoy and Supabase](infra/local/README.md) |
 | `docs/` | Product and technical documentation |
 
-The repository is at the scaffold stage. Local setup commands will be documented here as the services become runnable. See the [repository instructions](AGENTS.md) for development and verification conventions.
+The application is at the scaffold stage. See the [local setup guide](infra/local/README.md) to run and verify PostgreSQL, Storage, and Studio. See the [repository instructions](AGENTS.md) for development and verification conventions.

@@ -1,5 +1,7 @@
 name: neatjoy-local
 
+x-supabase-public-url: &supabase-public-url http://127.0.0.1:55321
+
 services:
   api:
     build:
@@ -13,3 +15,163 @@ services:
     env_file:
       - path: ../../services/worker/.env
         required: false
+
+  supabase-db:
+    image: public.ecr.aws/supabase/postgres:17.12.0.006
+    ports:
+      - "127.0.0.1:55322:5432"
+    environment:
+      POSTGRES_PASSWORD: ${LOCAL_SUPABASE_DB_PASSWORD:?Run python init-supabase-env.py from infra/local}
+    volumes:
+      - supabase-db-data:/var/lib/postgresql/data
+      - supabase-db-config:/etc/postgresql-custom
+      - ./supabase/service-roles.sql:/docker-entrypoint-initdb.d/init-scripts/99-neatjoy-service-roles.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  supabase-auth:
+    image: public.ecr.aws/supabase/gotrue:v2.199.0
+    depends_on:
+      supabase-db:
+        condition: service_healthy
+      supabase-mail:
+        condition: service_started
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: http://127.0.0.1:55321/auth/v1
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${LOCAL_SUPABASE_DB_PASSWORD}@supabase-db:5432/postgres
+      GOTRUE_SITE_URL: http://127.0.0.1:3000
+      GOTRUE_JWT_SECRET: ${LOCAL_SUPABASE_JWT_SECRET:?Run python init-supabase-env.py from infra/local}
+      GOTRUE_JWT_ISSUER: http://127.0.0.1:55321/auth/v1
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_SMTP_HOST: supabase-mail
+      GOTRUE_SMTP_PORT: 1025
+      GOTRUE_SMTP_ADMIN_EMAIL: dev@neatjoy.test
+      GOTRUE_SMTP_SENDER_NAME: NeatJoy local
+      GOTRUE_MAILER_URLPATHS_INVITE: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_CONFIRMATION: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_RECOVERY: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://localhost:9999/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  supabase-mail:
+    image: public.ecr.aws/supabase/mailpit:v1.31.3
+    ports:
+      - "127.0.0.1:55324:8025"
+
+  supabase-storage:
+    image: public.ecr.aws/supabase/storage-api:v1.103.0
+    depends_on:
+      supabase-db:
+        condition: service_healthy
+    environment:
+      ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY:?Run python init-supabase-env.py from infra/local}
+      SERVICE_KEY: ${LOCAL_SUPABASE_SERVICE_ROLE_KEY:?Run python init-supabase-env.py from infra/local}
+      AUTH_JWT_SECRET: ${LOCAL_SUPABASE_JWT_SECRET}
+      DATABASE_URL: postgres://supabase_storage_admin:${LOCAL_SUPABASE_DB_PASSWORD}@supabase-db:5432/postgres
+      STORAGE_PUBLIC_URL: *supabase-public-url
+      REQUEST_ALLOW_X_FORWARDED_PATH: "true"
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      GLOBAL_S3_BUCKET: neatjoy-local
+      TENANT_ID: neatjoy-local
+      REGION: local
+      FILE_SIZE_LIMIT: 52428800
+      ENABLE_IMAGE_TRANSFORMATION: "false"
+    volumes:
+      - supabase-storage-data:/var/lib/storage
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:5000/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  supabase-gateway:
+    image: public.ecr.aws/supabase/kong:2.8.1
+    depends_on:
+      supabase-storage:
+        condition: service_healthy
+      supabase-auth:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:55321:8000"
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /etc/kong/neatjoy.yml
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: "off"
+    volumes:
+      - ./supabase/gateway.yml:/etc/kong/neatjoy.yml:ro
+    healthcheck:
+      test: [CMD, kong, health]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  supabase-meta:
+    image: public.ecr.aws/supabase/postgres-meta:v1.1.0
+    depends_on:
+      supabase-db:
+        condition: service_healthy
+    environment:
+      PG_META_DB_HOST: supabase-db
+      PG_META_DB_PORT: 5432
+      PG_META_DB_NAME: postgres
+      PG_META_DB_USER: postgres
+      PG_META_DB_PASSWORD: ${LOCAL_SUPABASE_DB_PASSWORD}
+      CRYPTO_KEY: ${LOCAL_SUPABASE_META_CRYPTO_KEY:?Run python init-supabase-env.py from infra/local}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://localhost:8080/health').then(r => { if (!r.ok) process.exitCode = 1 })"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  supabase-studio:
+    image: public.ecr.aws/supabase/studio:2026.11.30-sha-2135b29
+    depends_on:
+      supabase-meta:
+        condition: service_healthy
+      supabase-gateway:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:55323:3000"
+    environment:
+      HOSTNAME: 0.0.0.0
+      STUDIO_PG_META_URL: http://supabase-meta:8080
+      POSTGRES_HOST: supabase-db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: postgres
+      POSTGRES_USER_READ_WRITE: postgres
+      POSTGRES_PASSWORD: ${LOCAL_SUPABASE_DB_PASSWORD}
+      PG_META_CRYPTO_KEY: ${LOCAL_SUPABASE_META_CRYPTO_KEY}
+      DEFAULT_ORGANIZATION_NAME: NeatJoy
+      DEFAULT_PROJECT_NAME: NeatJoy Local
+      SUPABASE_URL: http://supabase-gateway:8000
+      SUPABASE_PUBLIC_URL: *supabase-public-url
+      SUPABASE_ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY}
+      SUPABASE_SERVICE_KEY: ${LOCAL_SUPABASE_SERVICE_ROLE_KEY}
+      AUTH_JWT_SECRET: ${LOCAL_SUPABASE_JWT_SECRET}
+      ENABLED_FEATURES_LOGS_ALL: "false"
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://localhost:3000/api/platform/profile').then(r => { if (!r.ok) process.exitCode = 1 })"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  supabase-db-data:
+  supabase-db-config:
+  supabase-storage-data:
