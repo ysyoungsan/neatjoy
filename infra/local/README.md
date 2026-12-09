@@ -12,7 +12,7 @@ python init-supabase-env.py
 docker compose up -d --wait supabase-studio supabase-mail
 ```
 
-The Python script creates the ignored `infra/local/.env` file with local database and Supabase credentials. It preserves credentials if you run it again. Compose starts the dependencies and pulls the pinned images on the first run.
+The Python script creates the ignored `infra/local/.env` file with local database and Supabase credentials. On an existing setup, rerun it to add any missing credentials. The script preserves existing passwords and keys. Compose starts the dependencies and pulls the pinned images on the first run.
 
 | Service | Local address |
 | --- | --- |
@@ -31,6 +31,21 @@ docker compose exec -T supabase-db psql -U postgres -d postgres -c "SELECT curre
 ```
 
 Open Studio and select **Storage**. Create a temporary private bucket, upload and download a sample file, then delete the file and bucket. The published port mappings in `docker compose ps` should start with `127.0.0.1`.
+
+## Verify the application database connections
+
+Run these commands from `infra/local`.
+
+```sh
+docker compose up -d --build --wait api
+curl --fail --include http://127.0.0.1:8000/ready
+docker compose run --build --rm worker
+docker compose run --build --rm alembic current
+```
+
+Use `curl.exe` in Windows PowerShell. Flask returns HTTP 200 when PostgreSQL answers its readiness query. The Worker runs its startup database check and exits successfully. Alembic connects and checks the active revision. A fresh database prints no revision until the first application migration is applied.
+
+Compose passes `DATABASE_URL` to each service and uses `supabase-db:5432` on the Docker network. Flask and the Worker connect as `neatjoy_app` using `LOCAL_SUPABASE_APP_PASSWORD`. Alembic connects as `neatjoy_migrator` using `LOCAL_SUPABASE_MIGRATOR_PASSWORD` and runs explicitly when targeted. When running a Python service or Alembic directly on the host, set `DATABASE_URL` with the `postgresql+psycopg` dialect, the corresponding role and password from the local `.env`, and the host address `127.0.0.1:55322`.
 
 ## Stop the project
 

@@ -1,23 +1,69 @@
 name: neatjoy-local
 
 x-supabase-public-url: &supabase-public-url http://127.0.0.1:55321
+x-supabase-postgres-image: &supabase-postgres-image public.ecr.aws/supabase/postgres:17.12.0.006
+x-app-database-url: &app-database-url postgresql+psycopg://neatjoy_app:${LOCAL_SUPABASE_APP_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
 
 services:
   api:
     build:
-      context: ../../services/api
+      context: ../..
+      dockerfile: services/api/Dockerfile
+    depends_on:
+      supabase-db-roles:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: *app-database-url
     ports:
       - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=6).close()"]
+      interval: 5s
+      timeout: 8s
+      retries: 10
 
   worker:
     build:
-      context: ../../services/worker
+      context: ../..
+      dockerfile: services/worker/Dockerfile
+    depends_on:
+      supabase-db-roles:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: *app-database-url
     env_file:
       - path: ../../services/worker/.env
         required: false
 
+  alembic:
+    profiles: [tools]
+    build:
+      context: ../..
+      dockerfile: migrations/database/Dockerfile
+    depends_on:
+      supabase-db-roles:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+psycopg://neatjoy_migrator:${LOCAL_SUPABASE_MIGRATOR_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
+
+  supabase-db-roles:
+    image: *supabase-postgres-image
+    depends_on:
+      supabase-db:
+        condition: service_healthy
+    entrypoint: [psql, -X, --no-password, --quiet, --set, ON_ERROR_STOP=1, --file, /neatjoy/roles.sql]
+    environment:
+      PGHOST: supabase-db
+      PGDATABASE: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${LOCAL_SUPABASE_DB_PASSWORD}
+      LOCAL_SUPABASE_APP_PASSWORD: ${LOCAL_SUPABASE_APP_PASSWORD}
+      LOCAL_SUPABASE_MIGRATOR_PASSWORD: ${LOCAL_SUPABASE_MIGRATOR_PASSWORD}
+    volumes:
+      - ./supabase/neatjoy-roles.sql:/neatjoy/roles.sql:ro
+
   supabase-db:
-    image: public.ecr.aws/supabase/postgres:17.12.0.006
+    image: *supabase-postgres-image
     ports:
       - "127.0.0.1:55322:5432"
     environment:

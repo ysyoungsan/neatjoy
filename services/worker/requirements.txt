@@ -1,3 +1,4 @@
+-r ../../packages/backend_core/requirements.txt
 crewai==1.15.50
 openai==2.54.0
 pydantic==2.12.5

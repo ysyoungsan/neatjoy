@@ -1,11 +1,14 @@
 FROM python:3.13-slim
 
-WORKDIR /app
+WORKDIR /app/services/api
+ENV PYTHONPATH=/app/packages
 
-COPY requirements.txt ./
+COPY packages/backend_core/requirements.txt /app/packages/backend_core/requirements.txt
+COPY services/api/requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
 
-COPY src/ ./src/
+COPY packages/backend_core/ /app/packages/backend_core/
+COPY services/api/src/ ./src/
 
 EXPOSE 8000
 

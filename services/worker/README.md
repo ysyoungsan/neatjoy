@@ -1,10 +1,10 @@
 # NeatJoy Worker
 
-The Worker runs one deterministic CrewAI startup Flow and exits. This check can run without a database or OpenAI credentials.
+The Worker runs one deterministic CrewAI startup Flow. It checks its PostgreSQL connection and exits. The check needs a database connection and runs without OpenAI credentials.
 
 ## Run locally
 
-Use Python 3.13 to match the [Docker image](Dockerfile). Run these commands from the repository root.
+Use Python 3.13 to match the [Docker image](Dockerfile). Start the [local database](../../infra/local/README.md) and set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file. Run these commands from the repository root.
 
 ### Windows PowerShell
 
@@ -12,6 +12,7 @@ Use Python 3.13 to match the [Docker image](Dockerfile). Run these commands from
 cd services/worker
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:PYTHONPATH = (Resolve-Path ../../packages).Path
 .\.venv\Scripts\python.exe -m src.app
 ```
 
@@ -21,12 +22,12 @@ python -m venv .venv
 cd services/worker
 python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m src.app
+PYTHONPATH=../../packages .venv/bin/python -m src.app
 ```
 
 ## Run with Docker Compose
 
-With Docker running, build and run the `worker` service from the repository root using the [local Compose file](../../infra/local/docker-compose.yml). Compose removes the container after the run.
+With Docker running and the [local credentials](../../infra/local/README.md) configured, build and run the `worker` service from the repository root. Compose supplies `DATABASE_URL` and removes the Worker container after the run.
 
 ```sh
 docker compose -f infra/local/docker-compose.yml run --build --rm worker
@@ -37,7 +38,7 @@ docker compose -f infra/local/docker-compose.yml run --build --rm worker
 A successful run prints the following message and exits with code `0`.
 
 ```text
-Worker startup flow completed successfully.
+Worker startup flow completed successfully. PostgreSQL connection verified.
 ```
 
-Immediately after the Worker command returns, enter `$LASTEXITCODE` in PowerShell or `echo $?` in a macOS or Linux shell to see the exit code.
+If the database check fails, the Worker exits with code `1`. Immediately after the Worker command returns, enter `$LASTEXITCODE` in PowerShell or `echo $?` in a macOS or Linux shell to see the exit code.
