@@ -1,7 +1,7 @@
 # NeatJoy Cleaning — Product & Technical Specification
 
-**Document version:** 0.6  
-**Date:** 8 December 2026  
+**Document version:** 0.7\
+**Date:** 10 December 2026\
 **Status:** Consolidated design baseline and proposed MVP scope; not a final database migration or production implementation.  
 **Website:** `neatjoycleaning.com.au`
 
@@ -28,6 +28,7 @@ This specification is the common reference for website, database, backend, Worke
 3. Earlier NeatJoy / Basin & Beam business-planning discussions — business scope, service packages and automation goals. Basin & Beam was a temporary name and must not be used as the current brand.
 4. Technology-stack table supplied by the owner (8 December 2026) — adds the development, validation, database-access, migration and testing choices in section 4.1. The supplied table is from Confoli; NeatJoy-specific boundaries are adapted below. Confoli-specific collection, retrieval, inference-selection and account-spending rules do not automatically apply to NeatJoy.
 5. Subsequent conversational AI discussions (8 December 2026) — select ElevenAgents in Custom mode for future text and voice conversations, with OpenAI as the intended conversational LLM provider and NeatJoy-controlled knowledge retrieval when needed.
+6. MyCleaning decision (10 December 2026) — adds the customer portal and sign-in requirements described in section 10.
 
 The later v1.2 PDF itself was not accessible for direct inspection in this channel. Its relationship decisions are incorporated from the retrieved discussion summaries. Exact final columns and any relationship details not established by those summaries remain provisional. If the original newer ER diagram is available, reconcile it before freezing the physical schema.
 
@@ -51,6 +52,7 @@ The later v1.2 PDF itself was not accessible for direct inspection in this chann
 | MVP-12 | Durable workflow execution | Ticket, State, Job, Workflow, JobAttempt, StepRun and JobOutput work together. Recover from interruption without repeating completed side effects. |
 | MVP-13 | Owner dashboard | View calendar, upcoming/recurring visits, customer details, quotes, payments, outstanding actions, execution history and service completion. Provide basic revenue, duration and rebooking summaries. |
 | MVP-14 | Security and operational readiness | Protect customer data and photos, verify external events, enforce access rules, maintain backups and logs, and complete the launch checks in section 12. |
+| MVP-15 | MyCleaning | Give customers a passwordless email sign-in linked to `Customer.id`. Show their quotes, upcoming appointments, recurring services, payment status and receipts. Let them manage their services from the portal. |
 
 **MVP boundary:** website-first customer interaction, one cleaner, one operating business and a small set of supported workflows. AI assistance can be introduced safely behind owner review; an advanced photo-assessment agent, voice agent and fully autonomous exception resolution are not launch blockers. Recurring appointments are essential to the proposed MVP, but their scheduler details must be agreed and tested before recurring bookings are enabled.
 
@@ -106,7 +108,7 @@ The table below combines the NeatJoy architecture we have already agreed with th
 
 | Layer | Selected or intended choice | Implementation boundary |
 | --- | --- | --- |
-| Web | Next.js, React, TypeScript strict mode, Tailwind CSS, shadcn/ui | Build the responsive customer website, booking and service-management screens, and owner dashboard. Inspect the installed Tailwind version and generated components; use compatible framework conventions. Keep business rules and privileged database operations in the backend. |
+| Web | Next.js, React, TypeScript strict mode, Tailwind CSS, shadcn/ui | Build the responsive customer website, booking screens, MyCleaning portal and owner dashboard. Inspect the installed Tailwind version and generated components; use compatible framework conventions. Keep business rules and privileged database operations in the backend. |
 | Contracts | Zod in TypeScript; Pydantic in Python | Maintain one documented wire contract across the web, Flask and future clients. Validate requests, responses and decoded AI/provider data. Check coercion, unknown fields, omitted versus null updates, safe errors, customer/property ownership, money and schedule invariants. Schema validity alone does not prove that a quote, assessment, payment or booking is correct. |
 | Backend | Flask API and shared Python application services | Keep HTTP handlers thin; authenticate and authorise customer/owner actions; save the original request and durable processing intent before acknowledging acceptance. Use the same business operations for website requests, the Worker, recurring generation and future chat/voice channels. Restart recovery must not rely on a web-process thread. |
 | Event handlers | Flask endpoints, webhooks and internal handlers | Validate and record approvals, InputRequest responses, payment callbacks and other business events; make waiting work discoverable without creating duplicate operations. A webhook is one kind of event handler. |
@@ -241,6 +243,8 @@ This is the latest consolidated logical entity set. Column names below are propo
 | 22 | RecurringServiceRevision | Effective-dated agreed schedule, scope and price | `recurring_service_id`, creator Ticket reference, accepted `quote_id`, `revision_no`, proposed `effective_from`, `effective_to`, schedule configuration, scope/price references and revision status |
 
 The 22-entity design is a logical baseline, not a requirement to populate every table at launch. Do not add a `Refund`, `RecurringServicePause`, `Schedule`, `ScheduleOccurrence`, `WorkflowStep` or other table without reviewing the need. Small supporting persistence for media, provider-event deduplication, notification delivery or auditing may be necessary; exact storage strategy is an open technical decision, not an agreed addition to the 22 entities.
+
+**MyCleaning identity (agreed).** Link the verified passwordless email sign-in to `Customer.id`, which remains the stable identifier for the customer. The MVP schema excludes a separate `Account` table. The storage details for sign-in and sessions depend on the authentication implementation.
 
 ### 5.1 Relationships
 
@@ -589,12 +593,15 @@ These are interface ideas, not final REST paths or SQL function signatures. Read
 
 - Home, services/pricing, service area, FAQ, contact and published policies.
 - Request form: one-off or recurring; property, bathrooms, type, condition, optional photos, preferred dates/times, frequency and contact details.
-- Quote review: exact scope, price, expiry, exclusions; accept, decline or request a change. Show when an owner decision or more information is needed.
-- Appointment review: confirmed versus held/pending; scheduled date/time, payment and clear next action.
-- Manage service: request rescheduling, cancellation, recurring schedule changes, pause/resume, provide requested information, lodge complaint or refund request. Distinguish “only this appointment” from “this and future appointments.”
-- Completion and feedback: confirmation, receipt, service feedback and invitation to arrange repeat service.
 
-Whether customers must register, use verified secure links or have an account portal is open; any chosen approach must protect private booking information and authorise changes.
+#### MyCleaning (agreed MVP)
+
+Customers sign in by verifying control of their email address without a password. Successful verification establishes a session linked to the correct `Customer.id`. Flask uses that ID to authorise each request to view or change a record, including when multiple customers share a property. Owner access requires separate role authorisation.
+
+- Quote review: exact scope, price, expiry, exclusions; accept, decline or request a change. Show when an owner decision or more information is needed.
+- Review upcoming visits, appointment times, held and confirmed bookings, payment status, receipts and next actions.
+- Manage service: request rescheduling, cancellation, recurring schedule changes, pause/resume, provide requested information, lodge complaint or refund request. Distinguish “only this appointment” from “this and future appointments.”
+- View completion confirmation, leave feedback and receive an invitation to arrange repeat service.
 
 ### Owner-facing MVP
 
@@ -612,7 +619,8 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | --- | --- |
 | API contracts | Zod/Pydantic accept the same valid wire data and reject malformed inputs, unauthorised references, unsafe coercion and ambiguous omitted/null updates. |
 | Database and migrations | Apply reviewed Alembic migrations to a clean local database and an upgrade fixture; verify ORM mappings, database constraints and access policies. Confirm migration history excludes Supabase-managed schemas. |
-| Web journeys | Playwright covers customer quote acceptance, one-off/recurring booking management and owner exception handling without using live payments or customer data. |
+| Web journeys | Playwright covers passwordless sign-in to MyCleaning, customer quote acceptance, one-off/recurring booking management and owner exception handling without using live payments or customer data. |
+| MyCleaning sign-in | Successful email verification starts a session for the correct `Customer.id`. Repeat sign-in reaches the same customer record. Failed or expired verification leaves private records inaccessible. |
 | First booking | One Ticket, one State, ordered Jobs, accepted quote, confirmed appointment and correct payment outcome. |
 | Approval wait/resume | Worker yields; restart loads same State; reuses AP1/OUT3; does not send a second approval. |
 | Rejection | Step records outcome `rejected`; no appointment Job starts. |
@@ -628,7 +636,7 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | Pause/resume/cancel series | No generation during prohibited periods; resume/cancel respects agreed effective boundary; no unintended catch-up or charges. |
 | Calendar edges | Fortnightly/monthly schedules, missing month day and daylight-saving transitions follow approved local calendar rules. |
 | Refund, complaint, feedback | Record request/decision, authorised resolution and verified payment outcome; preserve original payment and appointment history. |
-| Security | Customers cannot read/modify other customers' records or private photos; webhook signatures/authorisation and privileged APIs tested. |
+| Security | Verify that Flask rejects attempts to read or modify another customer's records or private photos, including when both customers share a property. Test webhook signatures, authorisation and privileged APIs. |
 | CrewAI integration | Nested TicketFlow/JobFlow, repeated routing, fresh Flow resume, deterministic handlers and database commits work with the selected version. |
 
 ## 12. Launch requirements and non-functional safeguards
@@ -655,7 +663,8 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | Recurring revisions | Statuses and effective-date constraints, future revision activation, amendments to generated appointments, price/scope/schedule agreement. |
 | Recurring lifecycle | Pause history storage, already-generated appointments during pause/cancel, resume anchor, monthly/DST rules, missed occurrences and payments. |
 | Physical service and notifications | How service completion, reminders, receipts, review requests and recurring visits map onto Ticket plans/Jobs. Media and communication delivery storage details. |
-| Website and integrations | Customer authentication, exact wire schemas and API endpoints, email provider, payment provider confirmation, Railway deployment topology, private storage and n8n boundaries. |
+| MyCleaning sign-in implementation | Choose the authentication provider and email verification mechanism (link or code). Define session expiry, initial linking to existing customer records, and email changes and recovery. |
+| Website and integrations | Exact wire schemas and API endpoints, email provider, payment provider confirmation, Railway deployment topology, private storage and n8n boundaries. |
 | Development stack | Confirm compatible dependency versions and lockfiles, Supabase connection mode and pool/TLS settings, Alembic migration ownership and deployment procedure, and isolated local/test environments. |
 | AI and expansion | Choose and test separate OpenAI conversational and Worker models; ElevenLabs STT, TTS and voice in Custom mode; usage/cost controls; authorised Flask tool contracts; telephony and recording/privacy rules; and the future NeatJoy-controlled full-text/pgvector knowledge retrieval and embedding configuration. Confirm native mobile scope only if expansion is approved. |
 | CrewAI prototype | Pin a version and prove the proposed reusable interpreter, nested Flows, approval/payment waits and safe recovery. |
@@ -664,8 +673,8 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 
 1. **Foundation:** settle initial Job planning and the latest ERD; establish Docker Compose/local Supabase development, Next.js/TypeScript, Flask, shared SQLAlchemy/psycopg repositories, Alembic migrations, Zod/Pydantic contracts and repeatable tests. Define authorised backend operations and minimal website/owner interface.
 2. **Execution prototype:** implement the single State row, Workflow interpreter, context loading, execution records, conditional outcome routing, claims and safe pause/resume. Pass the CrewAI tests.
-3. **One-off booking:** deliver the normal request → quote → acceptance → appointment → payment path, completion screen, owner exception handling, notifications and reliable recovery.
-4. **Recurring MVP:** finalise generation/revision/lifecycle rules; implement setup, automatic generation, duplicate prevention, single-visit and future changes, cancellation and pause/resume. Test calendar and payment behaviour before enabling it publicly.
+3. **One-off booking:** deliver the normal request → quote → acceptance → appointment → payment path, completion screen, owner exception handling, notifications and reliable recovery. Deliver passwordless email sign-in and the one-off booking views and actions in MyCleaning.
+4. **Recurring MVP:** finalise generation/revision/lifecycle rules; implement setup, automatic generation, duplicate prevention, single-visit and future changes, cancellation and pause/resume. Add recurring-service views and actions to MyCleaning. Test calendar and payment behaviour before enabling recurring bookings publicly.
 5. **Launch readiness:** validate cancellation/refund/complaint cases, security, backup/recovery, operational policies and real service delivery. Verify reviewed migrations, Railway service deployment, connection limits, secrets, verified webhook configuration and the Vitest/pytest/Playwright checks. Release only the tested features.
 6. **Expansion:** introduce ElevenAgents Custom mode for AI chat/voice, shared NeatJoy-controlled knowledge retrieval when needed, advanced image assessment and optimisations based on customer demand and operational results; then broader cleaning services and possible commercial software.
 

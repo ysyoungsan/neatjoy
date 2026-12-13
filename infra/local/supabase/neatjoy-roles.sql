@@ -20,6 +20,7 @@ ALTER ROLE neatjoy_app PASSWORD :'app_password';
 ALTER ROLE neatjoy_migrator PASSWORD :'migrator_password';
 
 GRANT CONNECT ON DATABASE postgres TO neatjoy_app, neatjoy_migrator;
+GRANT CREATE ON DATABASE postgres TO neatjoy_migrator;
 GRANT USAGE ON SCHEMA public TO neatjoy_app;
 GRANT USAGE, CREATE ON SCHEMA public TO neatjoy_migrator;
 
