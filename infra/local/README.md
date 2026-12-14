@@ -47,6 +47,12 @@ Use `curl.exe` in Windows PowerShell. Flask returns HTTP 200 when PostgreSQL ans
 
 Compose passes `DATABASE_URL` to each service and uses `supabase-db:5432` on the Docker network. Flask and the Worker connect as `neatjoy_app` using `LOCAL_SUPABASE_APP_PASSWORD`. Alembic connects as `neatjoy_migrator` using `LOCAL_SUPABASE_MIGRATOR_PASSWORD` and runs explicitly when targeted. When running a Python service or Alembic directly on the host, set `DATABASE_URL` with the `postgresql+psycopg` dialect, the corresponding role and password from the local `.env`, and the host address `127.0.0.1:55322`.
 
+## Apply application migrations
+
+From `infra/local`, run `docker compose run --build --rm alembic upgrade head`. Compose provisions the database roles first. Application tables use the `neatjoy` schema. PostgreSQL sets `customers.updated_at` when a row is updated.
+
+In another environment, provision `neatjoy_app` before applying the migrations, and grant the Alembic login `CREATE` on the target database so it can create the application schema. Keep the `neatjoy` schema outside the Data API's exposed schemas.
+
 ## Stop the project
 
 Run `docker compose stop` from `infra/local` to stop the services and keep their local data. `docker compose down` removes the containers and keeps the named volumes. Use synthetic data for development and tests.

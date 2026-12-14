@@ -1,5 +1,4 @@
-from sqlalchemy.orm import DeclarativeBase
+from .base import Base
+from .customer import Customer
 
-
-class Base(DeclarativeBase):
-    """Shared declarative base for NeatJoy database models."""
+__all__ = ["Base", "Customer"]
