@@ -10,8 +10,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base
-from .mixins import UUIDMixin, TimestampMixin
+from ..base import Base
+from ..mixins import UUIDMixin, TimestampMixin
 
 
 class Ticket(UUIDMixin, TimestampMixin, Base):

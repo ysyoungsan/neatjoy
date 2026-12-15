@@ -3,8 +3,8 @@ from uuid import UUID
 from sqlalchemy import ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base
-from .mixins import UUIDMixin, TimestampMixin
+from ..base import Base
+from ..mixins import UUIDMixin, TimestampMixin
 
 
 class Job(UUIDMixin, TimestampMixin, Base):
