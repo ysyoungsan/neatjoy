@@ -38,6 +38,7 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
             ],
             name="fk_tickets_complaint_customer_property",
             ondelete="RESTRICT",
+            use_alter=True,
         ),
         CheckConstraint(
             "feedback_id IS NULL OR customer_property_id IS NOT NULL",
@@ -51,6 +52,7 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
             ],
             name="fk_tickets_feedback_customer_property",
             ondelete="RESTRICT",
+            use_alter=True,
         ),
         {"schema": "neatjoy"},
     )
@@ -74,12 +76,22 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
     )
 
     target_appointment_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("neatjoy.appointments.id", ondelete="RESTRICT"),
+        ForeignKey(
+            "neatjoy.appointments.id",
+            name="fk_tickets_target_appointment",
+            ondelete="RESTRICT",
+            use_alter=True,
+        ),
         index=True,
     )
 
     target_recurring_service_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("neatjoy.recurring_services.id", ondelete="RESTRICT"),
+        ForeignKey(
+            "neatjoy.recurring_services.id",
+            name="fk_tickets_target_recurring_service",
+            ondelete="RESTRICT",
+            use_alter=True,
+        ),
         index=True,
     )
 
