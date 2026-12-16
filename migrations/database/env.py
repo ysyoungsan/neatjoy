@@ -11,7 +11,7 @@ from sqlalchemy import engine_from_config, pool
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "packages"))
 
-from backend_core.models import Base
+from backend_core.db.models import Base
 
 config = context.config
 if config.config_file_name:
