@@ -3,8 +3,8 @@ from uuid import UUID
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     String,
-    Text,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -30,6 +30,28 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
             "complaint_id IS NULL OR customer_property_id IS NOT NULL",
             name="ck_tickets_complaint_customer_property",
         ),
+        ForeignKeyConstraint(
+            ["complaint_id", "customer_property_id"],
+            [
+                "neatjoy.complaints.id",
+                "neatjoy.complaints.customer_property_id",
+            ],
+            name="fk_tickets_complaint_customer_property",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "feedback_id IS NULL OR customer_property_id IS NOT NULL",
+            name="ck_tickets_feedback_customer_property",
+        ),
+        ForeignKeyConstraint(
+            ["feedback_id", "customer_property_id"],
+            [
+                "neatjoy.feedback.id",
+                "neatjoy.feedback.customer_property_id",
+            ],
+            name="fk_tickets_feedback_customer_property",
+            ondelete="RESTRICT",
+        ),
         {"schema": "neatjoy"},
     )
 
@@ -44,12 +66,10 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
     )
 
     complaint_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("neatjoy.complaints.id", ondelete="RESTRICT"),
         index=True,
     )
 
     feedback_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("neatjoy.feedback.id", ondelete="RESTRICT"),
         index=True,
     )
 
@@ -70,6 +90,6 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
 
     request_json: Mapped[dict] = mapped_column(JSONB)
 
-    # Prevents duplicate Ticket creation when the same request is submitted multiple times.
-    # This is known as idempotency.
+    # Prevents duplicate Ticket creation when the same
+    # request is submitted multiple times (idempotency).
     request_key: Mapped[str] = mapped_column(String(150))
