@@ -47,17 +47,6 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
             "ended_at IS NULL OR ended_at >= started_at",
             name="ck_job_attempts_execution_time",
         ),
-        CheckConstraint(
-            "start_state_version >= 1",
-            name="ck_job_attempts_start_state_version",
-        ),
-        CheckConstraint(
-            """
-            end_state_version IS NULL
-            OR end_state_version >= start_state_version
-            """,
-            name="ck_job_attempts_end_state_version",
-        ),
         {"schema": "neatjoy"},
     )
 

@@ -36,10 +36,6 @@ class StepRun(UUIDMixin, TimestampMixin, Base):
             "ended_at IS NULL OR ended_at >= started_at",
             name="ck_step_runs_execution_time",
         ),
-        CheckConstraint(
-            "input_state_version >= 1",
-            name="ck_step_runs_input_state_version",
-        ),
         {"schema": "neatjoy"},
     )
 
