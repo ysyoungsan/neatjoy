@@ -1,5 +1,5 @@
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -54,6 +54,8 @@ class Contract(BaseModel):
 # Step input definition
 
 class StepInput(Contract):
+    """Declares an input required by a Step."""
+
     key: Key
     source: InputSource
     required: bool = True
@@ -62,6 +64,8 @@ class StepInput(Contract):
 # Step output definition
 
 class StepOutput(Contract):
+    """Declares an expected output, not an actual execution result."""
+
     key: Key
     type: OutputType
     entity: Key | None = None
@@ -82,21 +86,32 @@ class StepOutput(Contract):
 # Step definition
 
 class StepDefinition(Contract):
+    """Defines Step execution requirements and routing rules."""
+
     key: Key
     name: str | None = None
     type: StepType
     handler: Key
 
     inputs: list[StepInput] = Field(
-        default_factory=list
+        default_factory=list,
+        description="Expected inputs for Step execution",
     )
 
     outputs: list[StepOutput] = Field(
-        default_factory=list
+        default_factory=list,
+        description="Expected outputs from Step execution",
     )
 
-    next: str | None = None
-    transitions: dict[Key, str] | None = None
+    next: str | None = Field(
+        default=None,
+        description="Unconditional transition destination",
+    )
+
+    transitions: dict[Key, str] | None = Field(
+        default=None,
+        description="Mapping of business outcomes to destinations",
+    )
 
     @model_validator(mode="after")
     def validate_contract(self):
@@ -120,10 +135,23 @@ class StepDefinition(Contract):
 
         return self
 
+    def get_destinations(self) -> list[str]:
+        """Return all possible transition destinations."""
+
+        if self.transitions is not None:
+            return list(self.transitions.values())
+
+        if self.next is not None:
+            return [self.next]
+
+        return ["$next"]
+
 
 # Workflow definition
 
 class WorkflowDefinition(Contract):
+    """Defines a versioned, declarative business Workflow."""
+
     schema_version: Literal[2]
 
     steps: list[StepDefinition] = Field(
@@ -146,13 +174,7 @@ class WorkflowDefinition(Contract):
             if step.next == "":
                 raise ValueError("Empty next target")
 
-            destinations = (
-                list(step.transitions.values())
-                if step.transitions is not None
-                else [step.next or "$next"]
-            )
-
-            for target in destinations:
+            for target in step.get_destinations():
 
                 if target in ("$next", "$declined"):
                     continue
@@ -175,13 +197,7 @@ class WorkflowDefinition(Contract):
             if i not in reachable:
                 continue
 
-            destinations = (
-                list(step.transitions.values())
-                if step.transitions is not None
-                else [step.next or "$next"]
-            )
-
-            for target in destinations:
+            for target in step.get_destinations():
 
                 if target == "$next":
                     if i + 1 < len(self.steps):
@@ -193,6 +209,31 @@ class WorkflowDefinition(Contract):
         if len(reachable) != len(self.steps):
             raise ValueError(
                 "Workflow contains unreachable steps"
+            )
+
+        return self
+
+
+class StepResult(Contract):
+    """Represents the actual result of a Step execution."""
+
+    status: Literal[
+        "completed",
+        "waiting",
+        "failed",
+    ]
+
+    outcome: Key | None = None
+
+    outputs: dict[Key, Any] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def validate_outcome(self):
+        if self.status != "completed" and self.outcome is not None:
+            raise ValueError(
+                "Outcome is only allowed for completed steps"
             )
 
         return self
