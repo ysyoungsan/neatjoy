@@ -149,6 +149,7 @@ class StepDefinition(Contract):
 
 # Workflow definition
 
+
 class WorkflowDefinition(Contract):
     """Defines a versioned, declarative business Workflow."""
 
@@ -176,7 +177,7 @@ class WorkflowDefinition(Contract):
 
             for target in step.get_destinations():
 
-                if target in ("$next", "$declined"):
+                if target in ("$next", "$declined", "$completed"):
                     continue
 
                 if target not in positions:
@@ -203,7 +204,7 @@ class WorkflowDefinition(Contract):
                     if i + 1 < len(self.steps):
                         reachable.add(i + 1)
 
-                elif target != "$declined":
+                elif target not in ("$declined", "$completed"):
                     reachable.add(positions[target])
 
         if len(reachable) != len(self.steps):
