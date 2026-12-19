@@ -13,6 +13,8 @@ from backend_core.schemas.workflow import (
     WorkflowDefinition,
 )
 
+from schemas import JobResult
+
 
 RoutingStatus = Literal[
     "ready",
@@ -240,6 +242,32 @@ class JobFlow(Flow[JobFlowState]):
         raise ValueError(
             f"Unexpected job status: {job.status}"
         )    
+
+
+    
+    @listen("finish_job")
+    def finish(self) -> JobResult:
+        workflow = self.state.workflow
+        job = self.state.job
+
+        if workflow is None or job is None:
+            raise ValueError("JobFlow is not initialized")
+
+        # Determine the final result using the latest Job progress.
+        decision = self.determine_eligible_step(
+            workflow,
+            job,
+        )
+
+        if decision.status == "ready":
+            raise ValueError(
+                "Cannot finish while a step is ready"
+            )
+
+        return JobResult(
+            status=decision.status,
+            job=job.model_copy(deep=True),
+        )
     
 
     def resolve_transition(

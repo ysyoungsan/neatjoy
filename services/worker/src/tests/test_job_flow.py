@@ -7,6 +7,7 @@ from backend_core.schemas.workflow import WorkflowDefinition, StepResult
 from backend_core.schemas.state import JobProgress
 
 from flows.job_flow import JobFlow
+from schemas import JobResult
 
 
 # Workflow fixture
@@ -794,12 +795,17 @@ def test_flow_initialization(workflow, job_progress):
         )
     )
 
-    flow.kickoff(
+    result = flow.kickoff(
         inputs={
             "workflow": workflow.model_dump(mode="json"),
             "job": job_progress.model_dump(mode="json"),
         }
     )
+
+    assert isinstance(result, JobResult)
+    assert result.status == "completed"
+    assert result.job == flow.state.job
+    assert result.job is not flow.state.job
 
     assert flow.state.workflow == workflow
 
@@ -858,7 +864,9 @@ def test_flow_select_step(
         }
     )
 
-    assert result == "finish_job"
+    assert isinstance(result, JobResult)
+    assert result.status == "waiting"
+    assert result.job == flow.state.job
     assert flow.state.step_result == step_result
 
     decision = flow.state.routing_decision
@@ -941,7 +949,11 @@ def test_flow_route_step(
         }
     )
 
-    assert result == "finish_job"
+    assert isinstance(result, JobResult)
+    assert result.status == expected_status
+    assert result.job == job_progress
+    # The final routing result may differ from the saved Job status.
+    # Finishing must not mutate the supplied progress.
 
     decision = flow.state.routing_decision
 
@@ -1002,7 +1014,9 @@ def test_flow_execute_step(
         }
     )
 
-    assert result == "finish_job"
+    assert isinstance(result, JobResult)
+    assert result.status == status
+    assert result.job == flow.state.job
 
     job = flow.state.job
     assert job is not None
@@ -1091,17 +1105,18 @@ def test_flow_commit_terminal_result(
         workflow.steps[0]
     )
 
-    assert result == "finish_job"
-    result = flow.state.job
-    assert result is not None
-
+    assert isinstance(result, JobResult)
     assert result.status == expected_status
+    assert result.job == flow.state.job
 
-    assert result.steps[0].status == "completed"
-    assert result.steps[0].outcome == outcome
-    assert result.steps[0].step_run_id is not None
+    job = result.job
+    assert job.status == expected_status
 
-    for step in result.steps[1:]:
+    assert job.steps[0].status == "completed"
+    assert job.steps[0].outcome == outcome
+    assert job.steps[0].step_run_id is not None
+
+    for step in job.steps[1:]:
         assert step.status == remaining_status
         assert step.step_run_id is None
         assert step.outcome is None
@@ -1172,7 +1187,9 @@ def test_flow_multiple_steps(
         }
     )
 
-    assert result == "finish_job"
+    assert isinstance(result, JobResult)
+    assert result.status == expected_status
+    assert result.job == flow.state.job
 
     job = flow.state.job
     assert job is not None
