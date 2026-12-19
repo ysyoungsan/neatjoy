@@ -1,0 +1,982 @@
+
+import pytest
+
+from uuid import uuid4
+from unittest.mock import Mock
+
+from backend_core.schemas.workflow import WorkflowDefinition, StepResult
+from backend_core.schemas.state import JobProgress
+
+from flows.job_flow import JobFlow
+
+
+# Workflow fixture
+
+@pytest.fixture
+def workflow():
+    return WorkflowDefinition.model_validate({
+        "schema_version": 2,
+        "steps": [
+            {
+                "key": "assess_condition",
+                "type": "agent",
+                "handler": "assess_condition",
+                "transitions": {
+                    "regular": "generate_quote",
+                    "requires_review": "owner_review",
+                },
+            },
+            {
+                "key": "owner_review",
+                "type": "approval",
+                "handler": "request_owner_approval",
+                "transitions": {
+                    "approved": "generate_quote",
+                    "rejected": "$declined",
+                },
+            },
+            {
+                "key": "generate_quote",
+                "type": "function",
+                "handler": "generate_quote",
+            },
+        ],
+    })
+
+
+# Initial JobProgress fixture
+
+@pytest.fixture
+def job_progress(workflow):
+    return JobProgress.model_validate({
+        "id": str(uuid4()),
+        "workflow_id": str(uuid4()),
+        "job_context_id": None,
+        "status": "idle",
+        "steps": [
+            {
+                "key": step.key,
+                "status": "idle",
+            }
+            for step in workflow.steps
+        ],
+    })
+
+
+# Test 1: Initial Step selection
+
+def test_initial_step_selection(workflow, job_progress):
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == "assess_condition"
+
+
+
+# Test 2: Sequential execution
+
+def test_sequential_execution():
+    workflow = WorkflowDefinition.model_validate({
+        "schema_version": 2,
+        "steps": [
+            {
+                "key": "generate_quote",
+                "type": "function",
+                "handler": "generate_quote",
+            },
+            {
+                "key": "send_quote",
+                "type": "function",
+                "handler": "send_quote",
+            },
+        ],
+    })
+
+    job_progress = JobProgress.model_validate({
+        "id": str(uuid4()),
+        "workflow_id": str(uuid4()),
+        "status": "running",
+        "steps": [
+            {
+                "key": "generate_quote",
+                "status": "completed",
+                "step_run_id": str(uuid4()),
+            },
+            {
+                "key": "send_quote",
+                "status": "idle",
+            },
+        ],
+    })
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == "send_quote"
+
+
+
+# Test 3: Explicit next transition
+
+def test_explicit_next_transition():
+    workflow = WorkflowDefinition.model_validate({
+        "schema_version": 2,
+        "steps": [
+            {
+                "key": "assess_condition",
+                "type": "agent",
+                "handler": "assess_condition",
+                "transitions": {
+                    "regular": "automatic_assessment",
+                    "requires_review": "manual_assessment",
+                },
+            },
+            {
+                "key": "automatic_assessment",
+                "type": "function",
+                "handler": "automatic_assessment",
+                "next": "generate_quote",
+            },
+            {
+                "key": "manual_assessment",
+                "type": "function",
+                "handler": "manual_assessment",
+            },
+            {
+                "key": "generate_quote",
+                "type": "function",
+                "handler": "generate_quote",
+            },
+        ],
+    })
+
+    job_progress = JobProgress.model_validate({
+        "id": str(uuid4()),
+        "workflow_id": str(uuid4()),
+        "status": "running",
+        "steps": [
+            {
+                "key": "assess_condition",
+                "status": "completed",
+                "step_run_id": str(uuid4()),
+                "outcome": "regular",
+            },
+            {
+                "key": "automatic_assessment",
+                "status": "completed",
+                "step_run_id": str(uuid4()),
+            },
+            {
+                "key": "manual_assessment",
+                "status": "idle",
+            },
+            {
+                "key": "generate_quote",
+                "status": "idle",
+            },
+        ],
+    })
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == "generate_quote"
+
+
+# Test 4: Conditional branching
+
+@pytest.mark.parametrize(
+    "outcome, expected_step",
+    [
+        ("regular", "generate_quote"),
+        ("requires_review", "owner_review"),
+    ],
+)
+def test_conditional_branching(workflow, job_progress, outcome, expected_step):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome=outcome,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == expected_step
+
+# Test 5: Conditional merging
+
+@pytest.mark.parametrize(
+    "assessment_outcome, owner_outcome",
+    [
+        ("regular", None),
+        ("requires_review", "approved"),
+    ],
+)
+def test_conditional_merging(
+    workflow,
+    job_progress,
+    assessment_outcome,
+    owner_outcome,
+):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome=assessment_outcome,
+    )
+
+    if assessment_outcome == "requires_review":
+        data["steps"][1].update(
+            status="completed",
+            step_run_id=str(uuid4()),
+            outcome=owner_outcome,
+        )
+    else:
+        data["steps"][1].update(
+            status="skipped",
+            step_run_id=None,
+            outcome=None,
+        )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == "generate_quote"
+
+# Test 6: Skipping unselected Steps
+
+@pytest.mark.parametrize(
+    "unselected_status",
+    ["idle", "skipped"],
+)
+def test_skip_unselected_steps(
+    workflow,
+    job_progress,
+    unselected_status,
+):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="regular",
+    )
+
+    data["steps"][1].update(
+        status=unselected_status,
+        step_run_id=None,
+        outcome=None,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == "generate_quote"
+
+    # Routing must not modify persistent progress.
+    assert job_progress.steps[1].status == unselected_status
+    assert job_progress.steps[1].step_run_id is None
+
+# Test 7: Waiting for approval
+
+def test_waiting_for_approval(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "waiting"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="requires_review",
+    )
+
+    data["steps"][1].update(
+        status="waiting",
+        step_run_id=str(uuid4()),
+        outcome=None,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "waiting"
+    assert decision.step is not None
+    assert decision.step.key == "owner_review"
+
+    # JobFlow must not advance while approval is pending.
+    assert job_progress.steps[1].status == "waiting"
+    assert job_progress.steps[1].outcome is None
+    assert job_progress.steps[2].status == "idle"
+
+# Test 8: Resuming after approval
+
+def test_resume_after_approval(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "waiting"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="requires_review",
+    )
+
+    data["steps"][1].update(
+        status="waiting",
+        step_run_id=str(uuid4()),
+        outcome=None,
+    )
+
+    flow = JobFlow()
+
+    # Before approval
+    job_progress = JobProgress.model_validate(data)
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "waiting"
+    assert decision.step is not None
+    assert decision.step.key == "owner_review"
+
+    # Simulate a new StepRun successfully processing the approval
+    data["status"] = "running"
+
+    data["steps"][1].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="approved",
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    # After approval
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == "generate_quote"
+
+    # Previously completed Steps remain completed.
+    assert job_progress.steps[0].status == "completed"
+    assert job_progress.steps[1].status == "completed"
+    assert job_progress.steps[1].outcome == "approved"
+
+# Test 9: Business rejection ($declined)
+
+def test_business_rejection(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="requires_review",
+    )
+
+    data["steps"][1].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="rejected",
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "declined"
+    assert decision.step is None
+
+    # Rejection is a business outcome, not a technical failure.
+    assert job_progress.steps[1].status == "completed"
+    assert job_progress.steps[1].outcome == "rejected"
+
+    # JobFlow must not advance to generate_quote.
+    assert job_progress.steps[2].status == "idle"
+    assert job_progress.steps[2].step_run_id is None
+
+# Test 10: Technical failure
+
+def test_technical_failure(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="failed",
+        step_run_id=str(uuid4()),
+        outcome=None,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "failed"
+    assert decision.step is not None
+    assert decision.step.key == "assess_condition"
+
+    # Technical failure must not produce a routing outcome.
+    assert job_progress.steps[0].outcome is None
+
+    # Subsequent Steps must remain untouched.
+    assert job_progress.steps[1].status == "idle"
+    assert job_progress.steps[1].step_run_id is None
+
+    assert job_progress.steps[2].status == "idle"
+    assert job_progress.steps[2].step_run_id is None
+
+# Test 11: Interrupted execution
+
+def test_interrupted_execution(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="running",
+        step_run_id=str(uuid4()),
+        outcome=None,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "recovery_required"
+    assert decision.step is not None
+    assert decision.step.key == "assess_condition"
+
+    # Preserve the existing execution record for recovery.
+    assert job_progress.steps[0].status == "running"
+    assert job_progress.steps[0].step_run_id is not None
+    assert job_progress.steps[0].outcome is None
+
+    # Subsequent Steps must remain untouched.
+    assert job_progress.steps[1].status == "idle"
+    assert job_progress.steps[2].status == "idle"
+
+# Test 12: Implicit successful completion ($next)
+
+def test_implicit_completion(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="regular",
+    )
+
+    data["steps"][1].update(
+        status="skipped",
+        step_run_id=None,
+        outcome=None,
+    )
+
+    data["steps"][2].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome=None,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "completed"
+    assert decision.step is None
+
+    # The final Step implicitly resolves to $completed.
+    assert flow.resolve_transition(
+        workflow,
+        "generate_quote",
+    ) == "$completed"
+
+    # Preserve the progress of completed and skipped Steps.
+    assert job_progress.steps[0].status == "completed"
+    assert job_progress.steps[1].status == "skipped"
+    assert job_progress.steps[2].status == "completed"
+
+    # Routing must not directly modify the Job status.
+    assert job_progress.status == "running"
+
+# Test 13: Explicit successful completion ($completed)
+
+def test_explicit_completion():
+    workflow = WorkflowDefinition.model_validate({
+        "schema_version": 2,
+        "steps": [
+            {
+                "key": "check_request",
+                "type": "function",
+                "handler": "check_request",
+                "transitions": {
+                    "already_processed": "$completed",
+                    "requires_processing": "process_request",
+                },
+            },
+            {
+                "key": "process_request",
+                "type": "function",
+                "handler": "process_request",
+            },
+        ],
+    })
+
+    job_progress = JobProgress.model_validate({
+        "id": str(uuid4()),
+        "workflow_id": str(uuid4()),
+        "status": "running",
+        "steps": [
+            {
+                "key": "check_request",
+                "status": "completed",
+                "step_run_id": str(uuid4()),
+                "outcome": "already_processed",
+            },
+            {
+                "key": "process_request",
+                "status": "idle",
+            },
+        ],
+    })
+
+    flow = JobFlow()
+
+    decision = flow.determine_eligible_step(
+        workflow,
+        job_progress,
+    )
+
+    assert decision.status == "completed"
+    assert decision.step is None
+
+    # Verify explicit successful termination.
+    assert flow.resolve_transition(
+        workflow,
+        "check_request",
+        "already_processed",
+    ) == "$completed"
+
+    # Remaining Steps must not execute.
+    assert job_progress.steps[1].status == "idle"
+    assert job_progress.steps[1].step_run_id is None
+
+    # Routing must not directly modify persistent progress.
+    assert job_progress.status == "running"
+
+# Test 14: Invalid outcomes
+
+@pytest.mark.parametrize(
+    "step_key, outcome, error",
+    [
+        (
+            "assess_condition",
+            None,
+            "missing or unknown outcome",
+        ),
+        (
+            "assess_condition",
+            "unknown",
+            "missing or unknown outcome",
+        ),
+        (
+            "generate_quote",
+            "approved",
+            "unexpected outcome",
+        ),
+    ],
+    ids=[
+        "missing_outcome",
+        "unknown_outcome",
+        "unexpected_outcome",
+    ],
+)
+def test_invalid_outcome(
+    workflow,
+    job_progress,
+    step_key,
+    outcome,
+    error,
+):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    if step_key == "generate_quote":
+        data["steps"][0].update(
+            status="completed",
+            step_run_id=str(uuid4()),
+            outcome="regular",
+        )
+
+        data["steps"][1].update(
+            status="skipped",
+            step_run_id=None,
+            outcome=None,
+        )
+
+    for step in data["steps"]:
+        if step["key"] == step_key:
+            step.update(
+                status="completed",
+                step_run_id=str(uuid4()),
+                outcome=outcome,
+            )
+            break
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    # Verify transition validation.
+    with pytest.raises(ValueError, match=error):
+        flow.resolve_transition(
+            workflow,
+            step_key,
+            outcome,
+        )
+
+    # Verify JobFlow rejects invalid saved outcomes.
+    with pytest.raises(ValueError, match=error):
+        flow.determine_eligible_step(
+            workflow,
+            job_progress,
+        )
+
+# Test 15: Workflow and State mismatch
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "missing_step",
+        "extra_step",
+        "incorrect_step_key",
+        "incorrect_step_order",
+    ],
+)
+def test_workflow_state_mismatch(
+    workflow,
+    job_progress,
+    mismatch,
+):
+    data = job_progress.model_dump(mode="json")
+
+    if mismatch == "missing_step":
+        data["steps"].pop()
+
+    elif mismatch == "extra_step":
+        data["steps"].append({
+            "key": "unexpected_step",
+            "status": "idle",
+        })
+
+    elif mismatch == "incorrect_step_key":
+        data["steps"][0]["key"] = "unknown_step"
+
+    elif mismatch == "incorrect_step_order":
+        data["steps"][0], data["steps"][1] = (
+            data["steps"][1],
+            data["steps"][0],
+        )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    with pytest.raises(
+        ValueError,
+        match="Workflow and State steps do not match",
+    ):
+        flow.determine_eligible_step(
+            workflow,
+            job_progress,
+        )
+
+
+# Test 16: CrewAI Flow initialization
+
+def test_flow_initialization(workflow, job_progress):
+    flow = JobFlow(
+        step_executor=Mock(
+            return_value=StepResult(
+                status="completed",
+                outcome="regular",
+            )
+        )
+    )
+
+    flow.kickoff(
+        inputs={
+            "workflow": workflow.model_dump(mode="json"),
+            "job": job_progress.model_dump(mode="json"),
+        }
+    )
+
+    assert flow.state.workflow == workflow
+    assert flow.state.job == job_progress
+    assert flow.state.job.status == "idle"
+
+
+# Test 17: Event-driven Step selection
+
+@pytest.mark.parametrize(
+    "outcome, expected_step",
+    [
+        ("regular", "generate_quote"),
+        ("requires_review", "owner_review"),
+    ],
+)
+def test_flow_select_step(
+    workflow,
+    job_progress,
+    outcome,
+    expected_step,
+):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome=outcome,
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    step_result = StepResult(
+        status="completed",
+        outcome="approved" if expected_step == "owner_review" else None,
+    )
+
+    flow = JobFlow(
+        step_executor=Mock(return_value=step_result)
+    )
+
+    result = flow.kickoff(
+        inputs={
+            "workflow": workflow.model_dump(mode="json"),
+            "job": job_progress.model_dump(mode="json"),
+        }
+    )
+
+    assert result == step_result
+
+    decision = flow.state.routing_decision
+
+    assert decision is not None
+    assert decision.status == "ready"
+    assert decision.step is not None
+    assert decision.step.key == expected_step
+
+
+# Test 18: CrewAI conditional routing
+
+@pytest.mark.parametrize(
+    "step_status, outcome, quote_completed, expected_status",
+    [
+        ("waiting", None, False, "waiting"),
+        ("running", None, False, "recovery_required"),
+        ("failed", None, False, "failed"),
+        ("completed", "rejected", False, "declined"),
+        ("completed", "approved", True, "completed"),
+    ],
+)
+def test_flow_route_step(
+    workflow,
+    job_progress,
+    step_status,
+    outcome,
+    quote_completed,
+    expected_status,
+):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = (
+        "waiting" if step_status == "waiting" else "running"
+    )
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="requires_review",
+    )
+
+    data["steps"][1].update(
+        status=step_status,
+        step_run_id=str(uuid4()),
+        outcome=outcome,
+    )
+
+    if quote_completed:
+        data["steps"][2].update(
+            status="completed",
+            step_run_id=str(uuid4()),
+        )
+
+    job_progress = JobProgress.model_validate(data)
+
+    flow = JobFlow()
+
+    result = flow.kickoff(
+        inputs={
+            "workflow": workflow.model_dump(mode="json"),
+            "job": job_progress.model_dump(mode="json"),
+        }
+    )
+
+    assert result == "finish_job"
+
+    decision = flow.state.routing_decision
+
+    assert decision is not None
+    assert decision.status == expected_status
+
+
+# Test 19: CrewAI Step execution
+
+@pytest.mark.parametrize(
+    "status, outcome",
+    [
+        ("completed", "approved"),
+        ("waiting", None),
+        ("failed", None),
+    ],
+)
+def test_flow_execute_step(
+    workflow,
+    job_progress,
+    status,
+    outcome,
+):
+    data = job_progress.model_dump(mode="json")
+
+    data["status"] = "running"
+
+    data["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="requires_review",
+    )
+
+    job_progress = JobProgress.model_validate(data)
+
+    step_result = StepResult(
+        status=status,
+        outcome=outcome,
+    )
+
+    mock_executor = Mock(
+        return_value=step_result
+    )
+
+    flow = JobFlow(
+        step_executor=mock_executor
+    )
+
+    result = flow.kickoff(
+        inputs={
+            "workflow": workflow.model_dump(mode="json"),
+            "job": job_progress.model_dump(mode="json"),
+        }
+    )
+
+    # Verify that the correct Step was executed once.
+    mock_executor.assert_called_once_with(
+        workflow.steps[1]
+    )
+
+    # Verify the execution result.
+    assert result == step_result
+    assert flow.state.step_result == step_result
+
+    # Execution must not modify saved Job progress yet.
+    assert flow.state.job == job_progress
+    assert flow.state.job.steps[1].status == "idle"

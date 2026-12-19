@@ -1,7 +1,11 @@
 
 from dataclasses import dataclass
 from typing import Literal
+from pydantic import BaseModel
+from collections.abc import Callable
+from crewai.flow.flow import Flow, start, listen, router
 
+from backend_core.schemas.workflow import StepResult
 from backend_core.schemas.state import JobProgress
 from backend_core.schemas.workflow import (
     StepDefinition,
@@ -25,8 +29,93 @@ class RoutingDecision:
     step: StepDefinition | None = None
 
 
-class JobFlow:
-    """Generic JobFlow routing logic."""
+class JobFlowState(BaseModel):
+    """Temporary runtime state for CrewAI JobFlow."""
+
+    workflow: WorkflowDefinition | None = None
+    job: JobProgress | None = None
+    routing_decision: RoutingDecision | None = None
+    step_result: StepResult | None = None
+
+
+class JobFlow(Flow[JobFlowState]):
+    """Generic definition-driven CrewAI JobFlow."""
+
+    def __init__(
+        self,
+        step_executor: Callable[[StepDefinition], StepResult] | None = None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+
+        self._step_executor = step_executor
+
+
+    @start()
+    def initialize(self) -> str:
+        if self.state.workflow is None:
+            raise ValueError("Workflow is required")
+
+        if self.state.job is None:
+            raise ValueError("Job progress is required")
+
+        return "initialized"
+    
+
+    @listen(initialize)
+    def select_step(self) -> RoutingDecision:
+        workflow = self.state.workflow
+        job = self.state.job
+
+        if workflow is None or job is None:
+            raise ValueError("JobFlow is not initialized")
+
+        decision = self.determine_eligible_step(
+            workflow,
+            job,
+        )
+
+        self.state.routing_decision = decision
+
+        return decision
+
+
+    @router(select_step)
+    def route_step(self) -> Literal[
+        "step_ready",
+        "finish_job",
+    ]:
+        decision = self.state.routing_decision
+
+        if decision is None:
+            raise ValueError("Routing decision is required")
+
+        if decision.status == "ready":
+            return "step_ready"
+
+        return "finish_job"
+
+
+    @listen("step_ready")
+    def execute_step(self) -> StepResult:
+        decision = self.state.routing_decision
+
+        if (
+            decision is None
+            or decision.status != "ready"
+            or decision.step is None
+        ):
+            raise ValueError("No eligible step to execute")
+
+        if self._step_executor is None:
+            raise ValueError("StepExecutor is required")
+
+        result = self._step_executor(decision.step)
+
+        self.state.step_result = result
+
+        return result
+    
 
     def resolve_transition(
         self,
@@ -69,6 +158,7 @@ class JobFlow:
             return "$completed"
 
         return target
+    
 
     def determine_eligible_step(
         self,
