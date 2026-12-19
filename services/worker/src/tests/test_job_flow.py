@@ -1,4 +1,3 @@
-
 import pytest
 
 from uuid import uuid4
@@ -785,10 +784,13 @@ def test_workflow_state_mismatch(
 def test_flow_initialization(workflow, job_progress):
     flow = JobFlow(
         step_executor=Mock(
-            return_value=StepResult(
-                status="completed",
-                outcome="regular",
-            )
+            side_effect=[
+                StepResult(
+                    status="completed",
+                    outcome="regular",
+                ),
+                StepResult(status="completed"),
+            ]
         )
     )
 
@@ -800,8 +802,19 @@ def test_flow_initialization(workflow, job_progress):
     )
 
     assert flow.state.workflow == workflow
-    assert flow.state.job == job_progress
-    assert flow.state.job.status == "idle"
+
+    job = flow.state.job
+
+    assert job is not None
+    assert job.id == job_progress.id
+    assert job.workflow_id == job_progress.workflow_id
+    assert job.status == "completed"
+
+    assert job.steps[0].status == "completed"
+    assert job.steps[0].outcome == "regular"
+
+    assert job.steps[1].status == "skipped"
+    assert job.steps[2].status == "completed"
 
 
 # Test 17: Event-driven Step selection
@@ -831,14 +844,12 @@ def test_flow_select_step(
 
     job_progress = JobProgress.model_validate(data)
 
-    step_result = StepResult(
-        status="completed",
-        outcome="approved" if expected_step == "owner_review" else None,
-    )
+    # Yield after the selected Step so the routing decision is preserved.
+    step_result = StepResult(status="waiting")
 
-    flow = JobFlow(
-        step_executor=Mock(return_value=step_result)
-    )
+    mock_executor = Mock(side_effect=[step_result])
+
+    flow = JobFlow(step_executor=mock_executor)
 
     result = flow.kickoff(
         inputs={
@@ -847,7 +858,8 @@ def test_flow_select_step(
         }
     )
 
-    assert result == step_result
+    assert result == "finish_job"
+    assert flow.state.step_result == step_result
 
     decision = flow.state.routing_decision
 
@@ -855,6 +867,19 @@ def test_flow_select_step(
     assert decision.status == "ready"
     assert decision.step is not None
     assert decision.step.key == expected_step
+
+    mock_executor.assert_called_once_with(decision.step)
+
+    job = flow.state.job
+    assert job is not None
+    assert job.status == "waiting"
+
+    selected_step = next(
+        step for step in job.steps if step.key == expected_step
+    )
+    assert selected_step.status == "waiting"
+    assert selected_step.step_run_id is not None
+    assert selected_step.outcome is None
 
 
 # Test 18: CrewAI conditional routing
@@ -903,7 +928,11 @@ def test_flow_route_step(
 
     job_progress = JobProgress.model_validate(data)
 
-    flow = JobFlow()
+    mock_executor = Mock(
+        side_effect=AssertionError("No Step should execute")
+    )
+
+    flow = JobFlow(step_executor=mock_executor)
 
     result = flow.kickoff(
         inputs={
@@ -918,6 +947,8 @@ def test_flow_route_step(
 
     assert decision is not None
     assert decision.status == expected_status
+    mock_executor.assert_not_called()
+    assert flow.state.job == job_progress
 
 
 # Test 19: CrewAI Step execution
@@ -953,6 +984,94 @@ def test_flow_execute_step(
         outcome=outcome,
     )
 
+    results = [step_result]
+
+    if status == "completed":
+        results.append(StepResult(status="completed"))
+
+    mock_executor = Mock(side_effect=results)
+
+    flow = JobFlow(
+        step_executor=mock_executor
+    )
+
+    result = flow.kickoff(
+        inputs={
+            "workflow": workflow.model_dump(mode="json"),
+            "job": job_progress.model_dump(mode="json"),
+        }
+    )
+
+    assert result == "finish_job"
+
+    job = flow.state.job
+    assert job is not None
+    assert job.status == status
+
+    # Preserve previously completed progress.
+    assert job.steps[0] == job_progress.steps[0]
+
+    # Verify the result of the owner review.
+    assert job.steps[1].status == status
+    assert job.steps[1].outcome == outcome
+    assert job.steps[1].step_run_id is not None
+
+    expected_steps = [workflow.steps[1]]
+
+    if status == "completed":
+        # Approval advances to generate_quote in the same Flow run.
+        expected_steps.append(workflow.steps[2])
+        assert job.steps[2].status == "completed"
+        assert job.steps[2].step_run_id is not None
+        assert job.steps[2].outcome is None
+    else:
+        # Waiting or failure must stop execution immediately.
+        assert job.steps[2].status == "idle"
+        assert job.steps[2].step_run_id is None
+
+    # Check exact execution order and arguments, without duplicate calls.
+    assert [
+        call.args[0]
+        for call in mock_executor.call_args_list
+    ] == expected_steps
+    assert mock_executor.call_count == len(expected_steps)
+
+    # The temporary result is the last Step executed, not always owner_review.
+    assert flow.state.step_result == results[-1]
+
+
+# Test 20: Terminal result processing
+
+@pytest.mark.parametrize(
+    "outcome, expected_status, remaining_status",
+    [
+        ("already_processed", "completed", "skipped"),
+        ("unsupported_service", "declined", "idle"),
+    ],
+)
+def test_flow_commit_terminal_result(
+    workflow,
+    job_progress,
+    outcome,
+    expected_status,
+    remaining_status,
+):
+    definition = workflow.model_dump(mode="json")
+
+    definition["steps"][0]["transitions"].update({
+        "already_processed": "$completed",
+        "unsupported_service": "$declined",
+    })
+
+    workflow = WorkflowDefinition.model_validate(
+        definition
+    )
+
+    step_result = StepResult(
+        status="completed",
+        outcome=outcome,
+    )
+
     mock_executor = Mock(
         return_value=step_result
     )
@@ -968,15 +1087,122 @@ def test_flow_execute_step(
         }
     )
 
-    # Verify that the correct Step was executed once.
     mock_executor.assert_called_once_with(
-        workflow.steps[1]
+        workflow.steps[0]
     )
 
-    # Verify the execution result.
-    assert result == step_result
-    assert flow.state.step_result == step_result
+    assert result == "finish_job"
+    result = flow.state.job
+    assert result is not None
 
-    # Execution must not modify saved Job progress yet.
-    assert flow.state.job == job_progress
-    assert flow.state.job.steps[1].status == "idle"
+    assert result.status == expected_status
+
+    assert result.steps[0].status == "completed"
+    assert result.steps[0].outcome == outcome
+    assert result.steps[0].step_run_id is not None
+
+    for step in result.steps[1:]:
+        assert step.status == remaining_status
+        assert step.step_run_id is None
+        assert step.outcome is None
+
+
+# Test 21: Multiple Step execution
+
+@pytest.mark.parametrize(
+    "assessment_outcome, owner_result, expected_calls, expected_status",
+    [
+        (
+            "regular",
+            None,
+            ["assess_condition", "generate_quote"],
+            "completed",
+        ),
+        (
+            "requires_review",
+            StepResult(status="completed", outcome="approved"),
+            ["assess_condition", "owner_review", "generate_quote"],
+            "completed",
+        ),
+        (
+            "requires_review",
+            StepResult(status="waiting"),
+            ["assess_condition", "owner_review"],
+            "waiting",
+        ),
+        (
+            "requires_review",
+            StepResult(status="completed", outcome="rejected"),
+            ["assess_condition", "owner_review"],
+            "declined",
+        ),
+    ],
+    ids=[
+        "regular_path",
+        "owner_approved",
+        "owner_waiting",
+        "owner_rejected",
+    ],
+)
+def test_flow_multiple_steps(
+    workflow,
+    job_progress,
+    assessment_outcome,
+    owner_result,
+    expected_calls,
+    expected_status,
+):
+    results = [
+        StepResult(status="completed", outcome=assessment_outcome)
+    ]
+
+    if owner_result is not None:
+        results.append(owner_result)
+
+    if expected_status == "completed":
+        results.append(StepResult(status="completed"))
+
+    mock_executor = Mock(side_effect=results)
+    flow = JobFlow(step_executor=mock_executor)
+
+    result = flow.kickoff(
+        inputs={
+            "workflow": workflow.model_dump(mode="json"),
+            "job": job_progress.model_dump(mode="json"),
+        }
+    )
+
+    assert result == "finish_job"
+
+    job = flow.state.job
+    assert job is not None
+    assert job.status == expected_status
+
+    actual_calls = [
+        call.args[0].key
+        for call in mock_executor.call_args_list
+    ]
+
+    assert actual_calls == expected_calls
+    assert mock_executor.call_count == len(expected_calls)
+
+    assert job.steps[0].status == "completed"
+    assert job.steps[0].outcome == assessment_outcome
+    assert job.steps[0].step_run_id is not None
+
+    if assessment_outcome == "regular":
+        assert job.steps[1].status == "skipped"
+        assert job.steps[1].step_run_id is None
+        assert job.steps[1].outcome is None
+    else:
+        assert owner_result is not None
+        assert job.steps[1].status == owner_result.status
+        assert job.steps[1].outcome == owner_result.outcome
+        assert job.steps[1].step_run_id is not None
+
+    if expected_status == "completed":
+        assert job.steps[2].status == "completed"
+        assert job.steps[2].step_run_id is not None
+    else:
+        assert job.steps[2].status == "idle"
+        assert job.steps[2].step_run_id is None

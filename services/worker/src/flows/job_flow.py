@@ -1,9 +1,10 @@
 
+from uuid import uuid4
 from dataclasses import dataclass
 from typing import Literal
 from pydantic import BaseModel
 from collections.abc import Callable
-from crewai.flow.flow import Flow, start, listen, router
+from crewai.flow.flow import Flow, start, listen, router, or_
 
 from backend_core.schemas.workflow import StepResult
 from backend_core.schemas.state import JobProgress
@@ -62,7 +63,7 @@ class JobFlow(Flow[JobFlowState]):
         return "initialized"
     
 
-    @listen(initialize)
+    @listen(or_(initialize, "continue_job"))
     def select_step(self) -> RoutingDecision:
         workflow = self.state.workflow
         job = self.state.job
@@ -115,6 +116,130 @@ class JobFlow(Flow[JobFlowState]):
         self.state.step_result = result
 
         return result
+
+
+    
+    @listen(execute_step)
+    def commit_result(self) -> JobProgress:
+        workflow = self.state.workflow
+        job = self.state.job
+        decision = self.state.routing_decision
+        result = self.state.step_result
+
+        if workflow is None or job is None:
+            raise ValueError("JobFlow is not initialized")
+
+        if (
+            decision is None
+            or decision.status != "ready"
+            or decision.step is None
+        ):
+            raise ValueError("No eligible step")
+
+        if result is None:
+            raise ValueError("StepResult is required")
+
+        if decision.step.outputs or result.outputs:
+            raise NotImplementedError(
+                "Output persistence is not implemented yet"
+            )
+
+        step_keys = [
+            step.key for step in workflow.steps
+        ]
+
+        index = step_keys.index(decision.step.key)
+
+        # Prepare a new copy of Job progress.
+        data = job.model_dump(mode="json")
+
+        step = data["steps"][index]
+
+        if step["status"] != "idle":
+            raise ValueError("Step is not idle")
+
+        # Validate transition before updating progress.
+        target = None
+
+        if result.status == "completed":
+            target = self.resolve_transition(
+                workflow,
+                decision.step.key,
+                result.outcome,
+            )
+
+        # Update Step progress.
+        step.update(
+            status=result.status,
+            step_run_id=str(uuid4()),
+            outcome=result.outcome,
+        )
+
+        # Update Job progress.
+        if result.status == "waiting":
+            data["status"] = "waiting"
+
+        elif result.status == "failed":
+            data["status"] = "failed"
+
+        elif target == "$declined":
+            data["status"] = "declined"
+
+        else:
+            if target == "$completed":
+                data["status"] = "completed"
+                next_index = len(step_keys)
+
+            else:
+                data["status"] = "running"
+                next_index = step_keys.index(target)
+
+            # Mark unselected Steps as skipped.
+            for skipped in data["steps"][index + 1:next_index]:
+
+                if skipped["status"] not in ("idle", "skipped"):
+                    raise ValueError(
+                        f"Cannot skip executed step: {skipped['key']}"
+                    )
+
+                skipped.update(
+                    status="skipped",
+                    step_run_id=None,
+                    outcome=None,
+                )
+
+        # Validate and replace runtime Job progress.
+        updated_job = JobProgress.model_validate(data)
+
+        self.state.job = updated_job
+
+        return updated_job   
+
+
+    @router(commit_result)
+    def route_result(self) -> Literal[
+        "continue_job",
+        "finish_job",
+    ]:
+        job = self.state.job
+
+        if job is None:
+            raise ValueError("Job progress is required")
+
+        if job.status == "running":
+            return "continue_job"
+
+        if job.status in (
+            "waiting",
+            "completed",
+            "declined",
+            "failed",
+        ):
+            return "finish_job"
+
+        raise ValueError(
+            f"Unexpected job status: {job.status}"
+        )    
     
 
     def resolve_transition(
