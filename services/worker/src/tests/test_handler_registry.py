@@ -3,9 +3,9 @@ from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
+from handlers.registry import HandlerRegistry
 
 from backend_core.schemas.workflow import StepResult
-from handlers.registry import HandlerRegistry
 
 
 # Test 1: Register and resolve
