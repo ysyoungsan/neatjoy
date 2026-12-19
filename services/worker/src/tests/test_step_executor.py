@@ -11,7 +11,10 @@ from backend_core.schemas.workflow import (
 
 from backend_core.schemas.state import StateData
 
-from executors.step_executor import StepExecutor
+from executors.step_executor import (
+    MISSING_INPUT,
+    StepExecutor,
+)
 from handlers.registry import HandlerRegistry
 from schemas import StepExecutionContext
 
@@ -224,3 +227,209 @@ def test_input_provisioning_error(
         executor.execute(step, context)
 
     handler.assert_not_called()
+
+
+
+# Test 6: Provision inputs from multiple sources
+
+def test_provision_multiple_inputs(
+    step,
+    context,
+    registry,
+):
+    data = step.model_dump(mode="json")
+
+    data["inputs"].extend([
+        {
+            "key": "pricing_rules",
+            "source": "context",
+        },
+        {
+            "key": "condition_assessment",
+            "source": "output",
+        },
+    ])
+
+    step = StepDefinition.model_validate(data)
+
+    ticket_resolver = Mock(
+        return_value={"bathrooms": 2}
+    )
+
+    context_resolver = Mock(
+        return_value={"price_per_bathroom": 75}
+    )
+
+    output_resolver = Mock(
+        return_value={"condition": "regular"}
+    )
+
+    handler = Mock(
+        return_value=StepResult(status="completed")
+    )
+
+    registry.register(step.handler, handler)
+
+    executor = StepExecutor(
+        handler_registry=registry,
+        input_resolvers={
+            "ticket": ticket_resolver,
+            "context": context_resolver,
+            "output": output_resolver,
+        },
+    )
+
+    executor.execute(step, context)
+
+    ticket_resolver.assert_called_once_with(
+        "booking_request",
+        context,
+    )
+
+    context_resolver.assert_called_once_with(
+        "pricing_rules",
+        context,
+    )
+
+    output_resolver.assert_called_once_with(
+        "condition_assessment",
+        context,
+    )
+
+    handler.assert_called_once_with({
+        "booking_request": {"bathrooms": 2},
+        "pricing_rules": {"price_per_bathroom": 75},
+        "condition_assessment": {"condition": "regular"},
+    })
+
+
+# Test 7: Required and optional missing inputs
+
+@pytest.mark.parametrize("required", [True, False])
+def test_missing_input(
+    step,
+    context,
+    registry,
+    required,
+):
+    data = step.model_dump(mode="json")
+    data["inputs"][0]["required"] = required
+
+    step = StepDefinition.model_validate(data)
+
+    handler = Mock(
+        return_value=StepResult(status="completed")
+    )
+
+    registry.register(step.handler, handler)
+
+    executor = StepExecutor(
+        handler_registry=registry,
+        input_resolvers={
+            "ticket": Mock(return_value=MISSING_INPUT),
+        },
+    )
+
+    if required:
+        with pytest.raises(
+            ValueError,
+            match="Required input is missing",
+        ):
+            executor.execute(step, context)
+
+        handler.assert_not_called()
+
+    else:
+        executor.execute(step, context)
+
+        handler.assert_called_once_with({})
+
+
+# Test 8: Unregistered input resolver
+
+@pytest.mark.parametrize("required", [True, False])
+def test_unregistered_input_resolver(
+    step,
+    context,
+    registry,
+    required,
+):
+    data = step.model_dump(mode="json")
+    data["inputs"][0]["required"] = required
+
+    step = StepDefinition.model_validate(data)
+
+    handler = Mock()
+
+    registry.register(step.handler, handler)
+
+    executor = StepExecutor(
+        handler_registry=registry,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="No input resolver registered",
+    ):
+        executor.execute(step, context)
+
+    handler.assert_not_called()
+
+
+# Test 9: Resolver execution error
+
+def test_resolver_execution_error(
+    step,
+    context,
+    registry,
+):
+    handler = Mock()
+
+    registry.register(step.handler, handler)
+
+    executor = StepExecutor(
+        handler_registry=registry,
+        input_resolvers={
+            "ticket": Mock(
+                side_effect=RuntimeError(
+                    "Database connection failed"
+                )
+            ),
+        },
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database connection failed",
+    ):
+        executor.execute(step, context)
+
+    handler.assert_not_called()
+
+
+# Test 10: No declared inputs
+
+def test_no_declared_inputs(
+    step,
+    context,
+    registry,
+):
+    data = step.model_dump(mode="json")
+    data["inputs"] = []
+
+    step = StepDefinition.model_validate(data)
+
+    handler = Mock(
+        return_value=StepResult(status="completed")
+    )
+
+    registry.register(step.handler, handler)
+
+    executor = StepExecutor(
+        handler_registry=registry,
+    )
+
+    executor.execute(step, context)
+
+    handler.assert_called_once_with({})
+
