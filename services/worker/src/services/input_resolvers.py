@@ -1,7 +1,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from uuid import UUID
 
 from executors.step_executor import MISSING_INPUT
@@ -333,3 +333,120 @@ class StateInputResolver:
         raise ValueError(
             f"Unsupported state input key: {key}"
         )
+
+
+
+class DatabaseRecord(Protocol):
+
+    @property
+    def id(self) -> UUID:
+        ...
+
+
+class DatabaseTicketRecord(DatabaseRecord, Protocol):
+
+    @property
+    def customer_property_id(self) -> UUID | None:
+        ...
+
+
+class CustomerPropertyRecord(DatabaseRecord, Protocol):
+
+    @property
+    def customer_id(self) -> UUID:
+        ...
+
+    @property
+    def property_id(self) -> UUID:
+        ...
+
+
+RecordT = TypeVar(
+    "RecordT",
+    bound=DatabaseRecord,
+)
+
+
+class DatabaseInputResolver:
+    """Resolves existing business records through Ticket relationships."""
+
+    def __init__(
+        self,
+        load_ticket: Callable[
+            [UUID], DatabaseTicketRecord | None
+        ],
+        load_customer_property: Callable[
+            [UUID], CustomerPropertyRecord | None
+        ],
+        load_customer: Callable[
+            [UUID], DatabaseRecord | None
+        ],
+        load_property: Callable[
+            [UUID], DatabaseRecord | None
+        ],
+    ):
+        self._load_ticket = load_ticket
+        self._load_customer_property = load_customer_property
+        self._load_customer = load_customer
+        self._load_property = load_property
+
+    def __call__(
+        self,
+        key: str,
+        context: StepExecutionContext,
+    ) -> Any:
+
+        if key not in ("customer", "property"):
+            raise ValueError(
+                f"Unsupported database input key: {key}"
+            )
+
+        ticket = self._load_checked(
+            "Ticket",
+            context.state_data.ticket.id,
+            self._load_ticket,
+        )
+
+        if ticket.customer_property_id is None:
+            return MISSING_INPUT
+
+        customer_property = self._load_checked(
+            "CustomerProperty",
+            ticket.customer_property_id,
+            self._load_customer_property,
+        )
+
+        if key == "customer":
+            return self._load_checked(
+                "Customer",
+                customer_property.customer_id,
+                self._load_customer,
+            )
+
+        return self._load_checked(
+            "Property",
+            customer_property.property_id,
+            self._load_property,
+        )
+
+    @staticmethod
+    def _load_checked(
+        entity: str,
+        record_id: UUID,
+        loader: Callable[[UUID], RecordT | None],
+    ) -> RecordT:
+
+        record = loader(record_id)
+
+        if record is None:
+            raise LookupError(
+                f"{entity} not found: {record_id}"
+            )
+
+        if record.id != record_id:
+            raise ValueError(
+                f"{entity} ID mismatch"
+            )
+
+        return record
+

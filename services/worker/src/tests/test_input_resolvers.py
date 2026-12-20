@@ -13,11 +13,12 @@ from schemas import StepExecutionContext
 from dataclasses import replace
 
 from services.input_resolvers import (
+    JobContextBundle,
     TicketInputResolver,
     ContextInputResolver,
     OutputInputResolver, 
     StateInputResolver,
-    JobContextBundle,
+    DatabaseInputResolver,
 )
 
 
@@ -1031,4 +1032,203 @@ def test_unsupported_state_input(context):
         match="Unsupported state input key",
     ):
         resolver("unknown_input", context)
+
+
+
+# DatabaseInputResolver fixture
+
+@pytest.fixture
+def database_case(context):
+    customer = SimpleNamespace(
+        id=uuid4(),
+        name="Alex",
+    )
+
+    property_record = SimpleNamespace(
+        id=uuid4(),
+        suburb="Box Hill",
+    )
+
+    customer_property = SimpleNamespace(
+        id=uuid4(),
+        customer_id=customer.id,
+        property_id=property_record.id,
+    )
+
+    ticket = SimpleNamespace(
+        id=context.state_data.ticket.id,
+        customer_property_id=customer_property.id,
+    )
+
+    records = {
+        "ticket": ticket,
+        "customer_property": customer_property,
+        "customer": customer,
+        "property": property_record,
+    }
+
+    loaders = {
+        key: Mock(return_value=record)
+        for key, record in records.items()
+    }
+
+    resolver = DatabaseInputResolver(
+        load_ticket=loaders["ticket"],
+        load_customer_property=loaders["customer_property"],
+        load_customer=loaders["customer"],
+        load_property=loaders["property"],
+    )
+
+    return SimpleNamespace(
+        context=context,
+        records=records,
+        loaders=loaders,
+        resolver=resolver,
+    )
+
+
+# Test 34: Resolve database inputs
+
+@pytest.mark.parametrize(
+    "key",
+    ["customer", "property"],
+)
+def test_resolve_database_input(database_case, key):
+    case = database_case
+
+    result = case.resolver(
+        key,
+        case.context,
+    )
+
+    assert result is case.records[key]
+
+    case.loaders["ticket"].assert_called_once_with(
+        case.context.state_data.ticket.id
+    )
+
+    case.loaders["customer_property"].assert_called_once_with(
+        case.records["ticket"].customer_property_id
+    )
+
+    case.loaders[key].assert_called_once_with(
+        case.records[key].id
+    )
+
+    other_key = (
+        "property" if key == "customer" else "customer"
+    )
+
+    case.loaders[other_key].assert_not_called()
+
+
+# Test 35: Guest Ticket without CustomerProperty
+
+@pytest.mark.parametrize(
+    "key",
+    ["customer", "property"],
+)
+def test_guest_ticket_database_input(database_case, key):
+    case = database_case
+
+    case.records["ticket"].customer_property_id = None
+
+    result = case.resolver(
+        key,
+        case.context,
+    )
+
+    assert result is MISSING_INPUT
+
+    case.loaders["customer_property"].assert_not_called()
+    case.loaders["customer"].assert_not_called()
+    case.loaders["property"].assert_not_called()
+
+
+# Test 36: Missing or mismatched database records
+
+@pytest.mark.parametrize(
+    "loader_key, input_key, entity",
+    [
+        ("ticket", "customer", "Ticket"),
+        (
+            "customer_property",
+            "customer",
+            "CustomerProperty",
+        ),
+        ("customer", "customer", "Customer"),
+        ("property", "property", "Property"),
+    ],
+)
+@pytest.mark.parametrize(
+    "problem",
+    ["missing", "id_mismatch"],
+)
+def test_invalid_database_record(
+    database_case,
+    loader_key,
+    input_key,
+    entity,
+    problem,
+):
+    case = database_case
+
+    if problem == "missing":
+        case.loaders[loader_key].return_value = None
+
+        error_type = LookupError
+        error = f"{entity} not found"
+
+    else:
+        case.records[loader_key].id = uuid4()
+
+        error_type = ValueError
+        error = f"{entity} ID mismatch"
+
+    with pytest.raises(error_type, match=error):
+        case.resolver(
+            input_key,
+            case.context,
+        )
+
+
+# Test 37: Unsupported database input key
+
+def test_unsupported_database_input(database_case):
+    case = database_case
+
+    with pytest.raises(
+        ValueError,
+        match="Unsupported database input key",
+    ):
+        case.resolver(
+            "unknown_entity",
+            case.context,
+        )
+
+    for loader in case.loaders.values():
+        loader.assert_not_called()
+
+
+# Test 38: Repository execution error
+
+def test_database_repository_error(database_case):
+    case = database_case
+
+    case.loaders["customer_property"].side_effect = (
+        RuntimeError("Database connection failed")
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database connection failed",
+    ):
+        case.resolver(
+            "customer",
+            case.context,
+        )
+
+    case.loaders["customer"].assert_not_called()
+    case.loaders["property"].assert_not_called()
+
 
