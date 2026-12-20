@@ -138,3 +138,167 @@ class ContextInputResolver:
         return deepcopy(
             matches[0].content_json
         )
+
+
+
+class JobOutputRecord(Protocol):
+
+    @property
+    def id(self) -> UUID:
+        ...
+
+    @property
+    def job_id(self) -> UUID:
+        ...
+
+    @property
+    def key(self) -> str:
+        ...
+
+    @property
+    def type(self) -> str:
+        ...
+
+    @property
+    def value_json(self) -> Any:
+        ...
+
+
+class OutputInputResolver:
+    """Resolves previously produced JobOutputs."""
+
+    def __init__(
+        self,
+        load_job_output: Callable[
+            [UUID], JobOutputRecord | None
+        ],
+        resolve_reference: Callable[
+            [str, UUID, StepExecutionContext], Any
+        ],
+        resolve_file: Callable[
+            [dict[str, Any], StepExecutionContext], Any
+        ],
+    ):
+        self._load_job_output = load_job_output
+        self._resolve_reference = resolve_reference
+        self._resolve_file = resolve_file
+
+    def __call__(
+        self,
+        key: str,
+        context: StepExecutionContext,
+    ) -> Any:
+
+        output_id = context.state_data.outputs.get(key)
+
+        if output_id is None:
+            return MISSING_INPUT
+
+        output = self._load_job_output(output_id)
+
+        if output is None:
+            raise LookupError(
+                f"JobOutput not found: {output_id}"
+            )
+
+        if output.id != output_id:
+            raise ValueError("JobOutput ID mismatch")
+
+        if output.key != key:
+            raise ValueError("JobOutput key mismatch")
+
+        # Allow outputs from the current or earlier Jobs.
+        job_ids = [
+            job.id
+            for job in context.state_data.jobs
+        ]
+
+        current_index = job_ids.index(context.job_id)
+
+        if output.job_id not in job_ids[:current_index + 1]:
+            raise ValueError(
+                "JobOutput does not belong to current or earlier Job"
+            )
+
+        if output.type == "value":
+            return deepcopy(output.value_json)
+
+        if output.type == "reference":
+            return self._resolve_reference_output(
+                output,
+                context,
+            )
+
+        if output.type == "file":
+            return self._resolve_file_output(
+                output,
+                context,
+            )
+
+        raise ValueError(
+            f"Unsupported JobOutput type: {output.type}"
+        )
+
+    def _resolve_reference_output(
+        self,
+        output: JobOutputRecord,
+        context: StepExecutionContext,
+    ) -> Any:
+
+        value = output.value_json
+
+        if not isinstance(value, dict):
+            raise ValueError("Invalid reference output")
+
+        entity = value.get("entity")
+        record_id = value.get("id")
+
+        if (
+            not isinstance(entity, str)
+            or not entity.strip()
+            or not isinstance(record_id, str)
+        ):
+            raise ValueError("Invalid reference output")
+
+        try:
+            record_id = UUID(record_id)
+
+        except ValueError as error:
+            raise ValueError(
+                "Invalid reference output ID"
+            ) from error
+
+        record = self._resolve_reference(
+            entity,
+            record_id,
+            context,
+        )
+
+        if record is None or record is MISSING_INPUT:
+            raise LookupError(
+                f"Referenced record not found: {entity} {record_id}"
+            )
+
+        return record
+
+    def _resolve_file_output(
+        self,
+        output: JobOutputRecord,
+        context: StepExecutionContext,
+    ) -> Any:
+
+        value = output.value_json
+
+        if not isinstance(value, dict) or not value:
+            raise ValueError("Invalid file output")
+
+        file = self._resolve_file(
+            deepcopy(value),
+            context,
+        )
+
+        if file is None or file is MISSING_INPUT:
+            raise LookupError("Referenced file not found")
+
+        return file
+

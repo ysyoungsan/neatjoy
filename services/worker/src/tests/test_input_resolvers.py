@@ -17,6 +17,7 @@ from services.input_resolvers import (
     ContextInputResolver,
     JobContextBundle,
 )
+from services.input_resolvers import OutputInputResolver
 
 
 @pytest.fixture
@@ -545,3 +546,361 @@ def test_context_version_pinning(context_with_job_context):
         old_bundle.id,
     ]
 
+
+
+# OutputInputResolver fixture
+
+@pytest.fixture
+def output_case(context):
+    data = context.model_dump(mode="json")
+
+    output_id = uuid4()
+
+    data["state_data"]["outputs"]["result"] = str(
+        output_id
+    )
+
+    context = StepExecutionContext.model_validate(data)
+
+    output = SimpleNamespace(
+        id=output_id,
+        job_id=context.job_id,
+        key="result",
+        type="value",
+        value_json={"condition": "regular"},
+    )
+
+    loader = Mock(return_value=output)
+    reference_resolver = Mock()
+    file_resolver = Mock()
+
+    resolver = OutputInputResolver(
+        load_job_output=loader,
+        resolve_reference=reference_resolver,
+        resolve_file=file_resolver,
+    )
+
+    return SimpleNamespace(
+        context=context,
+        output=output,
+        loader=loader,
+        reference_resolver=reference_resolver,
+        file_resolver=file_resolver,
+        resolver=resolver,
+    )
+
+
+# Test 17: Resolve value output
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"condition": "regular"},
+        None,
+        False,
+        0,
+    ],
+)
+def test_resolve_value_output(output_case, value):
+    case = output_case
+
+    case.output.value_json = value
+
+    result = case.resolver("result", case.context)
+
+    assert result == value
+
+    if isinstance(value, dict):
+        assert result is not value
+
+    case.loader.assert_called_once_with(
+        case.output.id
+    )
+
+    case.reference_resolver.assert_not_called()
+    case.file_resolver.assert_not_called()
+
+
+# Test 18: Missing output selection
+
+def test_missing_output_selection(output_case):
+    case = output_case
+
+    result = case.resolver(
+        "unknown_output",
+        case.context,
+    )
+
+    assert result is MISSING_INPUT
+
+    case.loader.assert_not_called()
+
+
+# Test 19: Invalid JobOutput
+
+@pytest.mark.parametrize(
+    "invalid_field, error_type, error",
+    [
+        (
+            "missing",
+            LookupError,
+            "JobOutput not found",
+        ),
+        (
+            "id",
+            ValueError,
+            "JobOutput ID mismatch",
+        ),
+        (
+            "key",
+            ValueError,
+            "JobOutput key mismatch",
+        ),
+        (
+            "job_id",
+            ValueError,
+            "JobOutput does not belong",
+        ),
+    ],
+)
+def test_invalid_job_output(
+    output_case,
+    invalid_field,
+    error_type,
+    error,
+):
+    case = output_case
+
+    if invalid_field == "missing":
+        case.loader.return_value = None
+
+    elif invalid_field == "key":
+        case.output.key = "wrong_key"
+
+    else:
+        setattr(
+            case.output,
+            invalid_field,
+            uuid4(),
+        )
+
+    with pytest.raises(error_type, match=error):
+        case.resolver("result", case.context)
+
+
+# Test 20: Output from an earlier Job
+
+def test_output_from_earlier_job(output_case):
+    case = output_case
+
+    earlier_job_id = uuid4()
+
+    data = case.context.model_dump(mode="json")
+
+    data["state_data"]["jobs"].insert(
+        0,
+        {
+            "id": str(earlier_job_id),
+            "workflow_id": str(uuid4()),
+            "status": "completed",
+            "steps": [
+                {
+                    "key": "previous_step",
+                    "status": "completed",
+                    "step_run_id": str(uuid4()),
+                }
+            ],
+        },
+    )
+
+    context = StepExecutionContext.model_validate(data)
+
+    case.output.job_id = earlier_job_id
+
+    result = case.resolver("result", context)
+
+    assert result == case.output.value_json
+
+
+# Test 21: Resolve reference output
+
+@pytest.mark.parametrize(
+    "entity",
+    ["Quote", "Approval", "InputRequest"],
+)
+def test_resolve_reference_output(output_case, entity):
+    case = output_case
+
+    record_id = uuid4()
+
+    case.output.type = "reference"
+
+    case.output.value_json = {
+        "entity": entity,
+        "id": str(record_id),
+    }
+
+    record = SimpleNamespace(id=record_id)
+
+    case.reference_resolver.return_value = record
+
+    result = case.resolver(
+        "result",
+        case.context,
+    )
+
+    assert result is record
+
+    case.reference_resolver.assert_called_once_with(
+        entity,
+        record_id,
+        case.context,
+    )
+
+    case.file_resolver.assert_not_called()
+
+
+# Test 22: Invalid reference output
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "invalid",
+        {"entity": "Quote"},
+        {"entity": "Quote", "id": "invalid_uuid"},
+    ],
+)
+def test_invalid_reference_output(output_case, value):
+    case = output_case
+
+    case.output.type = "reference"
+    case.output.value_json = value
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid reference output",
+    ):
+        case.resolver("result", case.context)
+
+    case.reference_resolver.assert_not_called()
+
+
+# Test 23: Referenced record not found
+
+def test_referenced_record_not_found(output_case):
+    case = output_case
+
+    case.output.type = "reference"
+
+    case.output.value_json = {
+        "entity": "Quote",
+        "id": str(uuid4()),
+    }
+
+    case.reference_resolver.return_value = None
+
+    with pytest.raises(
+        LookupError,
+        match="Referenced record not found",
+    ):
+        case.resolver("result", case.context)
+
+
+# Test 24: Resolve file output
+
+def test_resolve_file_output(output_case):
+    case = output_case
+
+    case.output.type = "file"
+
+    case.output.value_json = {
+        "bucket": "quotes",
+        "path": "quote.pdf",
+    }
+
+    case.file_resolver.return_value = {
+        "bucket": "quotes",
+        "path": "quote.pdf",
+    }
+
+    result = case.resolver(
+        "result",
+        case.context,
+    )
+
+    assert result == case.output.value_json
+
+    case.file_resolver.assert_called_once_with(
+        case.output.value_json,
+        case.context,
+    )
+
+    case.reference_resolver.assert_not_called()
+
+
+# Test 25: Invalid file output
+
+def test_invalid_file_output(output_case):
+    case = output_case
+
+    case.output.type = "file"
+    case.output.value_json = {}
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid file output",
+    ):
+        case.resolver("result", case.context)
+
+    case.file_resolver.assert_not_called()
+
+
+# Test 26: Referenced file not found
+
+def test_referenced_file_not_found(output_case):
+    case = output_case
+
+    case.output.type = "file"
+
+    case.output.value_json = {
+        "bucket": "quotes",
+        "path": "quote.pdf",
+    }
+
+    case.file_resolver.return_value = None
+
+    with pytest.raises(
+        LookupError,
+        match="Referenced file not found",
+    ):
+        case.resolver("result", case.context)
+
+
+# Test 27: Unsupported output type
+
+def test_unsupported_output_type(output_case):
+    case = output_case
+
+    case.output.type = "unknown"
+
+    with pytest.raises(
+        ValueError,
+        match="Unsupported JobOutput type",
+    ):
+        case.resolver("result", case.context)
+
+
+# Test 28: Repository error
+
+def test_output_repository_error(output_case):
+    case = output_case
+
+    case.loader.side_effect = RuntimeError(
+        "Database connection failed"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database connection failed",
+    ):
+        case.resolver("result", case.context)
