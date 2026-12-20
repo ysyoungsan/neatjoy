@@ -15,6 +15,7 @@ from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
+from .job_output import JobOutputRepository
 
 from backend_core.schemas.state import (
     StateData,
@@ -57,6 +58,12 @@ class StagedStepRun:
     target: str | None
     result: StepResult
     step_definition: StepDefinition
+
+
+@dataclass(frozen=True)
+class FinalisedStepRun:
+    state_version: int
+    state_data: StateData
 
 
 class StepRunRepository:
@@ -265,6 +272,61 @@ class StepRunRepository:
             step_run_id=step_run.id,
             operation_key=operation_key,
             state_version=new_version,
+            state_data=updated_state,
+        )
+
+
+    def finalise_step_run(
+        self,
+        *,
+        ticket_id: UUID,
+        job_id: UUID,
+        job_attempt_id: UUID,
+        lease_token: UUID,
+        expected_state_version: int,
+        step_run_id: UUID,
+        result: StepResult,
+        resolve_transition: TransitionResolver,
+        error_json: dict | None = None,
+    ) -> FinalisedStepRun:
+        """Finalise a StepRun within the caller's transaction.
+
+        The caller must commit on success or roll back on error.
+        """
+
+        # 1. Validate ownership and finalise execution records.
+        staged = self._stage_step_run_finalisation(
+            ticket_id=ticket_id,
+            job_id=job_id,
+            job_attempt_id=job_attempt_id,
+            lease_token=lease_token,
+            expected_state_version=expected_state_version,
+            step_run_id=step_run_id,
+            result=result,
+            resolve_transition=resolve_transition,
+            error_json=error_json,
+        )
+
+        # 2. Create or reuse JobOutputs.
+        output_repository = JobOutputRepository(
+            self._session
+        )
+
+        output_ids = output_repository.stage_outputs(
+            staged
+        )
+
+        # 3. Update logical State progress.
+        updated_state = self._stage_state_update(
+            staged,
+            output_ids,
+        )
+
+        # 4. Flush all remaining database changes.
+        self._session.flush()
+
+        return FinalisedStepRun(
+            state_version=staged.state.version,
             state_data=updated_state,
         )
 
@@ -513,7 +575,6 @@ class StepRunRepository:
             result=result,
             step_definition=workflow.steps[step_index],
         )
-
 
 
     def _stage_state_update(

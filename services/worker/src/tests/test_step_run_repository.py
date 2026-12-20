@@ -9,7 +9,15 @@ import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
-from backend_core.repositories.step_run import StagedStepRun, StepRunRepository
+from backend_core.db.models.job import Job
+from backend_core.db.models.job_attempt import JobAttempt
+from backend_core.db.models.job_output import JobOutput
+from backend_core.db.models.step_run import StepRun
+from backend_core.db.models.workflow import Workflow
+from backend_core.repositories.job_output import JobOutputRepository
+from backend_core.repositories.step_run import (
+    FinalisedStepRun, StagedStepRun, StepRunRepository,
+)
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import StepResult, WorkflowDefinition
 
@@ -808,3 +816,286 @@ def test_state_update_invalid_staged_run(state_update_case, field):
     value = {"id": uuid4(), "status": "running", "outcome": "rejected", "ended_at": None}[field]
     setattr(case.run, field, value)
     assert_state_update_rejected(case, ValueError, "Invalid staged StepRun")
+
+
+# Complete finalisation tests. The Session is mocked: these tests verify
+# orchestration and staged changes, not real PostgreSQL commit/rollback.
+
+@pytest.fixture
+def complete_finalisation_case(repository_case):
+    case = repository_case
+    definition = case.workflow.model_dump(mode="json")
+    definition["steps"][0]["transitions"] = {
+        "valid": "generate_quote",
+        "already_processed": "$completed",
+        "rejected": "$declined",
+    }
+    definition["steps"][0]["outputs"] = [
+        {"key": "approval", "type": "reference", "entity": "Approval", "required": False},
+    ]
+    case.workflow = WorkflowDefinition.model_validate(definition)
+    case.workflow_record.definition = definition
+    case.kwargs["step"] = case.workflow.steps[0]
+    case = prepare_finalisation_case(case)
+
+    case.created_outputs = []
+    case.session.add_all.side_effect = case.created_outputs.extend
+
+    # Simulate ORM-assigned output IDs on flush.
+    def flush_outputs():
+        for output in case.created_outputs:
+            if output.id is None:
+                output.id = uuid4()
+
+    case.session.flush.side_effect = flush_outputs
+    case.approval = {"entity": "Approval", "id": str(uuid4())}
+    case.finalisation_kwargs["result"] = StepResult(
+        status="completed", outcome="valid", outputs={"approval": case.approval},
+    )
+    return case
+
+
+# Test 26: Complete finalisation using all three real staging methods.
+@pytest.mark.parametrize(
+    "status, outcome, target, job_status, next_status, run_status, publish",
+    [
+        ("completed", "valid", "generate_quote", "running", "idle", "completed", True),
+        ("completed", "already_processed", "$completed", "completed", "skipped", "completed", True),
+        ("completed", "rejected", "$declined", "declined", "idle", "completed", False),
+        ("waiting", None, None, "waiting", "idle", "yielded", True),
+        ("failed", None, None, "failed", "idle", "failed", False),
+    ],
+    ids=["advance", "early_completion", "declined", "waiting", "failed"],
+)
+def test_complete_finalisation(
+    complete_finalisation_case, status, outcome, target,
+    job_status, next_status, run_status, publish,
+):
+    case = complete_finalisation_case
+    before = StateData.model_validate(case.state.data)
+    outputs = {"approval": case.approval} if publish else {}
+    error_json = {"code": "API_TIMEOUT", "retryable": True} if status == "failed" else None
+    case.finalisation_kwargs.update(
+        result=StepResult(status=status, outcome=outcome, outputs=outputs),
+        error_json=error_json,
+    )
+    case.transition_resolver.return_value = target
+
+    finalised = case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert isinstance(finalised, FinalisedStepRun)
+    assert finalised.state_version == case.state.version == 7
+    assert finalised.state_data == StateData.model_validate(case.state.data)
+    assert case.run.status == run_status
+    assert case.run.outcome == outcome
+    assert case.run.ended_at == case.finalised_at
+    assert case.run.error_json == error_json
+    assert finalised.state_data.ticket == before.ticket
+    assert finalised.state_data.jobs[0] == before.jobs[0]
+    job = finalised.state_data.jobs[1]
+    assert job.status == job_status
+    assert job.steps[0].status == status
+    assert job.steps[0].outcome == outcome
+    assert job.steps[0].step_run_id == case.run.id
+    assert job.steps[1].status == next_status
+    assert job.steps[1].step_run_id is None
+
+    if publish:
+        assert len(case.created_outputs) == 1
+        output = case.created_outputs[0]
+        assert output.job_id == job.id
+        assert output.produced_by_step_run_id == case.run.id
+        assert output.key == "approval"
+        assert output.type == "reference"
+        assert output.value_json == case.approval
+        assert finalised.state_data.outputs == {**before.outputs, "approval": output.id}
+        case.session.add_all.assert_called_once()
+        assert case.session.flush.call_count == 2
+    else:
+        assert finalised.state_data.outputs == before.outputs
+        case.session.add_all.assert_not_called()
+        case.session.flush.assert_called_once_with()
+
+    if status == "completed":
+        case.transition_resolver.assert_called_once_with(case.workflow, "validate_request", outcome)
+    else:
+        case.transition_resolver.assert_not_called()
+    # Transaction ownership belongs to the caller.
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 27: Reuse a selected output produced by an earlier yielded StepRun.
+# This simulates existing provenance; starting a waiting Step is not tested here.
+def test_complete_finalisation_reuses_output(complete_finalisation_case):
+    case = complete_finalisation_case
+    prior_attempt = SimpleNamespace(id=uuid4(), job_id=case.job_record.id)
+    prior_run = SimpleNamespace(
+        id=uuid4(), job_attempt_id=prior_attempt.id, step_key=case.run.step_key,
+        status="yielded", ended_at=case.now,
+    )
+    prior_output = SimpleNamespace(
+        id=uuid4(), job_id=case.job_record.id, produced_by_step_run_id=prior_run.id,
+        key="approval", type="reference", value_json=deepcopy(case.approval),
+    )
+    case.state.data["outputs"]["approval"] = str(prior_output.id)
+    records = {
+        (Job, case.job_record.id): case.job_record,
+        (Workflow, case.workflow_record.id): case.workflow_record,
+        (JobOutput, prior_output.id): prior_output,
+        (StepRun, prior_run.id): prior_run,
+        (JobAttempt, prior_attempt.id): prior_attempt,
+    }
+    case.session.get.side_effect = lambda cls, record_id, **kwargs: records.get((cls, record_id))
+    before = StateData.model_validate(case.state.data)
+
+    finalised = case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert finalised.state_version == 7
+    assert finalised.state_data.outputs == before.outputs
+    assert prior_output.produced_by_step_run_id == prior_run.id
+    assert prior_run.status == "yielded"
+    assert case.run.status == "completed"
+    case.session.add_all.assert_not_called()
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 28: All stages use the same Session in the required order.
+def test_finalisation_stage_order(complete_finalisation_case, monkeypatch):
+    case = complete_finalisation_case
+    events = []
+    stage_run = case.repository._stage_step_run_finalisation
+    stage_outputs = JobOutputRepository.stage_outputs
+    stage_state = case.repository._stage_state_update
+    flush = case.session.flush.side_effect
+
+    def record_run(**kwargs):
+        events.append("step_run")
+        return stage_run(**kwargs)
+
+    def record_outputs(repository, staged):
+        assert repository._session is case.session
+        events.append("outputs")
+        return stage_outputs(repository, staged)
+
+    def record_state(staged, output_ids):
+        events.append("state")
+        return stage_state(staged, output_ids)
+
+    def record_flush():
+        events.append("flush")
+        flush()
+
+    monkeypatch.setattr(case.repository, "_stage_step_run_finalisation", record_run)
+    monkeypatch.setattr(JobOutputRepository, "stage_outputs", record_outputs)
+    monkeypatch.setattr(case.repository, "_stage_state_update", record_state)
+    case.session.flush.side_effect = record_flush
+
+    case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert events == ["step_run", "outputs", "flush", "state", "flush"]
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 29: Invalid execution ownership/version prevents subsequent writes.
+@pytest.mark.parametrize(
+    "problem, error_type, message",
+    [
+        ("no_transaction", RuntimeError, "An active transaction is required"),
+        ("stale_version", ValueError, "State version mismatch"),
+        ("invalid_lease", ValueError, "Invalid lease token"),
+    ],
+)
+def test_complete_finalisation_rejects_invalid_start(
+    complete_finalisation_case, monkeypatch, problem, error_type, message,
+):
+    case = complete_finalisation_case
+    original = deepcopy(case.state.data)
+    output_stage = Mock()
+    state_stage = Mock()
+    monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
+    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    if problem == "no_transaction":
+        case.session.in_transaction.return_value = False
+    elif problem == "stale_version":
+        case.finalisation_kwargs["expected_state_version"] = 5
+    else:
+        case.finalisation_kwargs["lease_token"] = uuid4()
+
+    with pytest.raises(error_type, match=message):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    output_stage.assert_not_called()
+    state_stage.assert_not_called()
+    assert case.run.status == "running"
+    assert case.state.data == original
+    assert case.state.version == 6
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 30: Invalid output prevents State staging. The caller must roll back
+# the already-staged StepRun changes; a mock cannot simulate ORM rollback.
+def test_complete_finalisation_output_error(complete_finalisation_case, monkeypatch):
+    case = complete_finalisation_case
+    original = deepcopy(case.state.data)
+    state_stage = Mock()
+    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    case.finalisation_kwargs["result"] = StepResult(
+        status="completed", outcome="valid", outputs={"undeclared": True},
+    )
+
+    with pytest.raises(ValueError, match="Undeclared output"):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    state_stage.assert_not_called()
+    assert case.state.data == original
+    assert case.state.version == 6
+    case.session.add_all.assert_not_called()
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 31: A State update error propagates after output staging.
+def test_complete_finalisation_state_error(complete_finalisation_case):
+    case = complete_finalisation_case
+    original = deepcopy(case.state.data)
+    # Deliberately simulate an invalid resolved destination.
+    case.transition_resolver.return_value = "unknown_step"
+
+    with pytest.raises(ValueError, match="Unknown resolved transition destination"):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert len(case.created_outputs) == 1
+    assert case.state.data == original
+    assert case.state.version == 6
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 32: A final flush failure must not be reported as success.
+def test_complete_finalisation_flush_error(complete_finalisation_case):
+    case = complete_finalisation_case
+    flush_outputs = case.session.flush.side_effect
+
+    def flush():
+        if case.state.version == 7:
+            raise RuntimeError("Final flush failed")
+        flush_outputs()
+
+    case.session.flush.side_effect = flush
+
+    with pytest.raises(RuntimeError, match="Final flush failed"):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert case.session.flush.call_count == 2
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    # In-memory mocks may still contain staged changes. Real rollback is
+    # the responsibility of the caller's transaction context manager.
