@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, URL
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -16,11 +16,15 @@ def postgres_engine():
         project_root / "infra" / "local" / ".env"
     )
 
-    database_url = make_url(
-        os.environ["LOCAL_SUPABASE_DB_PASSWORD"]
-    ).set(
+    from sqlalchemy import URL
+
+    database_url = URL.create(
+        drivername="postgresql+psycopg",
         username="neatjoy_app",
         password=os.environ["LOCAL_SUPABASE_APP_PASSWORD"],
+        host="127.0.0.1",
+        port=55322,
+        database="postgres",
     )
 
     # Protect against connecting to a remote database.
