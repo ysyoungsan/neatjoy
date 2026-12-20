@@ -269,7 +269,6 @@ class StepRunRepository:
         )
 
 
-
     def _stage_step_run_finalisation(
         self,
         *,
@@ -514,5 +513,155 @@ class StepRunRepository:
             result=result,
             step_definition=workflow.steps[step_index],
         )
+
+
+
+    def _stage_state_update(
+        self,
+        staged: StagedStepRun,
+        output_ids: dict[str, UUID],
+    ) -> StateData:
+        """Stage logical progress and output selections without committing."""
+
+        if not self._session.in_transaction():
+            raise RuntimeError(
+                "An active transaction is required"
+            )
+
+        state = staged.state
+        run = staged.step_run
+        result = staged.result
+
+        # 1. Verify the original State snapshot.
+        if StateData.model_validate(state.data) != staged.state_data:
+            raise ValueError(
+                "Staged State snapshot mismatch"
+            )
+
+        job = staged.state_data.jobs[staged.job_index]
+        progress = job.steps[staged.step_index]
+
+        expected_run_status = {
+            "completed": "completed",
+            "waiting": "yielded",
+            "failed": "failed",
+        }[result.status]
+
+        # 2. Verify execution consistency.
+        if (
+            job.status != "running"
+            or progress.status != "running"
+            or progress.step_run_id != run.id
+            or progress.key != run.step_key
+            or progress.key != staged.step_definition.key
+            or run.status != expected_run_status
+            or run.outcome != result.outcome
+            or run.ended_at is None
+        ):
+            raise ValueError("Invalid staged StepRun")
+
+        # 3. Validate output selections.
+        if set(output_ids) != set(result.outputs):
+            raise ValueError(
+                "Output selection keys do not match result"
+            )
+
+        if any(
+            not isinstance(value, UUID)
+            for value in output_ids.values()
+        ):
+            raise ValueError(
+                "Output selections must be UUIDs"
+            )
+
+        # 4. Prepare a working copy of State.
+        data = staged.state_data.model_dump(mode="json")
+
+        job_data = data["jobs"][staged.job_index]
+        steps = job_data["steps"]
+        index = staged.step_index
+        target = staged.target
+
+        # 5. Update Step progress.
+        steps[index].update(
+            status=result.status,
+            step_run_id=str(run.id),
+            outcome=result.outcome,
+        )
+
+        # 6. Update Job progress.
+        if result.status != "completed":
+
+            if target is not None:
+                raise ValueError(
+                    "Unfinished Step cannot have a transition"
+                )
+
+            job_data["status"] = result.status
+
+        elif target == "$declined":
+            job_data["status"] = "declined"
+
+        else:
+            if target == "$completed":
+                job_data["status"] = "completed"
+                next_index = len(steps)
+
+            else:
+                keys = [
+                    item["key"] for item in steps
+                ]
+
+                if target not in keys:
+                    raise ValueError(
+                        "Unknown resolved transition destination"
+                    )
+
+                next_index = keys.index(target)
+
+                if next_index <= index:
+                    raise ValueError(
+                        "Transition must point forward"
+                    )
+
+                if steps[next_index]["status"] != "idle":
+                    raise ValueError(
+                        "Next Step is not idle"
+                    )
+
+                job_data["status"] = "running"
+
+            # Mark bypassed Steps as skipped.
+            for skipped in steps[index + 1:next_index]:
+
+                if skipped["status"] not in ("idle", "skipped"):
+                    raise ValueError(
+                        f"Cannot skip executed step: {skipped['key']}"
+                    )
+
+                skipped.update(
+                    status="skipped",
+                    step_run_id=None,
+                    outcome=None,
+                )
+
+        # 7. Merge new or reused JobOutput references.
+        data["outputs"].update({
+            key: str(output_id)
+            for key, output_id in output_ids.items()
+        })
+
+        # 8. Validate the entire updated State.
+        updated_state = StateData.model_validate(data)
+
+        updated_data = updated_state.model_dump(
+            mode="json"
+        )
+
+        # 9. Stage database changes.
+        state.data = updated_data
+        state.version += 1
+
+        return updated_state
 
     

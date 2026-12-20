@@ -1,3 +1,4 @@
+from dataclasses import replace
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
-from backend_core.repositories.step_run import StepRunRepository
+from backend_core.repositories.step_run import StagedStepRun, StepRunRepository
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import StepResult, WorkflowDefinition
 
@@ -591,3 +592,219 @@ def test_invalid_finalisation_result(finalisation_case, result, error_json, mess
     case.finalisation_kwargs.update(result=result, error_json=error_json)
     assert_finalisation_rejected(case, ValueError, message)
     case.session.scalar.assert_not_called()
+
+
+# Atomic State update tests (staging only; no database commit).
+
+@pytest.fixture
+def state_update_case():
+    run_id = uuid4()
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    workflow = WorkflowDefinition.model_validate({
+        "schema_version": 2,
+        "steps": [
+            {"key": "validate_request", "type": "function", "handler": "validate_request"},
+            {"key": "assess_condition", "type": "agent", "handler": "assess_condition",
+             "transitions": {
+                 "requires_review": "owner_review", "regular": "generate_quote",
+                 "already_processed": "$completed", "rejected": "$declined",
+             },
+             "outputs": [
+                 {"key": "assessment", "type": "value", "required": False},
+             ]},
+            {"key": "owner_review", "type": "approval", "handler": "owner_review"},
+            {"key": "generate_quote", "type": "function", "handler": "generate_quote"},
+        ],
+    })
+    state_data = StateData.model_validate({
+        "ticket": {"id": str(uuid4()), "type": "booking", "status": "open"},
+        "jobs": [
+            {"id": str(uuid4()), "workflow_id": str(uuid4()), "status": "completed",
+             "steps": [{"key": "previous_step", "status": "completed", "step_run_id": str(uuid4())}]},
+            {"id": str(uuid4()), "workflow_id": str(uuid4()), "job_context_id": str(uuid4()),
+             "status": "running", "steps": [
+                 {"key": "validate_request", "status": "completed", "step_run_id": str(uuid4())},
+                 {"key": "assess_condition", "status": "running", "step_run_id": str(run_id)},
+                 {"key": "owner_review", "status": "idle"},
+                 {"key": "generate_quote", "status": "idle"},
+             ]},
+            {"id": str(uuid4()), "workflow_id": str(uuid4()), "status": "idle",
+             "steps": [{"key": "arrange_appointment", "status": "idle"}]},
+        ],
+        "outputs": {"assessment": str(uuid4()), "previous_output": str(uuid4())},
+    })
+    state = SimpleNamespace(data=state_data.model_dump(mode="json"), version=6)
+    run = SimpleNamespace(id=run_id, step_key="assess_condition", status="completed",
+                          outcome="regular", ended_at=now)
+    result = StepResult(status="completed", outcome="regular",
+                        outputs={"assessment": {"condition": "regular"}})
+    staged = StagedStepRun(
+        step_run=run, state=state, state_data=state_data, job_index=1, step_index=1,
+        target="generate_quote", result=result, step_definition=workflow.steps[1],
+    )
+    session = Mock(spec=Session)
+    session.in_transaction.return_value = True
+    return SimpleNamespace(
+        repository=StepRunRepository(session), session=session, state=state,
+        staged=staged, run=run, output_ids={"assessment": uuid4()},
+    )
+
+
+def set_state_update_result(case, status, outcome, target):
+    outputs = {} if status == "failed" else {"assessment": {"condition": "regular"}}
+    result = StepResult(status=status, outcome=outcome, outputs=outputs)
+    case.staged = replace(case.staged, result=result, target=target)
+    case.run.status = {"completed": "completed", "waiting": "yielded", "failed": "failed"}[status]
+    case.run.outcome = outcome
+    if status == "failed":
+        case.output_ids = {}
+
+
+def assert_state_update_rejected(case, error_type, message):
+    original_data = deepcopy(case.state.data)
+    original_version = case.state.version
+    with pytest.raises(error_type, match=message):
+        case.repository._stage_state_update(case.staged, case.output_ids)
+    assert case.state.data == original_data
+    assert case.state.version == original_version
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 17: Status mapping, forward transitions and preservation of unrelated State.
+@pytest.mark.parametrize(
+    "status, outcome, target, job_status, remaining_statuses",
+    [
+        ("completed", "requires_review", "owner_review", "running", ("idle", "idle")),
+        ("completed", "regular", "generate_quote", "running", ("skipped", "idle")),
+        ("completed", "already_processed", "$completed", "completed", ("skipped", "skipped")),
+        ("completed", "rejected", "$declined", "declined", ("idle", "idle")),
+        ("waiting", None, None, "waiting", ("idle", "idle")),
+        ("failed", None, None, "failed", ("idle", "idle")),
+    ],
+    ids=["next", "forward_skip", "early_completion", "declined", "waiting", "failed"],
+)
+def test_stage_state_result(state_update_case, status, outcome, target, job_status, remaining_statuses):
+    case = state_update_case
+    set_state_update_result(case, status, outcome, target)
+    original = case.staged.state_data.model_copy(deep=True)
+    updated = case.repository._stage_state_update(case.staged, case.output_ids)
+    assert updated == StateData.model_validate(case.state.data)
+    assert case.state.version == 7
+    assert updated.ticket == original.ticket
+    assert updated.jobs[0] == original.jobs[0]
+    assert updated.jobs[2] == original.jobs[2]
+    job = updated.jobs[1]
+    assert job.status == job_status
+    assert job.id == original.jobs[1].id
+    assert job.workflow_id == original.jobs[1].workflow_id
+    assert job.job_context_id == original.jobs[1].job_context_id
+    assert job.steps[0] == original.jobs[1].steps[0]
+    assert job.steps[1].status == status
+    assert job.steps[1].outcome == outcome
+    assert job.steps[1].step_run_id == case.run.id
+    assert tuple(step.status for step in job.steps[2:]) == remaining_statuses
+    for step in job.steps[2:]:
+        assert step.step_run_id is None
+        assert step.outcome is None
+    assert updated.outputs == {**original.outputs, **case.output_ids}
+    assert case.staged.state_data == original
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# Test 18: Reused output retains the existing selection.
+def test_state_reuses_output_selection(state_update_case):
+    case = state_update_case
+    case.output_ids = {"assessment": case.staged.state_data.outputs["assessment"]}
+    updated = case.repository._stage_state_update(case.staged, case.output_ids)
+    assert updated.outputs == case.staged.state_data.outputs
+    assert case.state.version == 7
+
+
+# Test 19: Reject invalid or unresolved transition destinations.
+@pytest.mark.parametrize(
+    "status, outcome, target, error",
+    [
+        ("completed", "regular", None, "Unknown resolved transition destination"),
+        ("completed", "regular", "unknown_step", "Unknown resolved transition destination"),
+        ("completed", "regular", "$next", "Unknown resolved transition destination"),
+        ("completed", "regular", "validate_request", "Transition must point forward"),
+        ("completed", "regular", "assess_condition", "Transition must point forward"),
+        ("waiting", None, "generate_quote", "Unfinished Step cannot have a transition"),
+        ("failed", None, "$completed", "Unfinished Step cannot have a transition"),
+    ],
+)
+def test_invalid_state_update_transition(state_update_case, status, outcome, target, error):
+    case = state_update_case
+    set_state_update_result(case, status, outcome, target)
+    assert_state_update_rejected(case, ValueError, error)
+
+
+# Test 20: Output selections must correspond to the result and contain UUIDs.
+@pytest.mark.parametrize(
+    "problem, error",
+    [
+        ("missing", "Output selection keys do not match result"),
+        ("extra", "Output selection keys do not match result"),
+        ("invalid_id", "Output selections must be UUIDs"),
+    ],
+)
+def test_invalid_state_output_selection(state_update_case, problem, error):
+    case = state_update_case
+    if problem == "missing":
+        case.output_ids.clear()
+    elif problem == "extra":
+        case.output_ids["unknown_output"] = uuid4()
+    else:
+        case.output_ids["assessment"] = "not-a-uuid"
+    assert_state_update_rejected(case, ValueError, error)
+
+
+# Test 21: Do not overwrite State changed since the staging snapshot.
+def test_staged_state_snapshot_mismatch(state_update_case):
+    case = state_update_case
+    case.state.data["outputs"]["new_output"] = str(uuid4())
+    assert_state_update_rejected(case, ValueError, "Staged State snapshot mismatch")
+
+
+# Test 22: Cannot skip an executed Step or advance to an already executed Step.
+@pytest.mark.parametrize(
+    "step_index, error",
+    [(2, "Cannot skip executed step"), (3, "Next Step is not idle")],
+)
+def test_state_update_reject_executed_destination(state_update_case, step_index, error):
+    case = state_update_case
+    data = case.staged.state_data.model_dump(mode="json")
+    data["jobs"][1]["steps"][step_index].update(status="completed", step_run_id=str(uuid4()))
+    state_data = StateData.model_validate(data)
+    case.state.data = state_data.model_dump(mode="json")
+    case.staged = replace(case.staged, state_data=state_data)
+    assert_state_update_rejected(case, ValueError, error)
+
+
+# Test 23: State updates require an active transaction.
+def test_state_update_transaction_required(state_update_case):
+    case = state_update_case
+    case.session.in_transaction.return_value = False
+    assert_state_update_rejected(case, RuntimeError, "An active transaction is required")
+
+
+# Test 24: Reapplying the same staged update must not increment the version twice.
+def test_state_update_cannot_be_applied_twice(state_update_case):
+    case = state_update_case
+    case.repository._stage_state_update(case.staged, case.output_ids)
+    assert case.state.version == 7
+    assert_state_update_rejected(case, ValueError, "Staged State snapshot mismatch")
+    assert case.state.version == 7
+
+
+# Test 25: Staged execution must still agree with the saved running Step.
+@pytest.mark.parametrize("field", ["id", "status", "outcome", "ended_at"])
+def test_state_update_invalid_staged_run(state_update_case, field):
+    case = state_update_case
+    value = {"id": uuid4(), "status": "running", "outcome": "rejected", "ended_at": None}[field]
+    setattr(case.run, field, value)
+    assert_state_update_rejected(case, ValueError, "Invalid staged StepRun")
