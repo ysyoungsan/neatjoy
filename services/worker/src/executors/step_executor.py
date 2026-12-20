@@ -6,13 +6,20 @@ from backend_core.schemas.workflow import (
     InputSource,
     StepDefinition,
     StepResult,
+    StepOutput
 )
 
 from handlers.registry import HandlerRegistry
 from schemas import StepExecutionContext
 
+import json
+from uuid import UUID
+
+from pydantic import JsonValue, TypeAdapter
+
 
 MISSING_INPUT = object()
+JSON_VALUE_ADAPTER = TypeAdapter(JsonValue)
 
 
 InputResolver = Callable[
@@ -36,7 +43,7 @@ class StepExecutor:
             input_resolvers or {}
         )
 
-    
+
     def execute(
         self,
         step: StepDefinition,
@@ -60,10 +67,10 @@ class StepExecutor:
             )
 
         self._validate_outcome(step, result)
+        self._validate_outputs(step, result)
 
         return result
-
-
+   
     def _provision_inputs(
         self,
         step: StepDefinition,
@@ -135,3 +142,131 @@ class StepExecutor:
                 f"{step.key}: unexpected outcome "
                 f"{result.outcome!r}"
             )
+
+
+
+    def _validate_outputs(
+        self,
+        step: StepDefinition,
+        result: StepResult,
+    ) -> None:
+
+        if result.status == "failed":
+            if result.outputs:
+                raise ValueError(
+                    "Failed steps cannot produce outputs"
+                )
+
+            return
+
+        definitions = {
+            output.key: output
+            for output in step.outputs
+        }
+
+        # Validate supplied outputs.
+        for key, value in result.outputs.items():
+
+            if key not in definitions:
+                raise ValueError(
+                    f"{step.key}: undeclared output {key!r}"
+                )
+
+            self._validate_output_value(
+                definitions[key],
+                value,
+            )
+
+        # Completed Steps must supply all required outputs.
+        if result.status == "completed":
+
+            for output in step.outputs:
+
+                if (
+                    output.required
+                    and output.key not in result.outputs
+                ):
+                    raise ValueError(
+                        f"Required output is missing: {output.key}"
+                    )
+
+
+
+    def _validate_output_value(
+        self,
+        definition: StepOutput,
+        value: Any,
+    ) -> None:
+
+        try:
+            JSON_VALUE_ADAPTER.validate_python(
+                value,
+                strict=True,
+            )
+
+            json.dumps(
+                value,
+                allow_nan=False,
+            )
+
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"{definition.key}: output must be JSON-compatible"
+            ) from error
+
+        if definition.type == "value":
+            return
+
+        if definition.type == "reference":
+
+            if not isinstance(value, dict):
+                raise ValueError(
+                    f"{definition.key}: invalid reference output"
+                )
+
+            if value.get("entity") != definition.entity:
+                raise ValueError(
+                    f"{definition.key}: invalid reference output entity"
+                )
+
+            record_id = value.get("id")
+
+            if not isinstance(record_id, str):
+                raise ValueError(
+                    f"{definition.key}: invalid reference output ID"
+                )
+
+            try:
+                UUID(record_id)
+
+            except ValueError as error:
+                raise ValueError(
+                    f"{definition.key}: invalid reference output ID"
+                ) from error
+
+            return
+
+        if definition.type == "file":
+
+            if not isinstance(value, dict):
+                raise ValueError(
+                    f"{definition.key}: invalid file output"
+                )
+
+            for key in ("bucket", "path"):
+
+                field_value = value.get(key)
+
+                if (
+                    not isinstance(field_value, str)
+                    or not field_value.strip()
+                ):
+                    raise ValueError(
+                        f"{definition.key}: invalid file output {key}"
+                    )
+
+            return
+
+        raise ValueError(
+            f"Unsupported output type: {definition.type}"
+        )

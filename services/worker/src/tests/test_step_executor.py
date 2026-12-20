@@ -115,6 +115,79 @@ def conditional_step(step):
     return StepDefinition.model_validate(data)
 
 
+
+# Output validation fixtures
+
+@pytest.fixture
+def output_step(step):
+    data = step.model_dump(mode="json")
+
+    data["outputs"] = [
+        {
+            "key": "assessment",
+            "type": "value",
+            "required": True,
+        },
+        {
+            "key": "approval",
+            "type": "reference",
+            "entity": "Approval",
+            "required": True,
+        },
+        {
+            "key": "quote_file",
+            "type": "file",
+            "required": True,
+        },
+    ]
+
+    return StepDefinition.model_validate(data)
+
+
+@pytest.fixture
+def valid_outputs():
+    return {
+        "assessment": {
+            "condition": "regular",
+        },
+        "approval": {
+            "entity": "Approval",
+            "id": str(uuid4()),
+        },
+        "quote_file": {
+            "bucket": "quotes",
+            "path": "quote.pdf",
+        },
+    }
+
+
+@pytest.fixture
+def execute_output_result(
+    registry,
+    executor,
+    context,
+    provisioner,
+):
+    def run(step, outputs, status="completed"):
+        result = StepResult(
+            status=status,
+            outputs=outputs,
+        )
+
+        registry.register(
+            step.handler,
+            Mock(return_value=result),
+        )
+
+        return executor.execute(
+            step,
+            context,
+        )
+
+    return run
+
+
+
 # Test 1: Successful handler execution
 
 def test_execute_handler(
@@ -636,3 +709,273 @@ def test_unexpected_unfinished_outcome(
             conditional_step,
             context,
         )
+
+
+# Test 16: Valid outputs
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"condition": "regular"},
+        None,
+        False,
+        0,
+    ],
+)
+def test_valid_outputs(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    value,
+):
+    valid_outputs["assessment"] = value
+
+    result = execute_output_result(
+        output_step,
+        valid_outputs,
+    )
+
+    assert result.status == "completed"
+    assert result.outputs == valid_outputs
+
+
+# Test 17: Missing required output
+
+@pytest.mark.parametrize(
+    "missing_key",
+    ["assessment", "approval", "quote_file"],
+)
+def test_missing_required_output(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    missing_key,
+):
+    del valid_outputs[missing_key]
+
+    with pytest.raises(
+        ValueError,
+        match="Required output is missing",
+    ):
+        execute_output_result(
+            output_step,
+            valid_outputs,
+        )
+
+
+# Test 18: Missing optional output
+
+def test_missing_optional_output(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+):
+    data = output_step.model_dump(mode="json")
+
+    data["outputs"][2]["required"] = False
+
+    step = StepDefinition.model_validate(data)
+
+    del valid_outputs["quote_file"]
+
+    result = execute_output_result(
+        step,
+        valid_outputs,
+    )
+
+    assert result.status == "completed"
+    assert "quote_file" not in result.outputs
+
+
+# Test 19: Waiting Step outputs
+
+@pytest.mark.parametrize(
+    "include_approval",
+    [True, False],
+)
+def test_waiting_step_outputs(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    include_approval,
+):
+    outputs = {}
+
+    if include_approval:
+        outputs["approval"] = valid_outputs["approval"]
+
+    result = execute_output_result(
+        output_step,
+        outputs,
+        status="waiting",
+    )
+
+    assert result.status == "waiting"
+    assert result.outputs == outputs
+
+
+# Test 20: Undeclared output
+
+@pytest.mark.parametrize(
+    "status",
+    ["completed", "waiting"],
+)
+def test_undeclared_output(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    status,
+):
+    valid_outputs["unknown_output"] = "unexpected"
+
+    with pytest.raises(
+        ValueError,
+        match="undeclared output",
+    ):
+        execute_output_result(
+            output_step,
+            valid_outputs,
+            status=status,
+        )
+
+
+# Test 21: Invalid reference output
+
+@pytest.mark.parametrize(
+    "status",
+    ["completed", "waiting"],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "invalid",
+        {
+            "entity": "Quote",
+            "id": str(uuid4()),
+        },
+        {
+            "entity": "Approval",
+        },
+        {
+            "entity": "Approval",
+            "id": "invalid_uuid",
+        },
+    ],
+)
+def test_invalid_step_reference_output(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    status,
+    value,
+):
+    valid_outputs["approval"] = value
+
+    with pytest.raises(
+        ValueError,
+        match="invalid reference output",
+    ):
+        execute_output_result(
+            output_step,
+            valid_outputs,
+            status=status,
+        )
+
+
+# Test 22: Invalid file output
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {},
+        {"bucket": "quotes"},
+        {
+            "bucket": " ",
+            "path": "quote.pdf",
+        },
+    ],
+)
+def test_invalid_step_file_output(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    value,
+):
+    valid_outputs["quote_file"] = value
+
+    with pytest.raises(
+        ValueError,
+        match="invalid file output",
+    ):
+        execute_output_result(
+            output_step,
+            valid_outputs,
+        )
+
+
+# Test 23: Invalid JSON output
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        object(),
+        (1, 2),
+        {1: "invalid key"},
+        float("nan"),
+        {"nested": [float("inf")]},
+    ],
+)
+def test_invalid_json_output(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    value,
+):
+    valid_outputs["assessment"] = value
+
+    with pytest.raises(
+        ValueError,
+        match="output must be JSON-compatible",
+    ):
+        execute_output_result(
+            output_step,
+            valid_outputs,
+        )
+
+
+# Test 24: Failed Step outputs
+
+@pytest.mark.parametrize(
+    "has_outputs",
+    [True, False],
+)
+def test_failed_step_outputs(
+    output_step,
+    valid_outputs,
+    execute_output_result,
+    has_outputs,
+):
+    outputs = valid_outputs if has_outputs else {}
+
+    if has_outputs:
+        with pytest.raises(
+            ValueError,
+            match="Failed steps cannot produce outputs",
+        ):
+            execute_output_result(
+                output_step,
+                outputs,
+                status="failed",
+            )
+
+    else:
+        result = execute_output_result(
+            output_step,
+            outputs,
+            status="failed",
+        )
+
+        assert result.status == "failed"
+        assert result.outputs == {}
+
+
