@@ -385,3 +385,197 @@ def test_finalise_step_run_postgresql(db_session, seeded_job):
         assert attempt.lease_token == case.lease_token
 
     # db_session rolls back all test records at fixture teardown.
+
+@pytest.mark.parametrize(
+    "failure_point",
+    ["after_job_outputs", "after_state_update"],
+)
+def test_finalise_step_run_rollback_postgresql(
+    db_session,
+    seeded_job,
+    monkeypatch,
+    failure_point,
+):
+    case = seeded_job
+    flow = JobFlow()
+
+    def select_ready_step(workflow, job):
+        decision = flow.determine_eligible_step(workflow, job)
+        if decision.status == "ready" and decision.step is not None:
+            return decision.step.key
+        return None
+
+    # 1. Establish a running StepRun in its own transaction/savepoint.
+    with db_session.begin():
+        repository = StepRunRepository(db_session)
+        started = repository.start_step_run(
+            ticket_id=case.ticket_id,
+            job_id=case.job_id,
+            job_attempt_id=case.attempt_id,
+            lease_token=case.lease_token,
+            expected_state_version=1,
+            step=case.workflow.steps[0],
+            select_ready_step=select_ready_step,
+        )
+
+    assert started.state_version == 2
+    assert started.state_data.outputs == {}
+
+    # Read actual SQL rows rather than relying on the ORM identity map.
+    run_query = select(
+        StepRun.status,
+        StepRun.outcome,
+        StepRun.ended_at,
+        StepRun.started_at,
+        StepRun.operation_key,
+        StepRun.error_json,
+    ).where(StepRun.id == started.step_run_id)
+
+    state_query = select(
+        State.version,
+        State.data,
+    ).where(State.ticket_id == case.ticket_id)
+
+    output_query = select(JobOutput.id).where(
+        JobOutput.job_id == case.job_id
+    )
+
+    db_session.expunge_all()
+    with db_session.begin():
+        original_run = db_session.execute(run_query).one()
+        original_state = db_session.execute(state_query).one()
+
+        assert original_run.status == "running"
+        assert original_run.outcome is None
+        assert original_run.ended_at is None
+        assert original_state.version == 2
+        assert StateData.model_validate(original_state.data) == started.state_data
+        assert db_session.scalars(output_query).all() == []
+
+    result = StepResult(
+        status="completed",
+        outcome="valid",
+        outputs={
+            "validation_result": {"valid": True, "bathrooms": 2},
+        },
+    )
+
+    finalise_arguments = dict(
+        ticket_id=case.ticket_id,
+        job_id=case.job_id,
+        job_attempt_id=case.attempt_id,
+        lease_token=case.lease_token,
+        expected_state_version=started.state_version,
+        step_run_id=started.step_run_id,
+        result=result,
+        resolve_transition=flow.resolve_transition,
+    )
+
+    class InjectedFinalisationError(RuntimeError):
+        """Intentional failure after real database writes."""
+
+    original_stage_state_update = StepRunRepository._stage_state_update
+    injected_output_ids = []
+
+    def fail_during_state_update(repository, staged, output_ids):
+        assert repository._session is db_session
+        assert set(output_ids) == {"validation_result"}
+        injected_output_ids.append(output_ids["validation_result"])
+
+        if failure_point == "after_state_update":
+            original_stage_state_update(repository, staged, output_ids)
+
+        # Send pending SQL writes to PostgreSQL without committing.
+        db_session.flush()
+
+        changed_run = db_session.execute(run_query).one()
+        changed_state = db_session.execute(state_query).one()
+
+        assert changed_run.status == "completed"
+        assert changed_run.outcome == "valid"
+        assert changed_run.ended_at is not None
+        assert db_session.scalars(output_query).all() == injected_output_ids
+
+        if failure_point == "after_job_outputs":
+            assert changed_state == original_state
+        else:
+            assert changed_state.version == 3
+            saved = StateData.model_validate(changed_state.data)
+            assert saved.jobs[0].steps[0].status == "completed"
+            assert saved.outputs == output_ids
+
+        raise InjectedFinalisationError(failure_point)
+
+    # 2. Fail inside the finalisation transaction. The exception must
+    # leave session.begin() so SQLAlchemy rolls back the savepoint.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            StepRunRepository,
+            "_stage_state_update",
+            fail_during_state_update,
+        )
+
+        with pytest.raises(InjectedFinalisationError, match=failure_point):
+            with db_session.begin():
+                repository = StepRunRepository(db_session)
+                repository.finalise_step_run(**finalise_arguments)
+
+    assert len(injected_output_ids) == 1
+    assert not db_session.in_transaction()
+    db_session.expunge_all()
+
+    # 3. Verify rollback BEFORE the fixture's outer transaction cleanup.
+    with db_session.begin():
+        restored_run = db_session.execute(run_query).one()
+        restored_state = db_session.execute(state_query).one()
+
+        assert restored_run == original_run
+        assert restored_state == original_state
+        assert db_session.scalars(output_query).all() == []
+        assert db_session.get(JobOutput, injected_output_ids[0]) is None
+
+        assert db_session.scalar(
+            select(func.count())
+            .select_from(StepRun)
+            .where(StepRun.job_attempt_id == case.attempt_id)
+        ) == 1
+
+        saved = StateData.model_validate(restored_state.data)
+        assert saved == started.state_data
+        assert saved.jobs[0].status == "running"
+        assert saved.jobs[0].steps[0].status == "running"
+        assert saved.jobs[0].steps[0].step_run_id == started.step_run_id
+        assert saved.jobs[0].steps[1].status == "idle"
+        assert saved.outputs == {}
+
+    # 4. Retry persistence using the same result and lease, without
+    # executing the handler again.
+    with db_session.begin():
+        repository = StepRunRepository(db_session)
+        finalised = repository.finalise_step_run(**finalise_arguments)
+
+    db_session.expunge_all()
+    with db_session.begin():
+        run = db_session.execute(run_query).one()
+        state = db_session.execute(state_query).one()
+        outputs = db_session.scalars(
+            select(JobOutput).where(JobOutput.job_id == case.job_id)
+        ).all()
+
+        assert run.status == "completed"
+        assert run.outcome == "valid"
+        assert run.ended_at is not None
+        assert state.version == finalised.state_version == 3
+        assert len(outputs) == 1
+        assert outputs[0].produced_by_step_run_id == started.step_run_id
+        assert outputs[0].key == "validation_result"
+        assert outputs[0].value_json == result.outputs["validation_result"]
+
+        saved = StateData.model_validate(state.data)
+        assert saved == finalised.state_data
+        assert saved.outputs == {"validation_result": outputs[0].id}
+        assert saved.jobs[0].steps[0].status == "completed"
+        assert saved.jobs[0].steps[1].status == "idle"
+
+    # The outer db_session fixture rolls back all test-created records.
+
