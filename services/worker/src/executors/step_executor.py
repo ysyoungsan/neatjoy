@@ -36,6 +36,7 @@ class StepExecutor:
             input_resolvers or {}
         )
 
+    
     def execute(
         self,
         step: StepDefinition,
@@ -58,7 +59,10 @@ class StepExecutor:
                 f"Handler must return StepResult: {step.handler}"
             )
 
+        self._validate_outcome(step, result)
+
         return result
+
 
     def _provision_inputs(
         self,
@@ -98,3 +102,36 @@ class StepExecutor:
             inputs[requirement.key] = value
 
         return inputs
+
+
+    def _validate_outcome(
+        self,
+        step: StepDefinition,
+        result: StepResult,
+    ) -> None:
+
+        if result.status != "completed":
+
+            if result.outcome is not None:
+                raise ValueError(
+                    "Outcome is only allowed for completed steps"
+                )
+
+            return
+
+        if step.transitions is not None:
+
+            if (
+                result.outcome is None
+                or result.outcome not in step.transitions
+            ):
+                raise ValueError(
+                    f"{step.key}: missing or unknown "
+                    f"outcome {result.outcome!r}"
+                )
+
+        elif result.outcome is not None:
+            raise ValueError(
+                f"{step.key}: unexpected outcome "
+                f"{result.outcome!r}"
+            )

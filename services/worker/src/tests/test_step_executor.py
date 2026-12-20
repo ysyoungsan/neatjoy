@@ -102,6 +102,19 @@ def provisioner(executor, monkeypatch):
     return mock
 
 
+@pytest.fixture
+def conditional_step(step):
+    data = step.model_dump(mode="json")
+
+    data["transitions"] = {
+        "valid": "assess_condition",
+        "missing_information": "request_information",
+        "unsupported_service": "$declined",
+    }
+
+    return StepDefinition.model_validate(data)
+
+
 # Test 1: Successful handler execution
 
 def test_execute_handler(
@@ -113,7 +126,6 @@ def test_execute_handler(
 ):
     expected = StepResult(
         status="completed",
-        outcome="valid",
     )
 
     handler = Mock(return_value=expected)
@@ -433,3 +445,194 @@ def test_no_declared_inputs(
 
     handler.assert_called_once_with({})
 
+
+# Test 11: Valid conditional outcomes
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "valid",
+        "missing_information",
+        "unsupported_service",
+    ],
+)
+def test_valid_conditional_outcome(
+    conditional_step,
+    context,
+    registry,
+    executor,
+    provisioner,
+    outcome,
+):
+    expected = StepResult(
+        status="completed",
+        outcome=outcome,
+    )
+
+    registry.register(
+        conditional_step.handler,
+        Mock(return_value=expected),
+    )
+
+    result = executor.execute(
+        conditional_step,
+        context,
+    )
+
+    assert result == expected
+
+
+# Test 12: Invalid conditional outcomes
+
+@pytest.mark.parametrize(
+    "outcome",
+    [None, "unknown_outcome"],
+)
+def test_invalid_conditional_outcome(
+    conditional_step,
+    context,
+    registry,
+    executor,
+    provisioner,
+    outcome,
+):
+    registry.register(
+        conditional_step.handler,
+        Mock(
+            return_value=StepResult(
+                status="completed",
+                outcome=outcome,
+            )
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="missing or unknown outcome",
+    ):
+        executor.execute(
+            conditional_step,
+            context,
+        )
+
+
+# Test 13: Unconditional transitions
+
+@pytest.mark.parametrize(
+    "next_target",
+    [None, "$next"],
+)
+@pytest.mark.parametrize(
+    "outcome",
+    [None, "valid"],
+)
+def test_unconditional_outcome(
+    step,
+    context,
+    registry,
+    executor,
+    provisioner,
+    next_target,
+    outcome,
+):
+    data = step.model_dump(mode="json")
+    data["next"] = next_target
+
+    step = StepDefinition.model_validate(data)
+
+    expected = StepResult(
+        status="completed",
+        outcome=outcome,
+    )
+
+    registry.register(
+        step.handler,
+        Mock(return_value=expected),
+    )
+
+    if outcome is None:
+        result = executor.execute(step, context)
+        assert result == expected
+
+    else:
+        with pytest.raises(
+            ValueError,
+            match="unexpected outcome",
+        ):
+            executor.execute(step, context)
+
+
+# Test 14: Waiting and failed Steps
+
+@pytest.mark.parametrize(
+    "status",
+    ["waiting", "failed"],
+)
+@pytest.mark.parametrize(
+    "conditional",
+    [True, False],
+)
+def test_unfinished_step_outcome(
+    step,
+    conditional_step,
+    context,
+    registry,
+    executor,
+    provisioner,
+    status,
+    conditional,
+):
+    selected_step = (
+        conditional_step if conditional else step
+    )
+
+    expected = StepResult(status=status)
+
+    registry.register(
+        selected_step.handler,
+        Mock(return_value=expected),
+    )
+
+    result = executor.execute(
+        selected_step,
+        context,
+    )
+
+    assert result.status == status
+    assert result.outcome is None
+
+
+# Test 15: Outcome on an unfinished Step
+
+@pytest.mark.parametrize(
+    "status",
+    ["waiting", "failed"],
+)
+def test_unexpected_unfinished_outcome(
+    conditional_step,
+    context,
+    registry,
+    executor,
+    provisioner,
+    status,
+):
+    # model_copy(update=...) bypasses Pydantic validation.
+    invalid_result = StepResult(
+        status=status,
+    ).model_copy(
+        update={"outcome": "valid"}
+    )
+
+    registry.register(
+        conditional_step.handler,
+        Mock(return_value=invalid_result),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Outcome is only allowed",
+    ):
+        executor.execute(
+            conditional_step,
+            context,
+        )
