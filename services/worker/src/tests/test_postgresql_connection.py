@@ -45,3 +45,31 @@ def test_postgresql_connection():
 
     finally:
         engine.dispose()
+
+
+def test_database_permissions(db_session):
+    with db_session.begin():
+        result = db_session.execute(
+            text("""
+                SELECT
+                    current_user,
+                    session_user,
+                    has_schema_privilege(
+                        current_user,
+                        'neatjoy',
+                        'USAGE'
+                    ) AS schema_usage,
+                    has_table_privilege(
+                        current_user,
+                        'neatjoy.workflows',
+                        'SELECT'
+                    ) AS can_select,
+                    has_table_privilege(
+                        current_user,
+                        'neatjoy.workflows',
+                        'INSERT'
+                    ) AS can_insert
+            """)
+        ).mappings().one()
+
+        print(dict(result))
