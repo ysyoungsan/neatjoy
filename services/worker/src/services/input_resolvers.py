@@ -302,3 +302,34 @@ class OutputInputResolver:
 
         return file
 
+
+
+class StateInputResolver:
+    """Resolves inputs from current logical State."""
+
+    def __call__(
+        self,
+        key: str,
+        context: StepExecutionContext,
+    ) -> Any:
+
+        if key == "ticket_progress":
+            return context.state_data.ticket.model_dump(
+                mode="json"
+            )
+
+        if key == "job_progress":
+            return context.job.model_dump(
+                mode="json"
+            )
+
+        if key == "output_references":
+            return {
+                key: str(output_id)
+                for key, output_id
+                in context.state_data.outputs.items()
+            }
+
+        raise ValueError(
+            f"Unsupported state input key: {key}"
+        )

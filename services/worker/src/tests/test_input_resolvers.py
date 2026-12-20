@@ -8,16 +8,17 @@ import pytest
 from backend_core.schemas.state import StateData
 
 from executors.step_executor import MISSING_INPUT
-from services.input_resolvers import TicketInputResolver
 from schemas import StepExecutionContext
 
 from dataclasses import replace
 
 from services.input_resolvers import (
+    TicketInputResolver,
     ContextInputResolver,
+    OutputInputResolver, 
+    StateInputResolver,
     JobContextBundle,
 )
-from services.input_resolvers import OutputInputResolver
 
 
 @pytest.fixture
@@ -904,3 +905,130 @@ def test_output_repository_error(output_case):
         match="Database connection failed",
     ):
         case.resolver("result", case.context)
+
+
+
+# Test 29: Resolve State inputs
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "ticket_progress",
+        "job_progress",
+        "output_references",
+    ],
+)
+def test_resolve_state_input(context, key):
+    data = context.model_dump(mode="json")
+
+    output_id = str(uuid4())
+
+    data["state_data"]["outputs"]["quote"] = output_id
+
+    context = StepExecutionContext.model_validate(data)
+
+    resolver = StateInputResolver()
+
+    expected = {
+        "ticket_progress": (
+            context.state_data.ticket.model_dump(mode="json")
+        ),
+        "job_progress": (
+            context.job.model_dump(mode="json")
+        ),
+        "output_references": {
+            "quote": output_id,
+        },
+    }
+
+    result = resolver(key, context)
+
+    assert result == expected[key]
+
+
+# Test 30: Resolve the current Job
+
+def test_resolve_current_job_progress(context):
+    data = context.model_dump(mode="json")
+
+    earlier_job_id = uuid4()
+
+    data["state_data"]["jobs"].insert(
+        0,
+        {
+            "id": str(earlier_job_id),
+            "workflow_id": str(uuid4()),
+            "status": "completed",
+            "steps": [
+                {
+                    "key": "previous_step",
+                    "status": "completed",
+                    "step_run_id": str(uuid4()),
+                }
+            ],
+        },
+    )
+
+    context = StepExecutionContext.model_validate(data)
+
+    resolver = StateInputResolver()
+
+    result = resolver("job_progress", context)
+
+    assert result["id"] == str(context.job_id)
+
+    assert result["id"] != str(earlier_job_id)
+
+
+# Test 31: Returned data must not modify State
+
+def test_state_input_isolation(context):
+    data = context.model_dump(mode="json")
+
+    data["state_data"]["outputs"]["quote"] = str(uuid4())
+
+    context = StepExecutionContext.model_validate(data)
+
+    original = context.model_dump(mode="json")
+
+    resolver = StateInputResolver()
+
+    ticket = resolver("ticket_progress", context)
+    job = resolver("job_progress", context)
+    outputs = resolver("output_references", context)
+
+    # Modify the returned dictionaries.
+    ticket["status"] = "failed"
+    job["status"] = "failed"
+    job["steps"][0]["status"] = "failed"
+    outputs.clear()
+
+    # Original State must remain unchanged.
+    assert context.model_dump(mode="json") == original
+
+
+# Test 32: Empty output references
+
+def test_empty_output_references(context):
+    resolver = StateInputResolver()
+
+    result = resolver(
+        "output_references",
+        context,
+    )
+
+    assert result == {}
+    assert result is not MISSING_INPUT
+
+
+# Test 33: Unsupported State input key
+
+def test_unsupported_state_input(context):
+    resolver = StateInputResolver()
+
+    with pytest.raises(
+        ValueError,
+        match="Unsupported state input key",
+    ):
+        resolver("unknown_input", context)
+
