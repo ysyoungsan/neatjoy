@@ -1,4 +1,4 @@
-"""Real PostgreSQL integration test for starting a StepRun.
+"""Real PostgreSQL integration tests for starting and finalising a StepRun.
 
 Uses the rollback-isolated db_session fixture in tests/conftest.py.
 No application data is reused; all records are created by this test.
@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
+from backend_core.db.models.job_output import JobOutput
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
@@ -20,7 +21,7 @@ from backend_core.db.models.ticket_type import TicketType
 from backend_core.db.models.workflow import Workflow
 from backend_core.repositories.step_run import StepRunRepository
 from backend_core.schemas.state import StateData
-from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.schemas.workflow import StepResult, WorkflowDefinition
 from flows.job_flow import JobFlow
 
 
@@ -42,6 +43,17 @@ def seeded_job(db_session):
                 "key": "validate_request",
                 "type": "function",
                 "handler": "validate_request",
+                "outputs": [
+                    {
+                        "key": "validation_result",
+                        "type": "value",
+                        "required": True,
+                    },
+                ],
+                "transitions": {
+                    "valid": "generate_quote",
+                    "unsupported_service": "$declined",
+                },
             },
             {
                 "key": "generate_quote",
@@ -237,3 +249,139 @@ def test_start_step_run_postgresql(db_session, seeded_job):
             .where(StepRun.job_attempt_id == case.attempt_id)
         )
         assert run_count == 1
+
+
+# Test 2: Complete StepRun finalisation in PostgreSQL.
+
+def test_finalise_step_run_postgresql(db_session, seeded_job):
+    case = seeded_job
+    flow = JobFlow()
+
+    def select_ready_step(workflow, job):
+        decision = flow.determine_eligible_step(workflow, job)
+
+        if decision.status == "ready" and decision.step is not None:
+            return decision.step.key
+
+        return None
+
+    # Transaction 1: start execution.
+    with db_session.begin():
+        repository = StepRunRepository(db_session)
+
+        started = repository.start_step_run(
+            ticket_id=case.ticket_id,
+            job_id=case.job_id,
+            job_attempt_id=case.attempt_id,
+            lease_token=case.lease_token,
+            expected_state_version=1,
+            step=case.workflow.steps[0],
+            select_ready_step=select_ready_step,
+        )
+
+    assert started.state_version == 2
+    assert started.state_data.outputs == {}
+
+    # Simulate a successful handler result outside the Session transaction.
+    # The output is a JSON value, so no additional business row is required.
+    validation_result = {
+        "valid": True,
+        "bathrooms": 2,
+    }
+
+    result = StepResult(
+        status="completed",
+        outcome="valid",
+        outputs={"validation_result": validation_result},
+    )
+
+    # Transaction 2: finalise the real StepRun, save the JobOutput,
+    # and update State in the same Session transaction/savepoint.
+    with db_session.begin():
+        repository = StepRunRepository(db_session)
+
+        finalised = repository.finalise_step_run(
+            ticket_id=case.ticket_id,
+            job_id=case.job_id,
+            job_attempt_id=case.attempt_id,
+            lease_token=case.lease_token,
+            expected_state_version=started.state_version,
+            step_run_id=started.step_run_id,
+            result=result,
+            resolve_transition=flow.resolve_transition,
+        )
+
+    # Verify persisted rows, not just the in-memory return value.
+    db_session.expunge_all()
+
+    with db_session.begin():
+        run = db_session.get(StepRun, started.step_run_id)
+        state = db_session.scalar(
+            select(State).where(State.ticket_id == case.ticket_id)
+        )
+        outputs = db_session.scalars(
+            select(JobOutput).where(JobOutput.job_id == case.job_id)
+        ).all()
+        attempt = db_session.get(JobAttempt, case.attempt_id)
+
+        # StepRun: the original running record is finalised.
+        assert run is not None
+        assert run.id == started.step_run_id
+        assert run.job_attempt_id == case.attempt_id
+        assert run.step_key == "validate_request"
+        assert run.status == "completed"
+        assert run.outcome == "valid"
+        assert run.started_at is not None
+        assert run.ended_at is not None
+        assert run.ended_at >= run.started_at
+        assert run.operation_key == started.operation_key
+        assert run.error_json is None
+
+        assert db_session.scalar(
+            select(func.count())
+            .select_from(StepRun)
+            .where(StepRun.job_attempt_id == case.attempt_id)
+        ) == 1
+
+        # JobOutput: exactly one new output with correct provenance.
+        assert len(outputs) == 1
+        output = outputs[0]
+        assert output.id is not None
+        assert output.job_id == case.job_id
+        assert output.produced_by_step_run_id == run.id
+        assert output.key == "validation_result"
+        assert output.type == "value"
+        assert output.value_json == validation_result
+
+        # State: verify the new version and exact output selection.
+        assert state is not None
+        assert state.version == 3
+        assert finalised.state_version == 3
+
+        saved = StateData.model_validate(state.data)
+        assert saved == finalised.state_data
+        assert saved.ticket == case.initial_state.ticket
+        assert saved.outputs == {"validation_result": output.id}
+
+        job = saved.jobs[0]
+        assert job.id == case.job_id
+        assert job.workflow_id == case.initial_state.jobs[0].workflow_id
+        assert job.status == "running"
+        assert job.steps[0].status == "completed"
+        assert job.steps[0].outcome == "valid"
+        assert job.steps[0].step_run_id == run.id
+        assert job.steps[1] == case.initial_state.jobs[0].steps[1]
+
+        # JobFlow may now select the next Step from the saved progress.
+        decision = flow.determine_eligible_step(case.workflow, job)
+        assert decision.status == "ready"
+        assert decision.step is not None
+        assert decision.step.key == "generate_quote"
+
+        # JobAttempt remains running; its lifecycle is managed separately.
+        assert attempt is not None
+        assert attempt.status == "running"
+        assert attempt.ended_at is None
+        assert attempt.lease_token == case.lease_token
+
+    # db_session rolls back all test records at fixture teardown.
