@@ -56,6 +56,7 @@ class StagedStepRun:
     step_index: int
     target: str | None
     result: StepResult
+    step_definition: StepDefinition
 
 
 class StepRunRepository:
@@ -511,6 +512,7 @@ class StepRunRepository:
             step_index=step_index,
             target=target,
             result=result,
+            step_definition=workflow.steps[step_index],
         )
 
     
