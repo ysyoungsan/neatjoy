@@ -20,8 +20,8 @@ def postgres_engine():
 
     database_url = URL.create(
         drivername="postgresql+psycopg",
-        username="neatjoy_app",
-        password=os.environ["LOCAL_SUPABASE_APP_PASSWORD"],
+        username="neatjoy_migrator",
+        password=os.environ["LOCAL_SUPABASE_MIGRATOR_PASSWORD"],
         host="127.0.0.1",
         port=55322,
         database="postgres",
