@@ -4,6 +4,7 @@ Uses the rollback-isolated db_session fixture in tests/conftest.py.
 No application data is reused; all records are created by this test.
 """
 
+from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -26,7 +27,7 @@ from flows.job_flow import JobFlow
 
 
 @pytest.fixture
-def seeded_job(db_session):
+def seeded_job(db_session, request):
     suffix = uuid4().hex
     ticket_type_key = f"pytest_booking_{suffix}"
     workflow_id = uuid4()
@@ -35,6 +36,8 @@ def seeded_job(db_session):
     job_id = uuid4()
     attempt_id = uuid4()
     lease_token = uuid4()
+    # Only the new cross-Job guard tests request a second planned Job.
+    successor_job_id = uuid4() if getattr(request, "param", False) else None
 
     workflow = WorkflowDefinition.model_validate({
         "schema_version": 2,
@@ -63,24 +66,37 @@ def seeded_job(db_session):
         ],
     })
 
+    job_plan = [{"name": "Prepare quote", "workflow_id": str(workflow_id)}]
+    job_progress = [{
+        "id": str(job_id),
+        "workflow_id": str(workflow_id),
+        "job_context_id": None,
+        "status": "running",
+        "steps": [
+            {"key": step.key, "status": "idle"}
+            for step in workflow.steps
+        ],
+    }]
+    if successor_job_id is not None:
+        job_plan.append({"name": "Next planned Job", "workflow_id": str(workflow_id)})
+        job_progress.append({
+            "id": str(successor_job_id),
+            "workflow_id": str(workflow_id),
+            "job_context_id": None,
+            "status": "idle",
+            "steps": [
+                {"key": step.key, "status": "idle"}
+                for step in workflow.steps
+            ],
+        })
+
     initial_state = StateData.model_validate({
         "ticket": {
             "id": str(ticket_id),
             "type": ticket_type_key,
-            "status": "open",
+            "status": "in_progress",
         },
-        "jobs": [
-            {
-                "id": str(job_id),
-                "workflow_id": str(workflow_id),
-                "job_context_id": None,
-                "status": "running",
-                "steps": [
-                    {"key": step.key, "status": "idle"}
-                    for step in workflow.steps
-                ],
-            },
-        ],
+        "jobs": job_progress,
         "outputs": {},
     })
 
@@ -102,14 +118,7 @@ def seeded_job(db_session):
             key=ticket_type_key,
             name="Integration test ticket type",
             version=1,
-            job_plan={
-                "jobs": [
-                    {
-                        "name": "Prepare quote",
-                        "workflow_id": str(workflow_id),
-                    },
-                ],
-            },
+            job_plan={"jobs": job_plan},
             is_active=False,
         ))
         db_session.flush()
@@ -131,6 +140,16 @@ def seeded_job(db_session):
             creation_key="plan:0",
         ))
         db_session.flush()
+
+        if successor_job_id is not None:
+            db_session.add(Job(
+                id=successor_job_id,
+                ticket_id=ticket_id,
+                workflow_id=workflow_id,
+                name="Next planned Job",
+                creation_key="plan:1",
+            ))
+            db_session.flush()
 
         db_session.add(State(
             id=uuid4(),
@@ -176,6 +195,7 @@ def seeded_job(db_session):
         lease_token=lease_token,
         workflow=workflow,
         initial_state=initial_state,
+        successor_job_id=successor_job_id,
     )
 
 
@@ -233,11 +253,14 @@ def test_start_step_run_postgresql(db_session, seeded_job):
         saved = StateData.model_validate(state.data)
         assert saved == started.state_data
         assert saved.ticket == case.initial_state.ticket
+        assert saved.ticket.status == "in_progress"
+        assert saved.ticket.closure_reason is None
         assert saved.outputs == case.initial_state.outputs
 
         job = saved.jobs[0]
         assert job.id == case.job_id
         assert job.status == "running"
+        assert job.outcome is None
         assert job.steps[0].status == "running"
         assert job.steps[0].step_run_id == run.id
         assert job.steps[0].outcome is None
@@ -361,12 +384,15 @@ def test_finalise_step_run_postgresql(db_session, seeded_job):
         saved = StateData.model_validate(state.data)
         assert saved == finalised.state_data
         assert saved.ticket == case.initial_state.ticket
+        assert saved.ticket.status == "in_progress"
+        assert saved.ticket.closure_reason is None
         assert saved.outputs == {"validation_result": output.id}
 
         job = saved.jobs[0]
         assert job.id == case.job_id
         assert job.workflow_id == case.initial_state.jobs[0].workflow_id
         assert job.status == "running"
+        assert job.outcome is None
         assert job.steps[0].status == "completed"
         assert job.steps[0].outcome == "valid"
         assert job.steps[0].step_run_id == run.id
@@ -579,3 +605,265 @@ def test_finalise_step_run_rollback_postgresql(
 
     # The outer db_session fixture rolls back all test-created records.
 
+
+
+# Status architecture regression tests. These deliberately use the real
+# repository, database rows, and caller-owned savepoints. They do not
+# implement TicketFlow, claiming, or recovery.
+
+def _ready_step(workflow, job):
+    decision = JobFlow().determine_eligible_step(workflow, job)
+    return decision.step.key if decision.status == "ready" and decision.step else None
+
+
+def _start_arguments(case, version, step_index=0):
+    return dict(
+        ticket_id=case.ticket_id,
+        job_id=case.job_id,
+        job_attempt_id=case.attempt_id,
+        lease_token=case.lease_token,
+        expected_state_version=version,
+        step=case.workflow.steps[step_index],
+        select_ready_step=_ready_step,
+    )
+
+
+def _finalise_arguments(case, version, run_id, result):
+    return dict(
+        ticket_id=case.ticket_id,
+        job_id=case.job_id,
+        job_attempt_id=case.attempt_id,
+        lease_token=case.lease_token,
+        expected_state_version=version,
+        step_run_id=run_id,
+        result=result,
+        resolve_transition=JobFlow().resolve_transition,
+    )
+
+
+def _validation_result(declined=False):
+    return StepResult(
+        status="completed",
+        outcome="unsupported_service" if declined else "valid",
+        outputs={"validation_result": {"valid": not declined}},
+    )
+
+
+def _read_execution_rows(session, ticket_id):
+    """Read all affected rows, including timestamps and JSON, via SQL."""
+    jobs = select(Job.id).where(Job.ticket_id == ticket_id)
+    attempts = select(JobAttempt.id).where(JobAttempt.job_id.in_(jobs))
+    tables = (
+        (State.__table__, State.__table__.c.ticket_id == ticket_id),
+        (JobAttempt.__table__, JobAttempt.__table__.c.job_id.in_(jobs)),
+        (StepRun.__table__, StepRun.__table__.c.job_attempt_id.in_(attempts)),
+        (JobOutput.__table__, JobOutput.__table__.c.job_id.in_(jobs)),
+    )
+    return deepcopy({
+        table.name: [dict(row) for row in session.execute(
+            select(table).where(predicate).order_by(table.c.id)
+        ).mappings()]
+        for table, predicate in tables
+    })
+
+
+def _assert_guard_rejects(session, ticket_id, operation, message):
+    session.expunge_all()
+    with session.begin():
+        before = _read_execution_rows(session, ticket_id)
+
+    with pytest.raises(ValueError, match=message):
+        with session.begin():
+            try:
+                operation()
+            except ValueError as error:
+                if message in str(error):
+                    # Verify rejection did not write even before rollback.
+                    session.flush()
+                    assert _read_execution_rows(session, ticket_id) == before
+                raise
+
+    session.expunge_all()
+    with session.begin():
+        assert _read_execution_rows(session, ticket_id) == before
+
+
+def _complete_declined_job(session, case):
+    with session.begin():
+        started = StepRunRepository(session).start_step_run(
+            **_start_arguments(case, 1)
+        )
+    with session.begin():
+        finalised = StepRunRepository(session).finalise_step_run(
+            **_finalise_arguments(
+                case, started.state_version, started.step_run_id,
+                _validation_result(declined=True),
+            )
+        )
+    return started, finalised
+
+
+def test_terminal_decline_postgresql(db_session, seeded_job):
+    case = seeded_job
+    started, finalised = _complete_declined_job(db_session, case)
+    db_session.expunge_all()
+
+    with db_session.begin():
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        run = db_session.get(StepRun, started.step_run_id)
+        output = db_session.scalar(select(JobOutput).where(JobOutput.job_id == case.job_id))
+        attempt = db_session.get(JobAttempt, case.attempt_id)
+        saved = StateData.model_validate(state.data)
+
+        assert state.version == finalised.state_version == 3
+        assert saved == finalised.state_data
+        assert saved.ticket == case.initial_state.ticket
+        assert saved.ticket.status == "in_progress"
+        assert saved.ticket.closure_reason is None
+        job = saved.jobs[0]
+        assert job.status == "completed"
+        assert job.outcome == "declined"
+        assert job.steps[0].status == "completed"
+        assert job.steps[0].outcome == "unsupported_service"
+        assert job.steps[0].step_run_id == run.id
+        assert job.steps[1] == case.initial_state.jobs[0].steps[1]
+        assert run.status == "completed"
+        assert run.outcome == "unsupported_service"
+        assert run.ended_at is not None
+        assert run.error_json is None
+        assert output is not None
+        assert output.produced_by_step_run_id == run.id
+        assert output.value_json == {"valid": False}
+        assert saved.outputs == {"validation_result": output.id}
+        assert db_session.scalar(select(func.count()).select_from(JobOutput).where(
+            JobOutput.job_id == case.job_id
+        )) == 1
+        assert attempt.status == "running"  # Attempt release is separate.
+        decision = JobFlow().determine_eligible_step(case.workflow, job)
+        assert decision.status == "completed"
+        assert decision.step is None
+
+    # A terminal business decline cannot execute the remaining Step.
+    _assert_guard_rejects(db_session, case.ticket_id, lambda:
+        StepRunRepository(db_session).start_step_run(**_start_arguments(case, 3, 1)),
+        "Job is not running",
+    )
+
+
+@pytest.mark.parametrize("phase", ["start", "finalise"])
+@pytest.mark.parametrize("ticket_status", ["open", "closed"])
+def test_ticket_lifecycle_guard_postgresql(db_session, seeded_job, phase, ticket_status):
+    case = seeded_job
+    started = None
+    if phase == "finalise":
+        with db_session.begin():
+            started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1))
+
+    # Deliberately simulate a stale/inconsistent lifecycle while keeping the
+    # attempt lease, Job status, Step references and version guard valid.
+    with db_session.begin():
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        data = deepcopy(state.data)
+        data["ticket"].update(
+            status=ticket_status,
+            closure_reason="cancelled" if ticket_status == "closed" else None,
+        )
+        state.data = StateData.model_validate(data).model_dump(mode="json")
+        state.version += 1
+        version = state.version
+        db_session.flush()
+
+    def operation():
+        repository = StepRunRepository(db_session)
+        if phase == "start":
+            repository.start_step_run(**_start_arguments(case, version))
+        else:
+            repository.finalise_step_run(**_finalise_arguments(
+                case, version, started.step_run_id, _validation_result(),
+            ))
+
+    _assert_guard_rejects(db_session, case.ticket_id, operation, "Ticket is not in_progress")
+
+
+@pytest.mark.parametrize("seeded_job", [True], indirect=True, ids=["two_jobs"])
+@pytest.mark.parametrize("phase", ["start", "finalise"])
+def test_previous_declined_job_guard_postgresql(db_session, seeded_job, phase):
+    case = seeded_job
+    assert case.successor_job_id is not None
+    _, finalised = _complete_declined_job(db_session, case)
+    assert finalised.state_data.jobs[0].outcome == "declined"
+    assert finalised.state_data.jobs[1].status == "idle"
+
+    # Simulate an erroneous dispatch/claim of the next Job. For finalise,
+    # also simulate a persisted running StepRun: this deliberately tests
+    # defence in depth, not a legitimate path through the claim operation.
+    successor = SimpleNamespace(
+        ticket_id=case.ticket_id,
+        job_id=case.successor_job_id,
+        attempt_id=uuid4(),
+        lease_token=uuid4(),
+        workflow=case.workflow,
+    )
+    successor_run_id = None
+    with db_session.begin():
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        now = db_session.scalar(select(func.clock_timestamp()))
+        previous_attempt = db_session.get(JobAttempt, case.attempt_id)
+        previous_attempt.status = "completed"
+        previous_attempt.ended_at = now
+        db_session.flush()
+
+        attempt_data = dict(
+            id=successor.attempt_id,
+            job_id=successor.job_id,
+            attempt_no=1,
+            status="running",
+            started_at=now,
+            ended_at=None,
+            lease_token=successor.lease_token,
+            lease_expires_at=now + timedelta(minutes=5),
+            error_json=None,
+        )
+        worker_column = JobAttempt.__table__.columns.get("worker_id")
+        if worker_column is not None:
+            attempt_data["worker_id"] = (
+                uuid4() if worker_column.type.python_type is UUID else f"pytest-{uuid4().hex}"
+            )
+        db_session.add(JobAttempt(**attempt_data))
+        db_session.flush()
+
+        data = deepcopy(state.data)
+        data["jobs"][1]["status"] = "running"
+        if phase == "finalise":
+            successor_run_id = uuid4()
+            db_session.add(StepRun(
+                id=successor_run_id,
+                job_attempt_id=successor.attempt_id,
+                step_key=successor.workflow.steps[0].key,
+                status="running",
+                outcome=None,
+                operation_key=f"{successor.job_id}:{successor.workflow.steps[0].key}",
+                started_at=now,
+                ended_at=None,
+                error_json=None,
+            ))
+            data["jobs"][1]["steps"][0].update(
+                status="running", step_run_id=str(successor_run_id),
+            )
+        state.data = StateData.model_validate(data).model_dump(mode="json")
+        state.version += 1
+        version = state.version
+        db_session.flush()
+
+    def operation():
+        repository = StepRunRepository(db_session)
+        if phase == "start":
+            repository.start_step_run(**_start_arguments(successor, version))
+        else:
+            repository.finalise_step_run(**_finalise_arguments(
+                successor, version, successor_run_id, _validation_result(),
+            ))
+
+    _assert_guard_rejects(
+        db_session, case.ticket_id, operation, "Previous Job has declined outcome",
+    )

@@ -2,7 +2,9 @@
 
 Reuses postgres_engine from tests/conftest.py, NOT db_session.
 These tests commit unique local test records and delete only those records
-in a finally block. Run with the local Worker and API stopped.
+in a finally block using the separate migration-role connection.
+All seeding and repository execution use neatjoy_app.
+Run with the local Worker and API stopped.
 
 Opt in: NEATJOY_RUN_CONCURRENCY_TESTS=1
 """
@@ -92,7 +94,7 @@ def _new_job() -> CommittedJob:
         "ticket": {
             "id": str(ticket_id),
             "type": ticket_type_key,
-            "status": "open",
+            "status": "in_progress",
         },
         "jobs": [
             {
@@ -261,7 +263,7 @@ def _delete_job(session: Session, case: CommittedJob) -> None:
 
 
 @pytest.fixture
-def committed_jobs(postgres_engine):
+def committed_jobs(postgres_engine, concurrency_cleanup_engine):
     """Two independent, committed Tickets, visible to both test sessions."""
     url = postgres_engine.url
     if (
@@ -269,17 +271,25 @@ def committed_jobs(postgres_engine):
         or url.host not in ("127.0.0.1", "localhost")
         or url.port != 55322
         or url.database != "postgres"
-        or url.username != "neatjoy_migrator"
+        or url.username != "neatjoy_app"
     ):
         pytest.fail("Expected the local NeatJoy PostgreSQL app connection")
 
-    # Preflight before inserting any committed test records.
+    # Preflight both roles before inserting any committed test records.
     with Session(postgres_engine) as session, session.begin():
         _configure_transaction(session)
-        role, database = session.execute(
-            text("SELECT current_user, current_database()")
+        role, login, database = session.execute(
+            text("SELECT current_user, session_user, current_database()")
         ).one()
-        assert role == "neatjoy_migrator"
+        assert role == login == "neatjoy_app"
+        assert database == "postgres"
+
+    with Session(concurrency_cleanup_engine) as session, session.begin():
+        _configure_transaction(session)
+        role, login, database = session.execute(
+            text("SELECT current_user, session_user, current_database()")
+        ).one()
+        assert role == login == "neatjoy_migrator"
         assert database == "postgres"
         _check_cleanup_permissions(session)
 
@@ -303,13 +313,13 @@ def committed_jobs(postgres_engine):
         yield cases
     finally:
         # Test sessions have been closed before pytest tears down this
-        # fixture. Cleanup uses a fresh transaction, not the test Session.
-        with Session(postgres_engine) as session, session.begin():
+        # fixture. Cleanup uses a fresh transaction under the table owner.
+        with Session(concurrency_cleanup_engine) as session, session.begin():
             _configure_transaction(session)
             for case in reversed(cases):
                 _delete_job(session, case)
-        # Verify cleanup after the actual commit, on a new connection.
-        with Session(postgres_engine) as session, session.begin():
+        # Verify cleanup after commit without application RLS hiding rows.
+        with Session(concurrency_cleanup_engine) as session, session.begin():
             _configure_transaction(session)
             for case in cases:
                 assert session.get(Ticket, case.ticket_id) is None
@@ -382,10 +392,13 @@ def _assert_saved(
 
     assert state.version == 2
     assert saved.ticket == case.initial_state.ticket
+    assert saved.ticket.status == "in_progress"
+    assert saved.ticket.closure_reason is None
     assert saved.outputs == case.initial_state.outputs
     job = saved.jobs[0]
     assert job.id == case.job_id
     assert job.status == "running"
+    assert job.outcome is None
     assert job.steps[0].status == "running"
     assert job.steps[0].step_run_id == step_run_id
     assert job.steps[0].outcome is None
