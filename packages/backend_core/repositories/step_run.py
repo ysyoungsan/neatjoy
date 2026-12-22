@@ -144,8 +144,8 @@ class StepRunRepository:
         if state_data.ticket.id != ticket_id:
             raise ValueError("State Ticket mismatch")
 
-        if state_data.ticket.status != "open":
-            raise ValueError("Ticket is not open")
+        if state_data.ticket.status != "in_progress":
+            raise ValueError("Ticket is not in_progress")
 
         job_index = next(
             (
@@ -163,11 +163,17 @@ class StepRunRepository:
         if job.status != "running":
             raise ValueError("Job is not running")
 
+        previous_jobs = state_data.jobs[:job_index]
         if any(
             previous.status != "completed"
-            for previous in state_data.jobs[:job_index]
+            for previous in previous_jobs
         ):
             raise ValueError("Previous Jobs are not completed")
+
+        # Completion records successful processing, not permission to
+        # advance after a terminal business decline.
+        if any(previous.outcome == "declined" for previous in previous_jobs):
+            raise ValueError("Previous Job has declined outcome")
 
         # 5. Validate the pinned Workflow.
         job_record = session.get(Job, job_id)
@@ -447,8 +453,8 @@ class StepRunRepository:
         if state_data.ticket.id != ticket_id:
             raise ValueError("State Ticket mismatch")
 
-        if state_data.ticket.status != "open":
-            raise ValueError("Ticket is not open")
+        if state_data.ticket.status != "in_progress":
+            raise ValueError("Ticket is not in_progress")
 
         job_index = next(
             (
@@ -466,11 +472,17 @@ class StepRunRepository:
         if job.status != "running":
             raise ValueError("Job is not running")
 
+        previous_jobs = state_data.jobs[:job_index]
         if any(
             previous.status != "completed"
-            for previous in state_data.jobs[:job_index]
+            for previous in previous_jobs
         ):
             raise ValueError("Previous Jobs are not completed")
+
+        # Completion records successful processing, not permission to
+        # advance after a terminal business decline.
+        if any(previous.outcome == "declined" for previous in previous_jobs):
+            raise ValueError("Previous Job has declined outcome")
 
         running_steps = [
             (i, step)
@@ -650,7 +662,9 @@ class StepRunRepository:
             outcome=result.outcome,
         )
 
-        # 6. Update Job progress.
+        # 6. Update Job progress. Match JobFlow's status/outcome contract.
+        job_data["outcome"] = None
+
         if result.status != "completed":
 
             if target is not None:
@@ -661,7 +675,19 @@ class StepRunRepository:
             job_data["status"] = result.status
 
         elif target == "$declined":
-            job_data["status"] = "declined"
+            # A terminal business decline is successful execution.
+            # Preserve the precise business outcome on the Step/StepRun,
+            # including the original key in older pinned Workflows.
+            job_data["status"] = "completed"
+            job_data["outcome"] = "declined"
+
+            # The unexecuted suffix remains idle or skipped, just as in
+            # JobFlow. Never silently accept an already executed suffix.
+            for remaining in steps[index + 1:]:
+                if remaining["status"] not in ("idle", "skipped"):
+                    raise ValueError(
+                        f"Cannot decline after executed step: {remaining['key']}"
+                    )
 
         else:
             if target == "$completed":

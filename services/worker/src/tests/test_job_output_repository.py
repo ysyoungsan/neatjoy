@@ -25,7 +25,7 @@ def output_case():
         "key": "customer_approval",
         "type": "approval",
         "handler": "request_quote_approval",
-        "transitions": {"approved": "$next", "rejected": "$declined"},
+        "transitions": {"approved": "$next", "declined": "$declined"},
         "outputs": [
             {"key": "approval", "type": "reference", "entity": "Approval"},
             {"key": "assessment", "type": "value", "required": False},
@@ -33,7 +33,7 @@ def output_case():
         ],
     })
     state = StateData.model_validate({
-        "ticket": {"id": str(ticket_id), "type": "booking", "status": "open"},
+        "ticket": {"id": str(ticket_id), "type": "booking", "status": "in_progress"},
         "jobs": [
             {"id": str(earlier_id), "workflow_id": str(uuid4()), "status": "completed",
              "steps": [{"key": "previous_step", "status": "completed", "step_run_id": str(uuid4())}]},
@@ -307,3 +307,37 @@ def test_staged_step_run_mismatch(output_case):
     case = output_case
     case.staged.step_run.id = uuid4()
     assert_rejected(case, ValueError, "Invalid staged StepRun")
+
+
+@pytest.mark.parametrize("reuse_existing", [False, True], ids=["new_output", "reuse_yielded_output"])
+def test_declined_approval_can_publish_output(output_case, reuse_existing):
+    case = output_case
+    # A business decline is still a completed execution; all declared
+    # output requirements and producer provenance rules remain in force.
+    case.staged.result = StepResult(
+        status="completed", outcome="declined",
+        outputs=case.staged.result.outputs,
+    )
+    case.staged.step_run.outcome = "declined"
+    prior = previous_output(case) if reuse_existing else None
+    saved_state = case.staged.state_data.model_dump(mode="json")
+
+    selected = case.repository.stage_outputs(case.staged)
+
+    if reuse_existing:
+        assert selected == {"approval": prior.output.id}
+        assert prior.output.produced_by_step_run_id == prior.producer.id
+        case.session.add_all.assert_not_called()
+        case.session.flush.assert_not_called()
+    else:
+        assert len(case.created) == 1
+        output = case.created[0]
+        assert selected == {"approval": output.id}
+        assert output.produced_by_step_run_id == case.staged.step_run.id
+        assert output.value_json == case.staged.result.outputs["approval"]
+        case.session.add_all.assert_called_once()
+        case.session.flush.assert_called_once()
+
+    assert case.staged.state_data.model_dump(mode="json") == saved_state
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()

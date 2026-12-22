@@ -54,7 +54,7 @@ def repository_case():
             "ticket": {
                 "id": str(ticket_id),
                 "type": "booking",
-                "status": "open",
+                "status": "in_progress",
             },
             "jobs": [
                 {
@@ -467,13 +467,13 @@ def test_stage_step_run_result(
     case.session.rollback.assert_not_called()
 
 
-# Test 13: A business rejection is a completed StepRun, not a failure.
+# Test 13: A business decline is a completed StepRun, not a failure.
 
-def test_stage_business_rejection(repository_case):
+def test_stage_business_decline(repository_case):
     case = repository_case
     definition = case.workflow.model_dump(mode="json")
     definition["steps"][0]["transitions"] = {
-        "valid": "generate_quote", "rejected": "$declined",
+        "valid": "generate_quote", "declined": "$declined",
     }
     case.workflow = WorkflowDefinition.model_validate(definition)
     case.workflow_record.definition = definition
@@ -481,18 +481,18 @@ def test_stage_business_rejection(repository_case):
     case = prepare_finalisation_case(case)
     case.transition_resolver.return_value = "$declined"
     case.finalisation_kwargs["result"] = StepResult(
-        status="completed", outcome="rejected",
+        status="completed", outcome="declined",
     )
 
     staged = case.repository._stage_step_run_finalisation(
         **case.finalisation_kwargs,
     )
     assert case.run.status == "completed"
-    assert case.run.outcome == "rejected"
+    assert case.run.outcome == "declined"
     assert staged.target == "$declined"
     case.transition_resolver.assert_called_once_with(
         WorkflowDefinition.model_validate(definition),
-        "validate_request", "rejected",
+        "validate_request", "declined",
     )
     case.session.commit.assert_not_called()
 
@@ -615,7 +615,7 @@ def state_update_case():
             {"key": "assess_condition", "type": "agent", "handler": "assess_condition",
              "transitions": {
                  "requires_review": "owner_review", "regular": "generate_quote",
-                 "already_processed": "$completed", "rejected": "$declined",
+                 "already_processed": "$completed", "declined": "$declined",
              },
              "outputs": [
                  {"key": "assessment", "type": "value", "required": False},
@@ -625,7 +625,7 @@ def state_update_case():
         ],
     })
     state_data = StateData.model_validate({
-        "ticket": {"id": str(uuid4()), "type": "booking", "status": "open"},
+        "ticket": {"id": str(uuid4()), "type": "booking", "status": "in_progress"},
         "jobs": [
             {"id": str(uuid4()), "workflow_id": str(uuid4()), "status": "completed",
              "steps": [{"key": "previous_step", "status": "completed", "step_run_id": str(uuid4())}]},
@@ -687,7 +687,7 @@ def assert_state_update_rejected(case, error_type, message):
         ("completed", "requires_review", "owner_review", "running", ("idle", "idle")),
         ("completed", "regular", "generate_quote", "running", ("skipped", "idle")),
         ("completed", "already_processed", "$completed", "completed", ("skipped", "skipped")),
-        ("completed", "rejected", "$declined", "declined", ("idle", "idle")),
+        ("completed", "declined", "$declined", "completed", ("idle", "idle")),
         ("waiting", None, None, "waiting", ("idle", "idle")),
         ("failed", None, None, "failed", ("idle", "idle")),
     ],
@@ -705,6 +705,7 @@ def test_stage_state_result(state_update_case, status, outcome, target, job_stat
     assert updated.jobs[2] == original.jobs[2]
     job = updated.jobs[1]
     assert job.status == job_status
+    assert job.outcome == ("declined" if target == "$declined" else None)
     assert job.id == original.jobs[1].id
     assert job.workflow_id == original.jobs[1].workflow_id
     assert job.job_context_id == original.jobs[1].job_context_id
@@ -813,7 +814,7 @@ def test_state_update_cannot_be_applied_twice(state_update_case):
 @pytest.mark.parametrize("field", ["id", "status", "outcome", "ended_at"])
 def test_state_update_invalid_staged_run(state_update_case, field):
     case = state_update_case
-    value = {"id": uuid4(), "status": "running", "outcome": "rejected", "ended_at": None}[field]
+    value = {"id": uuid4(), "status": "running", "outcome": "declined", "ended_at": None}[field]
     setattr(case.run, field, value)
     assert_state_update_rejected(case, ValueError, "Invalid staged StepRun")
 
@@ -822,13 +823,14 @@ def test_state_update_invalid_staged_run(state_update_case, field):
 # orchestration and staged changes, not real PostgreSQL commit/rollback.
 
 @pytest.fixture
-def complete_finalisation_case(repository_case):
+def complete_finalisation_case(repository_case, request):
     case = repository_case
+    decline_outcome = getattr(request, "param", "declined")
     definition = case.workflow.model_dump(mode="json")
     definition["steps"][0]["transitions"] = {
         "valid": "generate_quote",
         "already_processed": "$completed",
-        "rejected": "$declined",
+        decline_outcome: "$declined",
     }
     definition["steps"][0]["outputs"] = [
         {"key": "approval", "type": "reference", "entity": "Approval", "required": False},
@@ -849,6 +851,7 @@ def complete_finalisation_case(repository_case):
 
     case.session.flush.side_effect = flush_outputs
     case.approval = {"entity": "Approval", "id": str(uuid4())}
+    case.decline_outcome = decline_outcome
     case.finalisation_kwargs["result"] = StepResult(
         status="completed", outcome="valid", outputs={"approval": case.approval},
     )
@@ -861,7 +864,7 @@ def complete_finalisation_case(repository_case):
     [
         ("completed", "valid", "generate_quote", "running", "idle", "completed", True),
         ("completed", "already_processed", "$completed", "completed", "skipped", "completed", True),
-        ("completed", "rejected", "$declined", "declined", "idle", "completed", False),
+        ("completed", "declined", "$declined", "completed", "idle", "completed", False),
         ("waiting", None, None, "waiting", "idle", "yielded", True),
         ("failed", None, None, "failed", "idle", "failed", False),
     ],
@@ -894,6 +897,7 @@ def test_complete_finalisation(
     assert finalised.state_data.jobs[0] == before.jobs[0]
     job = finalised.state_data.jobs[1]
     assert job.status == job_status
+    assert job.outcome == ("declined" if target == "$declined" else None)
     assert job.steps[0].status == status
     assert job.steps[0].outcome == outcome
     assert job.steps[0].step_run_id == case.run.id
@@ -1099,3 +1103,104 @@ def test_complete_finalisation_flush_error(complete_finalisation_case):
     case.session.rollback.assert_not_called()
     # In-memory mocks may still contain staged changes. Real rollback is
     # the responsibility of the caller's transaction context manager.
+
+
+# Status-refactoring regression tests.
+
+
+@pytest.mark.parametrize("ticket_status", ["open", "closed"])
+def test_start_requires_in_progress_ticket(repository_case, ticket_status):
+    case = repository_case
+    case.state.data["ticket"].update(
+        status=ticket_status,
+        closure_reason="cancelled" if ticket_status == "closed" else None,
+    )
+    assert_rejected(case, ValueError, "Ticket is not in_progress")
+    case.selector.assert_not_called()
+
+
+@pytest.mark.parametrize("ticket_status", ["open", "closed"])
+def test_finalisation_requires_in_progress_ticket(finalisation_case, ticket_status):
+    case = finalisation_case
+    case.state.data["ticket"].update(
+        status=ticket_status,
+        closure_reason="cancelled" if ticket_status == "closed" else None,
+    )
+    assert_finalisation_rejected(case, ValueError, "Ticket is not in_progress")
+    case.transition_resolver.assert_not_called()
+
+
+def test_start_blocks_after_declined_job(repository_case):
+    case = repository_case
+    previous = case.state.data["jobs"][0]
+    previous["outcome"] = "declined"
+    previous["steps"][0]["outcome"] = "declined"
+    # Both Jobs satisfy the progress schema, but execution of the next
+    # Job must be prevented after the earlier terminal business decline.
+    assert StateData.model_validate(case.state.data).jobs[0].status == "completed"
+    assert_rejected(case, ValueError, "Previous Job has declined outcome")
+    case.selector.assert_not_called()
+
+
+def test_finalisation_blocks_after_declined_job(finalisation_case):
+    case = finalisation_case
+    previous = case.state.data["jobs"][0]
+    previous["outcome"] = "declined"
+    previous["steps"][0]["outcome"] = "declined"
+    assert_finalisation_rejected(case, ValueError, "Previous Job has declined outcome")
+    case.transition_resolver.assert_not_called()
+
+
+def test_decline_cannot_leave_an_executed_suffix(state_update_case):
+    case = state_update_case
+    data = case.staged.state_data.model_dump(mode="json")
+    data["jobs"][1]["steps"][2].update(
+        status="completed", step_run_id=str(uuid4()),
+    )
+    state_data = StateData.model_validate(data)
+    case.state.data = state_data.model_dump(mode="json")
+    case.staged = replace(case.staged, state_data=state_data)
+    set_state_update_result(case, "completed", "declined", "$declined")
+    assert_state_update_rejected(case, ValueError, "Cannot decline after executed step")
+
+
+@pytest.mark.parametrize(
+    "complete_finalisation_case",
+    ["unsupported_service", "rejected"],
+    indirect=True,
+    ids=["specific_business_reason", "legacy_pinned_workflow"],
+)
+def test_terminal_decline_preserves_original_step_outcome(complete_finalisation_case):
+    # "rejected" is only a historical pinned Workflow key in this test.
+    # New approval definitions use "declined".
+    case = complete_finalisation_case
+    outcome = case.decline_outcome
+    original_definition = deepcopy(case.workflow_record.definition)
+    before = StateData.model_validate(case.state.data)
+    case.finalisation_kwargs["result"] = StepResult(
+        status="completed", outcome=outcome, outputs={"approval": case.approval},
+    )
+    case.transition_resolver.return_value = "$declined"
+
+    finalised = case.repository.finalise_step_run(**case.finalisation_kwargs)
+    job = finalised.state_data.jobs[1]
+
+    assert job.status == "completed"
+    assert job.outcome == "declined"
+    assert job.steps[0].status == "completed"
+    assert job.steps[0].outcome == outcome
+    assert case.run.status == "completed"
+    assert case.run.outcome == outcome
+    assert case.run.error_json is None
+    assert job.steps[1].status == "idle"
+    assert job.steps[1].step_run_id is None
+    assert finalised.state_data.ticket == before.ticket
+    assert finalised.state_data.jobs[0] == before.jobs[0]
+    assert finalised.state_version == 7
+    assert len(case.created_outputs) == 1
+    assert case.created_outputs[0].produced_by_step_run_id == case.run.id
+    assert finalised.state_data.outputs["approval"] == case.created_outputs[0].id
+    assert case.workflow_record.definition == original_definition
+    case.transition_resolver.assert_called_once_with(case.workflow, "validate_request", outcome)
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
