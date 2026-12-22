@@ -2,7 +2,8 @@
 import pytest
 from pydantic import ValidationError
 
-from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.schemas.statuses import StepResultStatus
+from backend_core.schemas.workflow import StepResult, WorkflowDefinition
 
 
 # Positive test
@@ -26,7 +27,7 @@ def test_valid_workflow():
                 "handler": "request_owner_approval",
                 "transitions": {
                     "approved": "generate_quote",
-                    "rejected": "$declined",
+                    "declined": "$declined",
                 },
             },
             {
@@ -40,6 +41,7 @@ def test_valid_workflow():
     definition = WorkflowDefinition.model_validate(data)
 
     assert len(definition.steps) == 3
+    assert definition.steps[1].transitions["declined"] == "$declined"
 
 
 # Negative tests
@@ -189,3 +191,56 @@ def test_unreachable_step_after_completion():
     ):
         WorkflowDefinition.model_validate(data)
 
+
+
+# Handler result status contract
+
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_valid_step_result_status(status):
+    result = StepResult(status=status)
+
+    assert result.status == status
+    assert StepResult.model_validate(result.model_dump(mode="json")) == result
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["idle", "running", "yielded", "declined", "interrupted", "recovery_required"],
+)
+def test_invalid_step_result_status(status):
+    with pytest.raises(ValidationError, match="status"):
+        StepResult(status=status)
+
+
+def test_step_result_uses_shared_status_definition():
+    assert StepResult.model_fields["status"].annotation == StepResultStatus
+
+
+def test_completed_step_can_have_declined_outcome():
+    result = StepResult(status="completed", outcome="declined")
+
+    assert result.status == "completed"
+    assert result.outcome == "declined"
+
+
+def test_existing_workflow_outcomes_are_not_silently_rewritten():
+    # Historical, pinned schema-v2 definitions must retain their exact
+    # routing keys until an explicit compatibility/migration plan exists.
+    data = {
+        "schema_version": 2,
+        "steps": [
+            {
+                "key": "customer_approval",
+                "type": "approval",
+                "handler": "request_customer_approval",
+                "transitions": {
+                    "approved": "$completed",
+                    "rejected": "$declined",
+                },
+            },
+        ],
+    }
+
+    definition = WorkflowDefinition.model_validate(data)
+
+    assert definition.steps[0].transitions == data["steps"][0]["transitions"]

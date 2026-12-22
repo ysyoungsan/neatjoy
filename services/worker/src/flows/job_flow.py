@@ -13,23 +13,17 @@ from backend_core.schemas.workflow import (
     WorkflowDefinition,
 )
 
-from schemas import JobResult
+from schemas import JobResult, JobResultStatus
 
 
-RoutingStatus = Literal[
-    "ready",
-    "waiting",
-    "recovery_required",
-    "completed",
-    "declined",
-    "failed",
-]
+RoutingStatus = Literal["ready", JobResultStatus]
 
 
 @dataclass(frozen=True)
 class RoutingDecision:
     status: RoutingStatus
     step: StepDefinition | None = None
+    job_outcome: str | None = None
 
 
 class JobFlowState(BaseModel):
@@ -177,7 +171,9 @@ class JobFlow(Flow[JobFlowState]):
             outcome=result.outcome,
         )
 
-        # Update Job progress.
+        # Update Job progress. A business decline is normal completion.
+        data["outcome"] = None
+
         if result.status == "waiting":
             data["status"] = "waiting"
 
@@ -185,7 +181,15 @@ class JobFlow(Flow[JobFlowState]):
             data["status"] = "failed"
 
         elif target == "$declined":
-            data["status"] = "declined"
+            data["status"] = "completed"
+            data["outcome"] = "declined"
+            # Preserve the specific business reason on the completed Step.
+            # As before, later Steps are left idle or skipped, never executed.
+            for remaining in data["steps"][index + 1:]:
+                if remaining["status"] not in ("idle", "skipped"):
+                    raise ValueError(
+                        f"Cannot decline after executed step: {remaining['key']}"
+                    )
 
         else:
             if target == "$completed":
@@ -234,7 +238,6 @@ class JobFlow(Flow[JobFlowState]):
         if job.status in (
             "waiting",
             "completed",
-            "declined",
             "failed",
         ):
             return "finish_job"
@@ -263,6 +266,21 @@ class JobFlow(Flow[JobFlowState]):
             raise ValueError(
                 "Cannot finish while a step is ready"
             )
+
+        # Routing is read-only. If replay of saved Steps reaches a terminal
+        # result (or a waiting Step), normalize only the temporary Job snapshot.
+        # The new JobResult contract requires normal results to match Job.status.
+        # Recovery-required remains a runtime disposition, not a Job status.
+        if decision.status != "recovery_required":
+            if (
+                job.status != decision.status
+                or job.outcome != decision.job_outcome
+            ):
+                data = job.model_dump(mode="json")
+                data["status"] = decision.status
+                data["outcome"] = decision.job_outcome
+                job = JobProgress.model_validate(data)
+                self.state.job = job
 
         return JobResult(
             status=decision.status,
@@ -332,8 +350,11 @@ class JobFlow(Flow[JobFlowState]):
                 "Workflow and State steps do not match"
             )
 
-        if job.status in ("completed", "declined", "failed"):
-            return RoutingDecision(job.status)
+        if job.status == "completed":
+            return RoutingDecision("completed", job_outcome=job.outcome)
+
+        if job.status == "failed":
+            return RoutingDecision("failed")
 
         definitions = {
             step.key: step for step in workflow.steps
@@ -379,7 +400,9 @@ class JobFlow(Flow[JobFlowState]):
                 f"Selected execution path contains skipped step: {step_key}"
             )
 
-        if step_key == "$completed":
-            return RoutingDecision("completed")
+        if step_key == "$declined":
+            # Replay uses the exact pinned transition keys. The Job outcome
+            # is normalized even if an older Workflow used another Step outcome.
+            return RoutingDecision("completed", job_outcome="declined")
 
-        return RoutingDecision("declined")
+        return RoutingDecision("completed")

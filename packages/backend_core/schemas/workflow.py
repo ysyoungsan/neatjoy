@@ -10,6 +10,9 @@ from pydantic import (
 )
 
 
+from .statuses import StepResultStatus
+
+
 # Common types
 
 Key = Annotated[
@@ -218,11 +221,7 @@ class WorkflowDefinition(Contract):
 class StepResult(Contract):
     """Represents the actual result of a Step execution."""
 
-    status: Literal[
-        "completed",
-        "waiting",
-        "failed",
-    ]
+    status: StepResultStatus
 
     outcome: Key | None = None
 

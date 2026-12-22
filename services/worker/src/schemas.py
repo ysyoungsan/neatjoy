@@ -1,6 +1,7 @@
 from typing import Literal
 from pydantic import Field, model_validator
 
+from backend_core.schemas.statuses import StepResultStatus
 from backend_core.schemas.workflow import Contract
 from backend_core.schemas.state import (
     RecordId,
@@ -9,11 +10,11 @@ from backend_core.schemas.state import (
 )
 
 
+# Worker-only result status. Recovery-required is a runtime disposition,
+# not a persisted Job status. Retain the result shape for the coordinated
+# JobFlow refactor; a business decline is a completed Job with an outcome.
 JobResultStatus = Literal[
-    "completed",
-    "waiting",
-    "declined",
-    "failed",
+    StepResultStatus,
     "recovery_required",
 ]
 
@@ -23,6 +24,18 @@ class JobResult(Contract):
 
     status: JobResultStatus
     job: JobProgress
+
+    @model_validator(mode="after")
+    def validate_result(self):
+        if (
+            self.status != "recovery_required"
+            and self.status != self.job.status
+        ):
+            raise ValueError(
+                "JobResult status must match the Job progress status"
+            )
+
+        return self
 
 
 class StepExecutionContext(Contract):

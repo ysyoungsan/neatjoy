@@ -32,7 +32,7 @@ def workflow():
                 "handler": "request_owner_approval",
                 "transitions": {
                     "approved": "generate_quote",
-                    "rejected": "$declined",
+                    "declined": "$declined",
                 },
             },
             {
@@ -425,9 +425,9 @@ def test_resume_after_approval(workflow, job_progress):
     assert job_progress.steps[1].status == "completed"
     assert job_progress.steps[1].outcome == "approved"
 
-# Test 9: Business rejection ($declined)
+# Test 9: Business decline ($declined)
 
-def test_business_rejection(workflow, job_progress):
+def test_business_decline(workflow, job_progress):
     data = job_progress.model_dump(mode="json")
 
     data["status"] = "running"
@@ -441,7 +441,7 @@ def test_business_rejection(workflow, job_progress):
     data["steps"][1].update(
         status="completed",
         step_run_id=str(uuid4()),
-        outcome="rejected",
+        outcome="declined",
     )
 
     job_progress = JobProgress.model_validate(data)
@@ -453,12 +453,15 @@ def test_business_rejection(workflow, job_progress):
         job_progress,
     )
 
-    assert decision.status == "declined"
+    assert decision.status == "completed"
+    assert decision.job_outcome == "declined"
     assert decision.step is None
+    assert job_progress.status == "running"
+    assert job_progress.outcome is None
 
-    # Rejection is a business outcome, not a technical failure.
+    # Decline is a business outcome, not a technical failure.
     assert job_progress.steps[1].status == "completed"
-    assert job_progress.steps[1].outcome == "rejected"
+    assert job_progress.steps[1].outcome == "declined"
 
     # JobFlow must not advance to generate_quote.
     assert job_progress.steps[2].status == "idle"
@@ -898,7 +901,7 @@ def test_flow_select_step(
         ("waiting", None, False, "waiting"),
         ("running", None, False, "recovery_required"),
         ("failed", None, False, "failed"),
-        ("completed", "rejected", False, "declined"),
+        ("completed", "declined", False, "completed"),
         ("completed", "approved", True, "completed"),
     ],
 )
@@ -951,16 +954,23 @@ def test_flow_route_step(
 
     assert isinstance(result, JobResult)
     assert result.status == expected_status
-    assert result.job == job_progress
-    # The final routing result may differ from the saved Job status.
-    # Finishing must not mutate the supplied progress.
+    # The caller's original progress remains unchanged. The runtime result
+    # must match the replayed logical status, except for recovery_required.
+    expected_job = job_progress.model_dump(mode="json")
+    if expected_status != "recovery_required":
+        expected_job["status"] = expected_status
+    expected_job["outcome"] = "declined" if outcome == "declined" else None
+    assert result.job == JobProgress.model_validate(expected_job)
+    assert result.job == flow.state.job
+    assert result.job is not flow.state.job
+    assert job_progress.model_dump(mode="json") == data
 
     decision = flow.state.routing_decision
 
     assert decision is not None
     assert decision.status == expected_status
+    assert decision.job_outcome == expected_job["outcome"]
     mock_executor.assert_not_called()
-    assert flow.state.job == job_progress
 
 
 # Test 19: CrewAI Step execution
@@ -1060,7 +1070,7 @@ def test_flow_execute_step(
     "outcome, expected_status, remaining_status",
     [
         ("already_processed", "completed", "skipped"),
-        ("unsupported_service", "declined", "idle"),
+        ("unsupported_service", "completed", "idle"),
     ],
 )
 def test_flow_commit_terminal_result(
@@ -1111,6 +1121,9 @@ def test_flow_commit_terminal_result(
 
     job = result.job
     assert job.status == expected_status
+    assert job.outcome == (
+        "declined" if outcome == "unsupported_service" else None
+    )
 
     assert job.steps[0].status == "completed"
     assert job.steps[0].outcome == outcome
@@ -1147,16 +1160,16 @@ def test_flow_commit_terminal_result(
         ),
         (
             "requires_review",
-            StepResult(status="completed", outcome="rejected"),
+            StepResult(status="completed", outcome="declined"),
             ["assess_condition", "owner_review"],
-            "declined",
+            "completed",
         ),
     ],
     ids=[
         "regular_path",
         "owner_approved",
         "owner_waiting",
-        "owner_rejected",
+        "owner_declined",
     ],
 )
 def test_flow_multiple_steps(
@@ -1174,7 +1187,7 @@ def test_flow_multiple_steps(
     if owner_result is not None:
         results.append(owner_result)
 
-    if expected_status == "completed":
+    if "generate_quote" in expected_calls:
         results.append(StepResult(status="completed"))
 
     mock_executor = Mock(side_effect=results)
@@ -1194,6 +1207,10 @@ def test_flow_multiple_steps(
     job = flow.state.job
     assert job is not None
     assert job.status == expected_status
+    assert job.outcome == (
+        "declined" if owner_result is not None
+        and owner_result.outcome == "declined" else None
+    )
 
     actual_calls = [
         call.args[0].key
@@ -1217,9 +1234,139 @@ def test_flow_multiple_steps(
         assert job.steps[1].outcome == owner_result.outcome
         assert job.steps[1].step_run_id is not None
 
-    if expected_status == "completed":
+    if "generate_quote" in expected_calls:
         assert job.steps[2].status == "completed"
         assert job.steps[2].step_run_id is not None
     else:
         assert job.steps[2].status == "idle"
         assert job.steps[2].step_run_id is None
+
+
+# Test 22: Completed Jobs must not be executed again.
+
+@pytest.mark.parametrize("job_outcome", [None, "declined"])
+def test_completed_job_not_executed_again(workflow, job_progress, job_outcome):
+    data = job_progress.model_dump(mode="json")
+    data.update(status="completed", outcome=job_outcome)
+    data["steps"][0].update(
+        status="completed", step_run_id=str(uuid4()),
+        outcome="requires_review" if job_outcome else "regular",
+    )
+    if job_outcome == "declined":
+        data["steps"][1].update(
+            status="completed", step_run_id=str(uuid4()), outcome="declined",
+        )
+    else:
+        data["steps"][1]["status"] = "skipped"
+        data["steps"][2].update(status="completed", step_run_id=str(uuid4()))
+    saved = JobProgress.model_validate(data)
+    executor = Mock(side_effect=AssertionError("Terminal Job must not execute"))
+    flow = JobFlow(step_executor=executor)
+
+    decision = flow.determine_eligible_step(workflow, saved)
+    assert decision.status == "completed"
+    assert decision.job_outcome == job_outcome
+    assert decision.step is None
+    result = flow.kickoff(inputs={
+        "workflow": workflow.model_dump(mode="json"),
+        "job": saved.model_dump(mode="json"),
+    })
+    assert result.status == "completed"
+    assert result.job == saved
+    assert result.job is not flow.state.job
+    executor.assert_not_called()
+
+
+# Test 23: Legacy pinned Workflow keys are replayed exactly, not renamed.
+
+def test_legacy_pinned_approval_outcome(workflow, job_progress):
+    definition = workflow.model_dump(mode="json")
+    # Historical Workflow v2 compatibility only; not new approval vocabulary.
+    transitions = definition["steps"][1]["transitions"]
+    transitions["rejected"] = transitions.pop("declined")
+    pinned = WorkflowDefinition.model_validate(definition)
+    data = job_progress.model_dump(mode="json")
+    data["status"] = "running"
+    data["steps"][0].update(
+        status="completed", step_run_id=str(uuid4()), outcome="requires_review",
+    )
+    data["steps"][1].update(
+        status="completed", step_run_id=str(uuid4()), outcome="rejected",
+    )
+    saved = JobProgress.model_validate(data)
+    executor = Mock(side_effect=AssertionError("Saved Step must not execute"))
+    flow = JobFlow(step_executor=executor)
+    decision = flow.determine_eligible_step(pinned, saved)
+    assert decision.status == "completed"
+    assert decision.job_outcome == "declined"
+    assert saved.model_dump(mode="json") == data
+    # The new outcome must not silently change the old pinned transition.
+    with pytest.raises(ValueError, match="missing or unknown outcome"):
+        flow.resolve_transition(pinned, "owner_review", "declined")
+    result = flow.kickoff(inputs={
+        "workflow": pinned.model_dump(mode="json"), "job": data,
+    })
+    assert result.status == "completed"
+    assert result.job.outcome == "declined"
+    assert result.job.steps[1].outcome == "rejected"
+    executor.assert_not_called()
+
+
+# Test 24: A persisted failed Job must not run again.
+
+def test_failed_job_not_executed_again(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+    data["status"] = "failed"
+    data["steps"][0].update(status="failed", step_run_id=str(uuid4()))
+    saved = JobProgress.model_validate(data)
+    executor = Mock(side_effect=AssertionError("Failed Job must not execute"))
+    flow = JobFlow(step_executor=executor)
+    result = flow.kickoff(inputs={
+        "workflow": workflow.model_dump(mode="json"), "job": data,
+    })
+    assert result.status == "failed"
+    assert result.job == saved
+    assert result.job.outcome is None
+    executor.assert_not_called()
+
+
+# Test 25: Replay of a waiting Step must return matching logical status.
+
+def test_replay_waiting_step_normalizes_runtime_job(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+    data["status"] = "running"
+    data["steps"][0].update(status="waiting", step_run_id=str(uuid4()))
+    saved = JobProgress.model_validate(data)
+    executor = Mock(side_effect=AssertionError("Waiting Step must not execute"))
+    flow = JobFlow(step_executor=executor)
+    decision = flow.determine_eligible_step(workflow, saved)
+    assert decision.status == "waiting"
+    result = flow.kickoff(inputs={
+        "workflow": workflow.model_dump(mode="json"), "job": data,
+    })
+    assert result.status == result.job.status == "waiting"
+    assert result.job.outcome is None
+    assert result.job.steps == saved.steps
+    assert saved.status == "running"
+    executor.assert_not_called()
+
+
+# Test 26: Refuse an inconsistent decline that would hide later execution.
+
+def test_decline_does_not_hide_executed_later_step(workflow, job_progress):
+    data = job_progress.model_dump(mode="json")
+    data["status"] = "running"
+    data["steps"][0].update(
+        status="completed", step_run_id=str(uuid4()), outcome="requires_review",
+    )
+    data["steps"][2].update(status="completed", step_run_id=str(uuid4()))
+    saved = JobProgress.model_validate(data)
+    flow = JobFlow()
+    flow.state.workflow = workflow
+    flow.state.job = saved
+    flow.state.routing_decision = flow.determine_eligible_step(workflow, saved)
+    flow.state.step_result = StepResult(status="completed", outcome="declined")
+    with pytest.raises(ValueError, match="Cannot decline after executed step"):
+        flow.commit_result()
+    assert flow.state.job == saved
+    assert saved.model_dump(mode="json") == data

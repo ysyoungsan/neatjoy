@@ -1,43 +1,21 @@
 
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import Field, model_validator
 
+from .statuses import (
+    JobStatus,
+    StepStatus,
+    TicketClosureReason,
+    TicketStatus,
+)
 from .workflow import Contract, Key
 
 
 # Common types
 
 RecordId = Annotated[UUID, Field(strict=False)]
-
-
-# Logical statuses
-
-TicketStatus = Literal[
-    "open",
-    "completed",
-    "declined",
-    "failed",
-]
-
-JobStatus = Literal[
-    "idle",
-    "running",
-    "waiting",
-    "completed",
-    "declined",
-    "failed",
-]
-
-StepStatus = Literal[
-    "idle",
-    "running",
-    "waiting",
-    "completed",
-    "skipped",
-    "failed",
-]
 
 
 # Step progress
@@ -80,6 +58,7 @@ class JobProgress(Contract):
     workflow_id: RecordId
     job_context_id: RecordId | None = None
     status: JobStatus
+    outcome: Key | None = None
 
     steps: list[StepProgress] = Field(
         min_length=1
@@ -87,6 +66,11 @@ class JobProgress(Contract):
 
     @model_validator(mode="after")
     def validate_steps(self):
+        if self.status != "completed" and self.outcome is not None:
+            raise ValueError(
+                "Outcome is only allowed for completed jobs"
+            )
+
         keys = [step.key for step in self.steps]
 
         if len(keys) != len(set(keys)):
@@ -103,6 +87,21 @@ class TicketProgress(Contract):
     id: RecordId
     type: Key
     status: TicketStatus
+    closure_reason: TicketClosureReason | None = None
+
+    @model_validator(mode="after")
+    def validate_closure(self):
+        if self.status == "closed":
+            if self.closure_reason is None:
+                raise ValueError(
+                    "Closed tickets must have a closure_reason"
+                )
+        elif self.closure_reason is not None:
+            raise ValueError(
+                "closure_reason is only allowed for closed tickets"
+            )
+
+        return self
 
 
 # State data
