@@ -30,7 +30,7 @@ def context():
         "ticket": {
             "id": str(uuid4()),
             "type": "booking",
-            "status": "open",
+            "status": "in_progress",
         },
         "jobs": [
             {
@@ -692,7 +692,8 @@ def test_invalid_job_output(
 
 # Test 20: Output from an earlier Job
 
-def test_output_from_earlier_job(output_case):
+@pytest.mark.parametrize("outcome", [None, "approved"])
+def test_output_from_earlier_job(output_case, outcome):
     case = output_case
 
     earlier_job_id = uuid4()
@@ -705,6 +706,7 @@ def test_output_from_earlier_job(output_case):
             "id": str(earlier_job_id),
             "workflow_id": str(uuid4()),
             "status": "completed",
+            "outcome": outcome,
             "steps": [
                 {
                     "key": "previous_step",
@@ -999,9 +1001,15 @@ def test_state_input_isolation(context):
     outputs = resolver("output_references", context)
 
     # Modify the returned dictionaries.
-    ticket["status"] = "failed"
-    job["status"] = "failed"
-    job["steps"][0]["status"] = "failed"
+    ticket["status"] = "closed"
+    ticket["closure_reason"] = "declined"
+    job["status"] = "completed"
+    job["outcome"] = "declined"
+    job["steps"][0].update(
+        status="completed",
+        step_run_id=str(uuid4()),
+        outcome="declined",
+    )
     outputs.clear()
 
     # Original State must remain unchanged.
@@ -1231,4 +1239,100 @@ def test_database_repository_error(database_case):
     case.loaders["customer"].assert_not_called()
     case.loaders["property"].assert_not_called()
 
+# Status architecture regression tests.
+# Resolvers expose data; they do not claim execution or authorise a Step.
+
+@pytest.mark.parametrize(
+    "ticket_status, closure_reason, job_status, job_outcome",
+    [
+        ("open", None, "idle", None),
+        ("in_progress", None, "running", None),
+        ("in_progress", None, "waiting", None),
+        ("closed", "completed", "completed", None),
+        ("closed", "declined", "completed", "declined"),
+        ("closed", "cancelled", "idle", None),
+        ("closed", "unable_to_complete", "failed", None),
+    ],
+    ids=[
+        "received", "executing", "waiting", "fulfilled",
+        "declined", "cancelled_before_start", "unable_to_complete",
+    ],
+)
+def test_resolve_lifecycle_fields(
+    context, ticket_status, closure_reason, job_status, job_outcome,
+):
+    """Return the exact lifecycle and outcome from a supplied snapshot."""
+    data = context.model_dump(mode="json")
+    data["state_data"]["ticket"].update(
+        status=ticket_status,
+        closure_reason=closure_reason,
+    )
+    job = data["state_data"]["jobs"][0]
+    job.update(status=job_status, outcome=job_outcome)
+    job["steps"][0].update(
+        status=job_status,
+        step_run_id=None if job_status == "idle" else str(uuid4()),
+        outcome=job_outcome,
+    )
+    snapshot = StepExecutionContext.model_validate(data)
+    before = snapshot.model_dump(mode="json")
+    resolver = StateInputResolver()
+
+    ticket = resolver("ticket_progress", snapshot)
+    progress = resolver("job_progress", snapshot)
+
+    assert ticket["status"] == ticket_status
+    assert ticket["closure_reason"] == closure_reason
+    assert progress["status"] == job_status
+    assert progress["outcome"] == job_outcome
+    assert progress["steps"][0]["outcome"] == job_outcome
+    assert snapshot.model_dump(mode="json") == before
+
+
+@pytest.mark.parametrize("decision", ["pending", "approved", "declined"])
+def test_resolve_approval_decision(output_case, decision):
+    """A business decision can arrive while the logical Step is waiting."""
+    case = output_case
+    data = case.context.model_dump(mode="json")
+    job = data["state_data"]["jobs"][0]
+    job["status"] = "waiting"
+    job["steps"][0].update(status="waiting", step_run_id=str(uuid4()))
+    context = StepExecutionContext.model_validate(data)
+
+    approval_id = uuid4()
+    case.output.type = "reference"
+    case.output.value_json = {"entity": "Approval", "id": str(approval_id)}
+    approval = SimpleNamespace(id=approval_id, decision=decision)
+    case.reference_resolver.return_value = approval
+
+    before = context.model_dump(mode="json")
+    result = case.resolver("result", context)
+
+    assert result is approval
+    assert result.decision == decision
+    case.reference_resolver.assert_called_once_with(
+        "Approval", approval_id, context,
+    )
+    assert context.model_dump(mode="json") == before
+
+
+def test_output_from_later_job_is_not_available(output_case):
+    """The selected output must still belong to the current or earlier Job."""
+    case = output_case
+    later_job_id = uuid4()
+    data = case.context.model_dump(mode="json")
+    data["state_data"]["jobs"].append({
+        "id": str(later_job_id),
+        "workflow_id": str(uuid4()),
+        "status": "idle",
+        "steps": [{"key": "arrange_appointment", "status": "idle"}],
+    })
+    context = StepExecutionContext.model_validate(data)
+    case.output.job_id = later_job_id
+
+    with pytest.raises(ValueError, match="current or earlier Job"):
+        case.resolver("result", context)
+
+    case.reference_resolver.assert_not_called()
+    case.file_resolver.assert_not_called()
 
