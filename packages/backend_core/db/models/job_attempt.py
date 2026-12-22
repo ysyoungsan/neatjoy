@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import get_args
 from uuid import UUID
 
 from sqlalchemy import (
@@ -8,10 +9,12 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    column,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from ...schemas.statuses import ExecutionStatus
 from ..base import Base
 from ..mixins import UUIDMixin, TimestampMixin
 
@@ -21,13 +24,12 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
     Represents one execution or continuation of a Job.
 
     A Job may have multiple attempts due to waiting,
-    retries or interruptions.
+    retries or Worker termination.
 
     Example of error_json:
     {
-        "code": "PROVIDER_TIMEOUT",
-        "message": "External API request timed out",
-        "retryable": true
+        "code": "lease_expired",
+        "message": "Execution lease expired before completion."
     }
     """
 
@@ -47,6 +49,20 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
             "ended_at IS NULL OR ended_at >= started_at",
             name="ck_job_attempts_execution_time",
         ),
+        CheckConstraint(
+            column("status").in_(get_args(ExecutionStatus)),
+            name="ck_job_attempts_status",
+        ),
+        CheckConstraint(
+            "(status = 'running' AND ended_at IS NULL) OR "
+            "(status <> 'running' AND ended_at IS NOT NULL)",
+            name="ck_job_attempts_status_ended_at",
+        ),
+        CheckConstraint(
+            "error_json IS NULL OR "
+            "(status = 'failed' AND jsonb_typeof(error_json) = 'object')",
+            name="ck_job_attempts_error_json",
+        ),
         {"schema": "neatjoy"},
     )
 
@@ -56,13 +72,9 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
 
     attempt_no: Mapped[int] = mapped_column(Integer)
 
-    # Status    Meaning
-    # running	Currently executing
-    # yielded	Stopped normally to wait for an external condition
-    # completed	Successfully finished
-    # failed	Execution encountered an error
-    # interrupted	Execution unexpectedly stopped
-    status: Mapped[str] = mapped_column(String(30))
+    # Running means the attempt has not ended; the lease determines ownership.
+    # Failed includes abnormal termination and uncertain execution results.
+    status: Mapped[ExecutionStatus] = mapped_column(String(30))
 
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -81,6 +93,7 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
         index=True,
     )
 
+    # Diagnostics for abnormal endings; an error code alone never authorises retry.
     error_json: Mapped[dict | None] = mapped_column(
         JSONB(none_as_null=True),
     )

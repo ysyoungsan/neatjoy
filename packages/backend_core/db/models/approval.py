@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import get_args
 from uuid import UUID
 
 from sqlalchemy import (
@@ -6,10 +7,12 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     String,
+    column,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from ...schemas.statuses import ApprovalStatus
 from ..base import Base
 from ..mixins import UUIDMixin, TimestampMixin
 
@@ -22,7 +25,7 @@ class Approval(UUIDMixin, TimestampMixin, Base):
     id	ticket_id	target_type	target_id	decision_maker	decision
     AP1	T1	        Quote	    Q1	        customer	    pending
     AP2	T2	        Quote	    Q2	        customer	    approved
-    AP3	T3	        Quote	    Q3	        owner	        rejected
+    AP3	T3	        Quote	    Q3	        owner	        declined
 
     IMPORTANT:
     Worker creates the Approval.
@@ -40,6 +43,15 @@ class Approval(UUIDMixin, TimestampMixin, Base):
         CheckConstraint(
             "expires_at IS NULL OR expires_at > requested_at",
             name="ck_approvals_expires_at",
+        ),
+        CheckConstraint(
+            column("decision").in_(get_args(ApprovalStatus)),
+            name="ck_approvals_decision",
+        ),
+        CheckConstraint(
+            "(decision = 'pending' AND decided_at IS NULL) OR "
+            "(decision <> 'pending' AND decided_at IS NOT NULL)",
+            name="ck_approvals_decision_decided_at",
         ),
         {"schema": "neatjoy"},
     )
@@ -60,7 +72,7 @@ class Approval(UUIDMixin, TimestampMixin, Base):
 
     decision_maker: Mapped[str] = mapped_column(String(50))
 
-    decision: Mapped[str] = mapped_column(
+    decision: Mapped[ApprovalStatus] = mapped_column(
         String(30),
         server_default=text("'pending'"),
     )
