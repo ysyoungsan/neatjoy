@@ -3,6 +3,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from backend_core.schemas.workflow import (
     StepDefinition,
@@ -44,7 +45,7 @@ def context(step):
         "ticket": {
             "id": str(uuid4()),
             "type": "booking",
-            "status": "open",
+            "status": "in_progress",
         },
         "jobs": [
             {
@@ -979,3 +980,111 @@ def test_failed_step_outputs(
         assert result.outputs == {}
 
 
+# Test 25: Approval decisions are business outcomes, not execution statuses.
+
+@pytest.fixture
+def approval_step():
+    return StepDefinition.model_validate({
+        "key": "customer_approval",
+        "type": "approval",
+        "handler": "request_quote_approval",
+        "transitions": {
+            "approved": "$next",
+            "declined": "$declined",
+        },
+        "outputs": [
+            {
+                "key": "approval",
+                "type": "reference",
+                "entity": "Approval",
+            },
+        ],
+    })
+
+
+@pytest.fixture
+def approval_context(context, approval_step):
+    data = context.model_dump(mode="json")
+    data["state_data"]["jobs"][0]["steps"][0].update(
+        key=approval_step.key,
+        status="running",
+        step_run_id=str(uuid4()),
+    )
+    return StepExecutionContext.model_validate(data)
+
+
+@pytest.mark.parametrize("outcome", ["approved", "declined"])
+def test_approval_business_outcome(approval_step, registry, executor, approval_context, outcome):
+    approval = {"entity": "Approval", "id": str(uuid4())}
+    handler = Mock(return_value=StepResult(
+        status="completed", outcome=outcome, outputs={"approval": approval},
+    ))
+    registry.register(approval_step.handler, handler)
+
+    result = executor.execute(approval_step, approval_context)
+
+    assert result.status == "completed"
+    assert result.outcome == outcome
+    assert result.outputs == {"approval": approval}
+    handler.assert_called_once_with({})
+
+
+def test_declined_approval_requires_declared_outputs(approval_step, registry, executor, approval_context):
+    registry.register(approval_step.handler, Mock(return_value=StepResult(
+        status="completed", outcome="declined",
+    )))
+
+    with pytest.raises(ValueError, match="Required output is missing: approval"):
+        executor.execute(approval_step, approval_context)
+
+
+# Test 26: Preserve the exact outcome keys of historical pinned definitions.
+# The legacy spelling is allowed only when the pinned definition declares it.
+
+@pytest.mark.parametrize(
+    "pinned_outcome, handler_outcome, accepted",
+    [
+        ("rejected", "rejected", True),
+        ("rejected", "declined", False),
+        ("declined", "rejected", False),
+    ],
+    ids=["legacy_exact_match", "legacy_not_implicitly_remapped", "new_not_implicitly_remapped"],
+)
+def test_pinned_approval_outcome_compatibility(
+    approval_step, registry, executor, approval_context, pinned_outcome, handler_outcome, accepted,
+):
+    data = approval_step.model_dump(mode="json")
+    data["transitions"] = {"approved": "$next", pinned_outcome: "$declined"}
+    pinned_step = StepDefinition.model_validate(data)
+    expected = StepResult(
+        status="completed",
+        outcome=handler_outcome,
+        outputs={"approval": {"entity": "Approval", "id": str(uuid4())}},
+    )
+    handler = Mock(return_value=expected)
+    registry.register(pinned_step.handler, handler)
+
+    if accepted:
+        assert executor.execute(pinned_step, approval_context) == expected
+    else:
+        with pytest.raises(ValueError, match="missing or unknown outcome"):
+            executor.execute(pinned_step, approval_context)
+    handler.assert_called_once_with({})
+
+
+# Test 27: Invalid lifecycle values cannot bypass StepResult validation.
+
+@pytest.mark.parametrize(
+    "invalid_status",
+    ["declined", "running", "yielded", "interrupted", "recovery_required"],
+)
+def test_invalid_handler_result_status(
+    step, registry, executor, context, provisioner, invalid_status,
+):
+    invalid_result = StepResult(status="completed").model_copy(
+        update={"status": invalid_status}
+    )
+    registry.register(step.handler, Mock(return_value=invalid_result))
+
+    with pytest.raises(ValidationError, match="status"):
+        executor.execute(step, context)

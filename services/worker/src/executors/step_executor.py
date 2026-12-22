@@ -66,6 +66,13 @@ class StepExecutor:
                 f"Handler must return StepResult: {step.handler}"
             )
 
+        # A StepResult instance can bypass validation through model_copy()
+        # or model_construct(). Revalidate at the handler boundary before
+        # applying the pinned Step's outcome and output contracts.
+        result = StepResult.model_validate(
+            result.model_dump(mode="python")
+        )
+
         self._validate_outcome(step, result)
         self._validate_outputs(step, result)
 
