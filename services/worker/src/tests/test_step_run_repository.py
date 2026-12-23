@@ -87,6 +87,7 @@ def repository_case():
     attempt = SimpleNamespace(
         id=attempt_id,
         job_id=job_id,
+        purpose="execution",
         status="running",
         ended_at=None,
         lease_token=lease_token,
@@ -1408,3 +1409,96 @@ def test_finalisation_missing_ticket(finalisation_case):
     case.session.scalar.assert_called_once()
     case.session.get.assert_not_called()
     case.transition_resolver.assert_not_called()
+
+
+# ExecutionPurpose enforcement. The Ticket is unblocked and the attempt
+# otherwise has valid ownership, status and lease. Even then, only the
+# execution purpose permits the normal StepRun operations.
+
+
+def assert_locked_attempt_query(case):
+    assert case.session.scalar.call_count == 3
+    assert_ticket_guard_query(case)
+    query = case.session.scalar.call_args_list[2].args[0]
+    compiled = query.compile(dialect=postgresql.dialect())
+    sql = str(compiled).upper()
+    assert "NEATJOY.JOB_ATTEMPTS.PURPOSE" in sql
+    assert "WHERE NEATJOY.JOB_ATTEMPTS.ID =" in sql
+    assert "FOR UPDATE" in sql
+    assert list(compiled.params.values()) == [case.kwargs["job_attempt_id"]]
+    assert query.get_execution_options().get("populate_existing") is True
+
+
+@pytest.mark.parametrize(
+    "purpose", ["reconciliation", None, "unexpected"],
+    ids=["reconciliation", "null", "unknown"],
+)
+def test_start_rejects_non_execution_purpose(repository_case, purpose):
+    case = repository_case
+    # NULL/unknown values simulate invalid records or mocks. PostgreSQL's
+    # new NOT NULL and CHECK constraints normally prevent these values.
+    case.attempt.purpose = purpose
+    attempt_before = deepcopy(vars(case.attempt))
+    assert_rejected(case, ValueError, "JobAttempt purpose is not execution")
+
+    assert_locked_attempt_query(case)
+    assert vars(case.attempt) == attempt_before
+    case.session.get.assert_not_called()
+    case.session.add_all.assert_not_called()
+    case.selector.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "purpose", ["reconciliation", None, "unexpected"],
+    ids=["reconciliation", "null", "unknown"],
+)
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_finalise_rejects_non_execution_purpose(
+    complete_finalisation_case, monkeypatch, purpose, status,
+):
+    case = complete_finalisation_case
+    # Simulate an inconsistent running StepRun belonging to an attempt
+    # with the wrong purpose; normal start itself would reject this.
+    case.attempt.purpose = purpose
+    case.finalisation_kwargs.update(
+        result=StepResult(
+            status=status,
+            outcome="valid" if status == "completed" else None,
+            outputs={"approval": case.approval} if status == "completed" else {},
+        ),
+        error=(
+            ErrorData(code="handler_error", message="Handler execution failed.")
+            if status == "failed" else None
+        ),
+    )
+    state_before = deepcopy(case.state.data)
+    version_before = case.state.version
+    run_fields = ("status", "outcome", "started_at", "ended_at", "error_json")
+    run_before = {field: deepcopy(getattr(case.run, field)) for field in run_fields}
+    attempt_before = deepcopy(vars(case.attempt))
+
+    output_stage = Mock()
+    state_stage = Mock()
+    monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
+    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+
+    with pytest.raises(ValueError, match="JobAttempt purpose is not execution"):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    # Stop at the locked JobAttempt: no StepRun/Workflow reads, routing,
+    # output publication, or progress updates can take place.
+    assert_locked_attempt_query(case)
+    case.session.get.assert_not_called()
+    case.transition_resolver.assert_not_called()
+    output_stage.assert_not_called()
+    state_stage.assert_not_called()
+    assert case.state.data == state_before
+    assert case.state.version == version_before
+    assert {field: getattr(case.run, field) for field in run_fields} == run_before
+    assert vars(case.attempt) == attempt_before
+    assert case.created_outputs == []
+    case.session.add.assert_not_called()
+    case.session.add_all.assert_not_called()
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()

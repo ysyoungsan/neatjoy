@@ -150,6 +150,11 @@ class StepRunRepository:
         if attempt.lease_token != lease_token:
             raise ValueError("Invalid lease token")
 
+        # Only a normal execution lease can start or finalise normal Steps.
+        # Use the freshly locked JobAttempt, never a caller-supplied purpose.
+        if attempt.purpose != "execution":
+            raise ValueError("JobAttempt purpose is not execution")
+
         # 4. Validate current State.
         state_data = StateData.model_validate(state.data)
 
@@ -443,6 +448,11 @@ class StepRunRepository:
 
         if attempt.lease_token != lease_token:
             raise ValueError("Invalid lease token")
+
+        # Only a normal execution lease can start or finalise normal Steps.
+        # Use the freshly locked JobAttempt, never a caller-supplied purpose.
+        if attempt.purpose != "execution":
+            raise ValueError("JobAttempt purpose is not execution")
 
         # 5. Lock and validate StepRun.
         step_run = session.scalar(
