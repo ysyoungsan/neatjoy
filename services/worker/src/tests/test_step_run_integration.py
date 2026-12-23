@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import func, select
 
 from backend_core.db.models.job import Job
@@ -21,6 +22,9 @@ from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.ticket_type import TicketType
 from backend_core.db.models.workflow import Workflow
 from backend_core.repositories.step_run import StepRunRepository
+from backend_core.repositories.execution_block import ExecutionBlockRepository
+from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import StepResult, WorkflowDefinition
 from flows.job_flow import JobFlow
@@ -36,8 +40,10 @@ def seeded_job(db_session, request):
     job_id = uuid4()
     attempt_id = uuid4()
     lease_token = uuid4()
-    # Only the new cross-Job guard tests request a second planned Job.
-    successor_job_id = uuid4() if getattr(request, "param", False) else None
+    # True adds a second planned Job; without_state deliberately seeds an
+    # inconsistent Ticket with no State row for independent quarantine tests.
+    mode = getattr(request, "param", False)
+    successor_job_id = uuid4() if mode is True else None
 
     workflow = WorkflowDefinition.model_validate({
         "schema_version": 2,
@@ -151,12 +157,13 @@ def seeded_job(db_session, request):
             ))
             db_session.flush()
 
-        db_session.add(State(
-            id=uuid4(),
-            ticket_id=ticket_id,
-            data=initial_state.model_dump(mode="json"),
-            version=1,
-        ))
+        if mode != "without_state":
+            db_session.add(State(
+                id=uuid4(),
+                ticket_id=ticket_id,
+                data=initial_state.model_dump(mode="json"),
+                version=1,
+            ))
 
         # Seed an already claimed JobAttempt. This test is not testing
         # the claim operation, which belongs to JobFlowManager.
@@ -654,6 +661,7 @@ def _read_execution_rows(session, ticket_id):
     jobs = select(Job.id).where(Job.ticket_id == ticket_id)
     attempts = select(JobAttempt.id).where(JobAttempt.job_id.in_(jobs))
     tables = (
+        (Ticket.__table__, Ticket.__table__.c.id == ticket_id),
         (State.__table__, State.__table__.c.ticket_id == ticket_id),
         (JobAttempt.__table__, JobAttempt.__table__.c.job_id.in_(jobs)),
         (StepRun.__table__, StepRun.__table__.c.job_attempt_id.in_(attempts)),
@@ -867,3 +875,258 @@ def test_previous_declined_job_guard_postgresql(db_session, seeded_job, phase):
     _assert_guard_rejects(
         db_session, case.ticket_id, operation, "Previous Job has declined outcome",
     )
+
+
+# ExecutionBlock integration tests. The application role performs all writes
+# inside the existing rollback-isolated fixture. No external operation or
+# authorised production recovery is simulated by simply clearing a block.
+
+
+def _manual_block(session):
+    return ExecutionBlock(
+        error=ErrorData(code="invalid_state", message="Synthetic quarantine test."),
+        policy="manual",
+        created_at=session.scalar(select(func.clock_timestamp())),
+    )
+
+
+def _read_block_columns(session, ticket_id):
+    """Distinguish SQL NULL from a JSON null or other decoded JSON value."""
+    return session.execute(
+        select(Ticket.execution_block, Ticket.execution_block.is_(None))
+        .where(Ticket.id == ticket_id)
+    ).one()
+
+
+def _read_non_ticket_execution_rows(session, ticket_id):
+    rows = _read_execution_rows(session, ticket_id)
+    rows.pop(Ticket.__tablename__)
+    return rows
+
+
+@pytest.mark.parametrize("seeded_job", [False, "without_state"], indirect=True,
+                         ids=["with_state", "without_state"])
+def test_execution_block_round_trip_postgresql(db_session, seeded_job):
+    case = seeded_job
+    repo = ExecutionBlockRepository(db_session)
+    with db_session.begin():
+        before = _read_non_ticket_execution_rows(db_session, case.ticket_id)
+        assert repo.get_execution_block(case.ticket_id) is None
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+        block = _manual_block(db_session)
+        assert repo.set_execution_block(case.ticket_id, block) == block
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (
+            block.model_dump(mode="json"), False,
+        )
+
+    db_session.expunge_all()
+    with db_session.begin():
+        loaded = repo.get_execution_block(case.ticket_id, for_update=True)
+        assert loaded == block
+        assert _read_non_ticket_execution_rows(db_session, case.ticket_id) == before
+        repo.clear_execution_block(case.ticket_id, loaded)
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+
+    db_session.expunge_all()
+    with db_session.begin():
+        assert repo.get_execution_block(case.ticket_id) is None
+        assert _read_non_ticket_execution_rows(db_session, case.ticket_id) == before
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+
+
+def test_execution_block_reconcile_round_trip_postgresql(db_session, seeded_job):
+    case = seeded_job
+    repo = ExecutionBlockRepository(db_session)
+    with db_session.begin():
+        started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1))
+        before = _read_non_ticket_execution_rows(db_session, case.ticket_id)
+        block = ExecutionBlock(
+            job_id=case.job_id,
+            step_key=case.workflow.steps[0].key,
+            source_step_run_id=started.step_run_id,
+            error=ErrorData(code="external_result_unknown", message="Synthetic test block."),
+            policy="reconcile",
+            created_at=db_session.scalar(select(func.clock_timestamp())),
+        )
+        repo.set_execution_block(case.ticket_id, block)
+
+    db_session.expunge_all()
+    with db_session.begin():
+        loaded = repo.get_execution_block(case.ticket_id, for_update=True)
+        assert loaded == block
+        assert loaded.source_step_run_id == started.step_run_id
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (
+            block.model_dump(mode="json"), False,
+        )
+        assert _read_non_ticket_execution_rows(db_session, case.ticket_id) == before
+        # Persistence only: no reconciliation or real business effect took place.
+        repo.clear_execution_block(case.ticket_id, loaded)
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+        assert _read_non_ticket_execution_rows(db_session, case.ticket_id) == before
+
+
+@pytest.mark.parametrize("operation", ["set", "clear"])
+def test_execution_block_rollback_postgresql(db_session, seeded_job, operation):
+    case = seeded_job
+    repo = ExecutionBlockRepository(db_session)
+    with db_session.begin():
+        block = _manual_block(db_session)
+        if operation == "clear":
+            repo.set_execution_block(case.ticket_id, block)
+        before = _read_execution_rows(db_session, case.ticket_id)
+
+    class InjectedBlockError(RuntimeError):
+        pass
+
+    with pytest.raises(InjectedBlockError):
+        with db_session.begin():
+            if operation == "set":
+                repo.set_execution_block(case.ticket_id, block)
+                assert tuple(_read_block_columns(db_session, case.ticket_id)) == (
+                    block.model_dump(mode="json"), False,
+                )
+            else:
+                repo.clear_execution_block(case.ticket_id, block)
+                assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+            # Stage a related State version update as well. The caller's
+            # rollback must undo both flushed writes, not only the block.
+            state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+            state.version += 1
+            db_session.flush()
+            assert state.version == 2
+            assert db_session.scalar(select(State.version).where(
+                State.ticket_id == case.ticket_id)) == 2
+            raise InjectedBlockError()
+
+    assert not db_session.in_transaction()
+    db_session.expunge_all()
+    with db_session.begin():
+        assert _read_execution_rows(db_session, case.ticket_id) == before
+        assert repo.get_execution_block(case.ticket_id) == (block if operation == "clear" else None)
+
+
+@pytest.mark.parametrize("seeded_job,state_condition", [
+    (False, "valid"), (False, "invalid"), ("without_state", "missing"),
+], indirect=["seeded_job"], ids=["valid_state", "invalid_state", "missing_state"])
+@pytest.mark.parametrize("phase", ["start", "finalise"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["valid_block", "malformed_block"])
+def test_execution_block_guard_postgresql(db_session, seeded_job, state_condition, phase, malformed):
+    case = seeded_job
+    repo = ExecutionBlockRepository(db_session)
+    version = 1
+    run_id = None
+    with db_session.begin():
+        if phase == "finalise":
+            if state_condition == "missing":
+                # The anomalous history exists even though State is absent.
+                # Seed a real running execution record without calling start.
+                run_id = uuid4()
+                now = db_session.scalar(select(func.clock_timestamp()))
+                db_session.add(StepRun(
+                    id=run_id, job_attempt_id=case.attempt_id,
+                    step_key=case.workflow.steps[0].key,
+                    operation_key=f"{case.job_id}:{case.workflow.steps[0].key}",
+                    status="running", outcome=None, started_at=now,
+                    ended_at=None, error_json=None,
+                ))
+                db_session.flush()
+            else:
+                started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1))
+                version, run_id = started.state_version, started.step_run_id
+
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        if state_condition == "invalid":
+            # SQL CHECK accepts objects, but this is not a valid StateData.
+            state.data = {}
+            db_session.flush()
+            with pytest.raises(ValidationError):
+                StateData.model_validate(state.data)
+        elif state_condition == "missing":
+            assert state is None
+        else:
+            assert StateData.model_validate(state.data).ticket.id == case.ticket_id
+
+        if malformed:
+            # Bypass the contract to test fail-closed behaviour of the guard.
+            ticket = db_session.get(Ticket, case.ticket_id)
+            ticket.execution_block = {}
+            db_session.flush()
+        else:
+            repo.set_execution_block(case.ticket_id, _manual_block(db_session))
+        assert _read_block_columns(db_session, case.ticket_id)[1] is False
+
+    def operation():
+        repository = StepRunRepository(db_session)
+        if phase == "start":
+            repository.start_step_run(**_start_arguments(case, version))
+        else:
+            repository.finalise_step_run(**_finalise_arguments(
+                case, version, run_id, _validation_result(),
+            ))
+
+    _assert_guard_rejects(db_session, case.ticket_id, operation, "Ticket execution is blocked")
+
+
+@pytest.mark.parametrize("malformed", [{}, {"policy": "manual"}], ids=["empty", "incomplete"])
+def test_malformed_execution_block_repository_postgresql(db_session, seeded_job, malformed):
+    case = seeded_job
+    repo = ExecutionBlockRepository(db_session)
+    with db_session.begin():
+        block = _manual_block(db_session)
+        ticket = db_session.get(Ticket, case.ticket_id)
+        ticket.execution_block = malformed
+        db_session.flush()
+        before = _read_execution_rows(db_session, case.ticket_id)
+
+    with pytest.raises(ValidationError):
+        with db_session.begin():
+            repo.get_execution_block(case.ticket_id)
+    _assert_guard_rejects(db_session, case.ticket_id, lambda:
+        repo.set_execution_block(case.ticket_id, block),
+        "Ticket already has an execution block",
+    )
+    _assert_guard_rejects(db_session, case.ticket_id, lambda:
+        repo.clear_execution_block(case.ticket_id, block),
+        "Ticket execution block has changed",
+    )
+    with db_session.begin():
+        assert _read_execution_rows(db_session, case.ticket_id) == before
+
+
+def test_execution_continues_after_fixture_clearance_postgresql(db_session, seeded_job):
+    # Test the guard only: the fixture has no unresolved external effect.
+    # Clearing a real block requires the separate authorised recovery service.
+    case = seeded_job
+    repo = ExecutionBlockRepository(db_session)
+    with db_session.begin():
+        block = repo.set_execution_block(case.ticket_id, _manual_block(db_session))
+    _assert_guard_rejects(db_session, case.ticket_id, lambda:
+        StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1)),
+        "Ticket execution is blocked",
+    )
+    with db_session.begin():
+        repo.clear_execution_block(case.ticket_id, block)
+    with db_session.begin():
+        started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1))
+        block = repo.set_execution_block(case.ticket_id, _manual_block(db_session))
+
+    args = _finalise_arguments(case, 2, started.step_run_id, _validation_result())
+    _assert_guard_rejects(db_session, case.ticket_id, lambda:
+        StepRunRepository(db_session).finalise_step_run(**args),
+        "Ticket execution is blocked",
+    )
+    with db_session.begin():
+        repo.clear_execution_block(case.ticket_id, block)
+    with db_session.begin():
+        finalised = StepRunRepository(db_session).finalise_step_run(**args)
+    db_session.expunge_all()
+    with db_session.begin():
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        run = db_session.get(StepRun, started.step_run_id)
+        output = db_session.scalar(select(JobOutput).where(JobOutput.job_id == case.job_id))
+        assert state.version == finalised.state_version == 3
+        assert StateData.model_validate(state.data) == finalised.state_data
+        assert run.status == "completed"
+        assert output.produced_by_step_run_id == run.id
+        assert finalised.state_data.outputs == {"validation_result": output.id}
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)

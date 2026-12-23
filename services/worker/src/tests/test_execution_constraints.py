@@ -1,4 +1,4 @@
-"""Post-migration PostgreSQL checks for revision 7e2f9c4a618d.
+"""Post-migration PostgreSQL checks for 7e2f9c4a618d and c4a91b7e2d53.
 
 Use the existing neatjoy_app / rollback-isolated db_session fixture.
 These tests intentionally write directly to test-owned rows to exercise
@@ -18,6 +18,7 @@ from backend_core.db.models.approval import Approval
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
+from backend_core.db.models.ticket import Ticket
 from backend_core.schemas.state import StateData
 
 if __package__:
@@ -27,6 +28,7 @@ else:
 
 
 EXPECTED_CHECKS = {
+    ("tickets", "ck_tickets_execution_block"),
     ("job_attempts", "ck_job_attempts_status"),
     ("job_attempts", "ck_job_attempts_status_ended_at"),
     ("job_attempts", "ck_job_attempts_error_json"),
@@ -57,7 +59,7 @@ def test_execution_constraint_catalog_postgresql(db_session):
             JOIN pg_catalog.pg_namespace AS n ON n.oid = r.relnamespace
             WHERE n.nspname = 'neatjoy'
               AND c.contype = 'c'
-              AND r.relname IN ('job_attempts', 'step_runs', 'approvals')
+              AND r.relname IN ('job_attempts', 'step_runs', 'approvals', 'tickets')
         """)).mappings().all()
 
     installed = {
@@ -68,7 +70,7 @@ def test_execution_constraint_catalog_postgresql(db_session):
         f"Missing checks: {sorted(EXPECTED_CHECKS - installed.keys())}"
     )
     assert all(installed[key] for key in EXPECTED_CHECKS), (
-        "All nine execution checks must be validated"
+        "All execution checks must be validated"
     )
 
 
@@ -322,3 +324,40 @@ def test_approval_decided_at_invalid_postgresql(db_session, constraint_approval_
     values["decided_at"] = func.clock_timestamp() if decision == "pending" else None
     _reject_update(db_session, Approval.__table__, constraint_approval_id, values,
                    "ck_approvals_decision_decided_at")
+
+
+# Ticket execution block column/constraint installed by c4a91b7e2d53.
+
+def test_execution_block_column_catalog_postgresql(db_session):
+    with db_session.begin():
+        row = db_session.execute(text("""
+            SELECT udt_name, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_schema = 'neatjoy' AND table_name = 'tickets'
+              AND column_name = 'execution_block'
+        """)).one()
+        assert tuple(row) == ("jsonb", "YES", None)
+
+
+@pytest.mark.parametrize("value", [None, {}, {"policy": "manual"}],
+                         ids=["sql_null", "empty_object", "incomplete_object"])
+def test_execution_block_json_accepted_postgresql(db_session, seeded_job, value):
+    table = Ticket.__table__
+    # Establish a non-null object first so the NULL case tests actual clearing.
+    _accept_update(db_session, table, seeded_job.ticket_id, {"execution_block": {"fixture": True}})
+    saved = _accept_update(db_session, table, seeded_job.ticket_id, {"execution_block": value})
+    assert saved["execution_block"] == value
+    with db_session.begin():
+        row = db_session.execute(select(
+            table.c.execution_block.is_(None), func.jsonb_typeof(table.c.execution_block),
+        ).where(table.c.id == seeded_job.ticket_id)).one()
+        assert tuple(row) == ((True, None) if value is None else (False, "object"))
+
+
+@pytest.mark.parametrize("value", [JSON.NULL, [], "invalid", 42, True],
+                         ids=["json_null", "array", "string", "number", "boolean"])
+def test_execution_block_json_rejected_postgresql(db_session, seeded_job, value):
+    table = Ticket.__table__
+    _accept_update(db_session, table, seeded_job.ticket_id, {"execution_block": {"fixture": True}})
+    _reject_update(db_session, table, seeded_job.ticket_id, {"execution_block": value},
+                   "ck_tickets_execution_block")

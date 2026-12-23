@@ -27,6 +27,9 @@ from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.ticket_type import TicketType
 from backend_core.db.models.workflow import Workflow
 from backend_core.repositories.step_run import StepRunRepository
+from backend_core.repositories.execution_block import ExecutionBlockRepository
+from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import WorkflowDefinition
 from flows.job_flow import JobFlow
@@ -532,3 +535,225 @@ def test_state_lock_released_postgresql(postgres_engine, committed_jobs, release
             with worker_b.begin():
                 _configure_transaction(worker_b)
                 _assert_saved(worker_b, case, step_run_id=restarted.step_run_id)
+
+
+# ExecutionBlock concurrency checks. Use the same committed fixtures, app
+# role, bounded lock timeouts and migrator-only cleanup as the original tests.
+# No business effects or JobOutputs are created by these tests.
+
+
+def _test_block(session: Session, message="Synthetic concurrency test block."):
+    return ExecutionBlock(
+        error=ErrorData(code="invalid_state", message=message),
+        policy="manual",
+        created_at=session.scalar(select(func.clock_timestamp())),
+    )
+
+
+@pytest.mark.parametrize("release", ["commit", "rollback"])
+def test_execution_block_set_serialises_start_postgresql(postgres_engine, committed_jobs, release):
+    case, unrelated = committed_jobs
+    with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
+        a_repo, b_repo = ExecutionBlockRepository(worker_a), ExecutionBlockRepository(worker_b)
+        transaction = worker_a.begin()
+        try:
+            _configure_transaction(worker_a)
+            pid_a = worker_a.scalar(select(func.pg_backend_pid()))
+            block = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
+            # An ordinary discovery read sees only the committed snapshot.
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                assert worker_b.scalar(select(func.pg_backend_pid())) != pid_a
+                assert b_repo.get_execution_block(case.ticket_id) is None
+                _assert_saved(worker_b, case)
+            with pytest.raises(DBAPIError) as blocked:
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    _start(worker_b, case)
+            _assert_lock_not_available(blocked.value)
+            # The lock is Ticket-local, not a global execution lock.
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                other_started = _start(worker_b, unrelated)
+                assert other_started.state_version == 2
+            if release == "commit":
+                transaction.commit()
+            else:
+                transaction.rollback()
+        finally:
+            if transaction.is_active:
+                transaction.rollback()
+
+        if release == "commit":
+            with pytest.raises(ValueError, match="Ticket execution is blocked"):
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    _start(worker_b, case)
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                assert b_repo.get_execution_block(case.ticket_id, for_update=True) == block
+                _assert_saved(worker_b, case)
+                b_repo.clear_execution_block(case.ticket_id, block)
+        else:
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                assert b_repo.get_execution_block(case.ticket_id) is None
+                _assert_saved(worker_b, case)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            started = _start(worker_b, case)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            _assert_saved(worker_b, case, step_run_id=started.step_run_id)
+            _assert_saved(worker_b, unrelated, step_run_id=other_started.step_run_id)
+
+
+def test_execution_block_conflicting_set_postgresql(postgres_engine, committed_jobs):
+    case, _ = committed_jobs
+    with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
+        a_repo, b_repo = ExecutionBlockRepository(worker_a), ExecutionBlockRepository(worker_b)
+        with worker_a.begin():
+            _configure_transaction(worker_a)
+            block = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
+            contender = block.model_copy(update={
+                "error": ErrorData(code="lease_expired", message="Different block."),
+            })
+            with pytest.raises(DBAPIError) as blocked:
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    b_repo.set_execution_block(case.ticket_id, contender)
+            _assert_lock_not_available(blocked.value)
+        with pytest.raises(ValueError, match="Ticket already has an execution block"):
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                b_repo.set_execution_block(case.ticket_id, contender)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            assert b_repo.get_execution_block(case.ticket_id) == block
+            _assert_saved(worker_b, case)
+
+
+@pytest.mark.parametrize("release", ["commit", "rollback"])
+def test_execution_block_clear_serialises_start_postgresql(postgres_engine, committed_jobs, release):
+    case, _ = committed_jobs
+    with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
+        a_repo, b_repo = ExecutionBlockRepository(worker_a), ExecutionBlockRepository(worker_b)
+        with worker_a.begin():
+            _configure_transaction(worker_a)
+            block = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
+        transaction = worker_a.begin()
+        try:
+            _configure_transaction(worker_a)
+            a_repo.clear_execution_block(case.ticket_id, block)
+            assert a_repo.get_execution_block(case.ticket_id) is None
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                assert b_repo.get_execution_block(case.ticket_id) == block
+            with pytest.raises(DBAPIError) as blocked:
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    _start(worker_b, case)
+            _assert_lock_not_available(blocked.value)
+            if release == "commit":
+                transaction.commit()
+            else:
+                transaction.rollback()
+        finally:
+            if transaction.is_active:
+                transaction.rollback()
+
+        if release == "rollback":
+            with pytest.raises(ValueError, match="Ticket execution is blocked"):
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    _start(worker_b, case)
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                assert b_repo.get_execution_block(case.ticket_id) == block
+                _assert_saved(worker_b, case)
+        else:
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                assert b_repo.get_execution_block(case.ticket_id) is None
+                started = _start(worker_b, case)
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                _assert_saved(worker_b, case, step_run_id=started.step_run_id)
+
+
+def test_execution_block_stale_clear_postgresql(postgres_engine, committed_jobs):
+    case, _ = committed_jobs
+    with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
+        a_repo, b_repo = ExecutionBlockRepository(worker_a), ExecutionBlockRepository(worker_b)
+        with worker_a.begin():
+            _configure_transaction(worker_a)
+            old = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
+
+        # Keep an actual stale Ticket instance in B's identity map while A
+        # commits a different block. READ COMMITTED permits a fresh locked read.
+        with pytest.raises(ValueError, match="Ticket execution block has changed"):
+            with worker_b.begin():
+                _configure_transaction(worker_b)
+                cached = worker_b.get(Ticket, case.ticket_id)
+                assert cached is not None
+                expected = b_repo.get_execution_block(case.ticket_id)
+                assert expected == old
+                with worker_a.begin():
+                    _configure_transaction(worker_a)
+                    a_repo.clear_execution_block(case.ticket_id, old)
+                    replacement = a_repo.set_execution_block(case.ticket_id, old.model_copy(
+                        update={"created_at": old.created_at + timedelta(microseconds=1)},
+                    ))
+                assert cached.execution_block == old.model_dump(mode="json")
+                b_repo.clear_execution_block(case.ticket_id, expected)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            assert b_repo.get_execution_block(case.ticket_id) == replacement
+            _assert_saved(worker_b, case)
+
+
+def test_execution_block_set_waits_for_normal_start_postgresql(postgres_engine, committed_jobs):
+    case, _ = committed_jobs
+    with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
+        b_repo = ExecutionBlockRepository(worker_b)
+        with worker_a.begin():
+            _configure_transaction(worker_a)
+            started = _start(worker_a, case)
+            block = _test_block(worker_a)
+            with pytest.raises(DBAPIError) as blocked:
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    b_repo.set_execution_block(case.ticket_id, block)
+            _assert_lock_not_available(blocked.value)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            b_repo.set_execution_block(case.ticket_id, block)
+            _assert_saved(worker_b, case, step_run_id=started.step_run_id)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            assert b_repo.get_execution_block(case.ticket_id) == block
+            _assert_saved(worker_b, case, step_run_id=started.step_run_id)
+
+
+def test_execution_block_locked_read_serialises_clear_postgresql(postgres_engine, committed_jobs):
+    case, _ = committed_jobs
+    with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
+        a_repo, b_repo = ExecutionBlockRepository(worker_a), ExecutionBlockRepository(worker_b)
+        with worker_a.begin():
+            _configure_transaction(worker_a)
+            block = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
+        with worker_a.begin():
+            _configure_transaction(worker_a)
+            assert a_repo.get_execution_block(case.ticket_id, for_update=True) == block
+            with pytest.raises(DBAPIError) as blocked:
+                with worker_b.begin():
+                    _configure_transaction(worker_b)
+                    b_repo.clear_execution_block(case.ticket_id, block)
+            _assert_lock_not_available(blocked.value)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            b_repo.clear_execution_block(case.ticket_id, block)
+        with worker_b.begin():
+            _configure_transaction(worker_b)
+            assert b_repo.get_execution_block(case.ticket_id) is None
+            _assert_saved(worker_b, case)
