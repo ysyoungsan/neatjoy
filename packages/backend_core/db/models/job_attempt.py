@@ -14,17 +14,17 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from ...schemas.statuses import ExecutionStatus
+from ...schemas.statuses import ExecutionPurpose, ExecutionStatus
 from ..base import Base
 from ..mixins import UUIDMixin, TimestampMixin
 
 
 class JobAttempt(UUIDMixin, TimestampMixin, Base):
     """
-    Represents one execution or continuation of a Job.
+    Represents one execution, continuation or reconciliation of a Job.
 
     A Job may have multiple attempts due to waiting,
-    retries or Worker termination.
+    retries, Worker termination or reconciliation.
 
     Example of error_json:
     {
@@ -50,6 +50,10 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
             name="ck_job_attempts_execution_time",
         ),
         CheckConstraint(
+            column("purpose").in_(get_args(ExecutionPurpose)),
+            name="ck_job_attempts_purpose",
+        ),
+        CheckConstraint(
             column("status").in_(get_args(ExecutionStatus)),
             name="ck_job_attempts_status",
         ),
@@ -71,6 +75,15 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
     )
 
     attempt_no: Mapped[int] = mapped_column(Integer)
+
+    # Set on claim; normal execution and reconciliation have different
+    # permissions. Repository guards will enforce the claimed purpose.
+    purpose: Mapped[ExecutionPurpose] = mapped_column(
+        String(30),
+        nullable=False,
+        default="execution",
+        server_default="execution",
+    )
 
     # Running means the attempt has not ended; the lease determines ownership.
     # Failed includes abnormal termination and uncertain execution results.

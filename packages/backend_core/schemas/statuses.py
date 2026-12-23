@@ -42,6 +42,13 @@ ExecutionStatus = Literal[
 ]
 
 
+# JobAttempt purpose is independent of execution-history status.
+ExecutionPurpose = Literal[
+    "execution",
+    "reconciliation",
+]
+
+
 # Customer/owner approval decision.
 ApprovalStatus = Literal[
     "pending",
