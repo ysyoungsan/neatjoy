@@ -1,4 +1,4 @@
-"""Post-migration PostgreSQL checks for 7e2f9c4a618d and c4a91b7e2d53.
+"""Post-migration PostgreSQL checks through revision e6b82d9f3c10.
 
 Use the existing neatjoy_app / rollback-isolated db_session fixture.
 These tests intentionally write directly to test-owned rows to exercise
@@ -29,6 +29,7 @@ else:
 
 EXPECTED_CHECKS = {
     ("tickets", "ck_tickets_execution_block"),
+    ("job_attempts", "ck_job_attempts_purpose"),
     ("job_attempts", "ck_job_attempts_status"),
     ("job_attempts", "ck_job_attempts_status_ended_at"),
     ("job_attempts", "ck_job_attempts_error_json"),
@@ -361,3 +362,94 @@ def test_execution_block_json_rejected_postgresql(db_session, seeded_job, value)
     _accept_update(db_session, table, seeded_job.ticket_id, {"execution_block": {"fixture": True}})
     _reject_update(db_session, table, seeded_job.ticket_id, {"execution_block": value},
                    "ck_tickets_execution_block")
+
+
+# JobAttempt purpose column and CHECK installed by e6b82d9f3c10.
+
+
+def test_job_attempt_purpose_column_catalog_postgresql(db_session):
+    with db_session.begin():
+        row = db_session.execute(text("""
+            SELECT data_type, character_maximum_length, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_schema = 'neatjoy' AND table_name = 'job_attempts'
+              AND column_name = 'purpose'
+        """)).one()
+        assert tuple(row[:3]) == ("character varying", 30, "NO")
+        # Exercise the actual expression in the raw INSERT test below,
+        # rather than depending on PostgreSQL's formatting of a cast.
+        assert row.column_default is not None
+
+
+def test_job_attempt_orm_default_purpose_postgresql(db_session, seeded_job):
+    # The unparameterised fixture omits purpose in the ORM constructor.
+    saved = _read_record(db_session, JobAttempt.__table__, seeded_job.attempt_id)
+    assert saved["purpose"] == "execution"
+
+
+def test_job_attempt_server_default_purpose_postgresql(db_session, seeded_job):
+    # SQL text bypasses SQLAlchemy's Python-side column default. Insert a
+    # separate synthetic, already-ended history row for this test-owned Job.
+    # Omit purpose altogether so PostgreSQL must supply its server default.
+    # This is a database constraint test, not an attempt claim/transition.
+    attempt_id = uuid4()
+    lease_token = uuid4()
+    with db_session.begin():
+        row = db_session.execute(text("""
+            INSERT INTO neatjoy.job_attempts (
+                id, job_id, attempt_no, status, started_at, ended_at,
+                worker_id, lease_token, lease_expires_at, error_json,
+                created_at, updated_at
+            )
+            SELECT :attempt_id, job_id, attempt_no + 1, 'completed',
+                   started_at, started_at, worker_id, :lease_token,
+                   lease_expires_at, NULL, clock_timestamp(), clock_timestamp()
+            FROM neatjoy.job_attempts
+            WHERE id = :seed_id
+            RETURNING id, purpose
+        """), {
+            "attempt_id": attempt_id,
+            "lease_token": lease_token,
+            "seed_id": seeded_job.attempt_id,
+        }).one()
+        assert tuple(row) == (attempt_id, "execution")
+    saved = _read_record(db_session, JobAttempt.__table__, attempt_id)
+    assert saved["purpose"] == "execution"
+    assert saved["job_id"] == seeded_job.job_id
+
+
+@pytest.mark.parametrize("seeded_job,expected", [
+    ("execution", "execution"), ("reconciliation", "reconciliation"),
+], indirect=["seeded_job"], ids=["execution", "reconciliation"])
+def test_job_attempt_valid_purpose_postgresql(db_session, seeded_job, expected):
+    # Both values are assigned at creation, never changed after claim.
+    saved = _read_record(db_session, JobAttempt.__table__, seeded_job.attempt_id)
+    assert saved["purpose"] == expected
+
+
+@pytest.mark.parametrize("purpose", ["", "EXECUTION", "retry", "reconcile"],
+                         ids=["empty", "uppercase", "retry", "reconcile"])
+def test_job_attempt_invalid_purpose_postgresql(db_session, seeded_job, purpose):
+    # Deliberately bypass repository permissions on a test-owned row to
+    # verify the actual database CHECK, including rollback after rejection.
+    _reject_update(
+        db_session, JobAttempt.__table__, seeded_job.attempt_id,
+        {"purpose": purpose}, "ck_job_attempts_purpose",
+    )
+
+
+def test_job_attempt_null_purpose_postgresql(db_session, seeded_job):
+    table = JobAttempt.__table__
+    record_id = seeded_job.attempt_id
+    before = _read_record(db_session, table, record_id)
+    # A CHECK alone allows SQL UNKNOWN, so explicitly verify NOT NULL.
+    with pytest.raises(IntegrityError) as captured:
+        with db_session.begin():
+            _update_record(db_session, table, record_id, {"purpose": None})
+
+    original = captured.value.orig
+    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    assert sqlstate == "23502", "Expected PostgreSQL not_null_violation"
+    assert original.diag.column_name == "purpose"
+    assert not db_session.in_transaction()
+    assert _read_record(db_session, table, record_id) == before

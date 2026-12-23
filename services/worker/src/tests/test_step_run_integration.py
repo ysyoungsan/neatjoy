@@ -42,6 +42,7 @@ def seeded_job(db_session, request):
     lease_token = uuid4()
     # True adds a second planned Job; without_state deliberately seeds an
     # inconsistent Ticket with no State row for independent quarantine tests.
+    # Explicit purpose modes seed an attempt with that purpose from creation.
     mode = getattr(request, "param", False)
     successor_job_id = uuid4() if mode is True else None
 
@@ -189,6 +190,9 @@ def seeded_job(db_session, request):
                 if worker_column.type.python_type is UUID
                 else f"pytest-{suffix}"
             )
+
+        if mode in ("execution", "reconciliation"):
+            attempt_data["purpose"] = mode
 
         db_session.add(JobAttempt(**attempt_data))
         db_session.flush()
@@ -1130,3 +1134,82 @@ def test_execution_continues_after_fixture_clearance_postgresql(db_session, seed
         assert output.produced_by_step_run_id == run.id
         assert finalised.state_data.outputs == {"validation_result": output.id}
         assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+
+
+# ExecutionPurpose guards against the migrated PostgreSQL database.
+# A valid lease and an unblocked Ticket do not grant a reconciliation
+# attempt permission to execute normal Steps.
+
+
+@pytest.mark.parametrize("seeded_job", ["reconciliation"], indirect=True)
+def test_reconciliation_attempt_cannot_start_step_postgresql(db_session, seeded_job):
+    case = seeded_job
+    with db_session.begin():
+        attempt = db_session.get(JobAttempt, case.attempt_id)
+        assert attempt.purpose == "reconciliation"
+        assert attempt.status == "running"
+        assert attempt.lease_token == case.lease_token
+        assert attempt.lease_expires_at > db_session.scalar(select(func.clock_timestamp()))
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        assert state.version == 1
+        assert StateData.model_validate(state.data) == case.initial_state
+        assert _ready_step(case.workflow, case.initial_state.jobs[0]) == case.workflow.steps[0].key
+
+    _assert_guard_rejects(
+        db_session, case.ticket_id,
+        lambda: StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1)),
+        "JobAttempt purpose is not execution",
+    )
+
+
+@pytest.mark.parametrize("seeded_job", ["reconciliation"], indirect=True)
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_reconciliation_attempt_cannot_finalise_step_postgresql(
+    db_session, seeded_job, status,
+):
+    case = seeded_job
+    run_id = uuid4()
+    # Seed an inconsistent execution history directly: normal start would
+    # reject the purpose, so this tests defence in depth at finalisation.
+    # No purpose mutation, handler call or actual reconciliation is performed.
+    with db_session.begin():
+        now = db_session.scalar(select(func.clock_timestamp()))
+        attempt = db_session.get(JobAttempt, case.attempt_id)
+        assert attempt.purpose == "reconciliation"
+        assert attempt.status == "running"
+        assert attempt.lease_token == case.lease_token
+        assert attempt.lease_expires_at > now
+        assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
+        db_session.add(StepRun(
+            id=run_id,
+            job_attempt_id=case.attempt_id,
+            step_key=case.workflow.steps[0].key,
+            operation_key=f"{case.job_id}:{case.workflow.steps[0].key}",
+            status="running",
+            outcome=None,
+            started_at=now,
+            ended_at=None,
+            error_json=None,
+        ))
+        db_session.flush()
+        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        data = deepcopy(state.data)
+        data["jobs"][0]["steps"][0].update(
+            status="running", step_run_id=str(run_id), outcome=None,
+        )
+        state.data = StateData.model_validate(data).model_dump(mode="json")
+        state.version += 1
+        version = state.version
+        db_session.flush()
+
+    result = _validation_result() if status == "completed" else StepResult(status=status)
+    args = _finalise_arguments(case, version, run_id, result)
+    if status == "failed":
+        args["error"] = ErrorData(code="handler_error", message="Synthetic failure.")
+
+    _assert_guard_rejects(
+        db_session, case.ticket_id,
+        lambda: StepRunRepository(db_session).finalise_step_run(**args),
+        "JobAttempt purpose is not execution",
+    )
