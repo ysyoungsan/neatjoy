@@ -108,8 +108,9 @@ def repository_case():
     session.in_transaction.return_value = True
 
     # Match the read order in start_step_run().
+    # First query: execution_block IS NOT NULL (False = unblocked).
     session.scalar.side_effect = [
-        ticket_id, state, attempt, now,
+        False, state, attempt, now,
     ]
     session.get.side_effect = [job_record, workflow_record]
 
@@ -217,6 +218,7 @@ def test_start_step_run(repository_case):
     )
 
     # Verify SQL generation only (not actual database locking).
+    assert_ticket_guard_query(case)
     for query_call in case.session.scalar.call_args_list[:3]:
         sql = str(query_call.args[0].compile(
             dialect=postgresql.dialect(),
@@ -255,7 +257,7 @@ def test_transaction_required(repository_case):
 def test_missing_database_record(repository_case, record, message):
     case = repository_case
 
-    reads = [case.kwargs["ticket_id"], case.state, case.attempt, case.now]
+    reads = [False, case.state, case.attempt, case.now]
     if record in ("ticket", "state", "attempt"):
         reads[["ticket", "state", "attempt"].index(record)] = None
         case.session.scalar.side_effect = reads
@@ -386,7 +388,7 @@ def prepare_finalisation_case(case):
     case.session.reset_mock()
     case.finalised_at = case.now + timedelta(seconds=5)
     case.session.scalar.side_effect = [
-        case.kwargs["ticket_id"], case.state, case.attempt,
+        False, case.state, case.attempt,
         run, case.finalised_at,
     ]
     case.session.get.side_effect = [case.job_record, case.workflow_record]
@@ -459,6 +461,7 @@ def test_stage_step_run_result(
     # outputs and State in the same transaction before committing.
     assert case.state.data == original_data
     assert case.state.version == 6
+    assert_ticket_guard_query(case)
     for query_call in case.session.scalar.call_args_list[:4]:
         sql = str(query_call.args[0].compile(dialect=postgresql.dialect()))
         assert "FOR UPDATE" in sql.upper()
@@ -555,7 +558,7 @@ def test_reject_step_run_finalisation(finalisation_case, problem, error_type, me
         case.attempt.ended_at = case.now
     elif problem == "missing_run":
         case.session.scalar.side_effect = [
-            case.kwargs["ticket_id"], case.state, case.attempt, None,
+            False, case.state, case.attempt, None,
         ]
     elif problem == "wrong_run_attempt":
         case.run.job_attempt_id = uuid4()
@@ -1299,3 +1302,109 @@ def test_failed_finalisation_persists_independent_error_data(complete_finalisati
     case.session.flush.assert_called_once_with()
     case.session.commit.assert_not_called()
     case.session.rollback.assert_not_called()
+
+
+# ExecutionBlock enforcement. These are mocked Session tests: the SQL
+# expression is compiled for PostgreSQL, but actual JSONB values and row
+# locks must also be tested against a migrated PostgreSQL database.
+
+
+def assert_ticket_guard_query(case):
+    query = case.session.scalar.call_args_list[0].args[0]
+    compiled = query.compile(dialect=postgresql.dialect())
+    sql = str(compiled).upper()
+    assert "NEATJOY.TICKETS.EXECUTION_BLOCK IS NOT NULL" in sql
+    assert "WHERE NEATJOY.TICKETS.ID =" in sql
+    assert "FOR UPDATE" in sql
+    assert list(compiled.params.values()) == [case.kwargs["ticket_id"]]
+
+
+def prepare_blocked_ticket(case, state_condition):
+    # The database returns True for any non-SQL-NULL execution_block,
+    # including an empty/malformed JSON object. The repository must not
+    # inspect or validate its contents to decide whether to block.
+    if state_condition == "invalid":
+        case.state.data = {"invalid": True}
+    next_row = None if state_condition == "missing" else case.state
+    case.session.scalar.side_effect = [True, next_row]
+
+
+@pytest.mark.parametrize("state_condition", ["valid", "invalid", "missing"])
+def test_start_blocks_before_reading_state(repository_case, state_condition):
+    case = repository_case
+    prepare_blocked_ticket(case, state_condition)
+
+    assert_rejected(case, ValueError, "Ticket execution is blocked")
+
+    # No State, attempt, Workflow or routing reads are allowed after the
+    # Ticket guard; the block does not depend on State being valid.
+    assert_ticket_guard_query(case)
+    case.session.scalar.assert_called_once()
+    case.session.get.assert_not_called()
+    case.session.add_all.assert_not_called()
+    case.selector.assert_not_called()
+
+
+@pytest.mark.parametrize("state_condition", ["valid", "invalid", "missing"])
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_finalise_blocks_before_reading_state(
+    complete_finalisation_case, monkeypatch, state_condition, status,
+):
+    case = complete_finalisation_case
+    prepare_blocked_ticket(case, state_condition)
+    case.finalisation_kwargs.update(
+        result=StepResult(
+            status=status,
+            outcome="valid" if status == "completed" else None,
+            outputs={"approval": case.approval} if status == "completed" else {},
+        ),
+        error=(
+            ErrorData(code="handler_error", message="Handler execution failed.")
+            if status == "failed" else None
+        ),
+    )
+    state_before = deepcopy(case.state.data)
+    version_before = case.state.version
+    run_fields = ("status", "outcome", "started_at", "ended_at", "error_json")
+    run_before = {field: deepcopy(getattr(case.run, field)) for field in run_fields}
+    attempt_before = deepcopy(vars(case.attempt))
+
+    output_stage = Mock()
+    state_stage = Mock()
+    monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
+    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+
+    with pytest.raises(ValueError, match="Ticket execution is blocked"):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert_ticket_guard_query(case)
+    case.session.scalar.assert_called_once()
+    case.session.get.assert_not_called()
+    case.transition_resolver.assert_not_called()
+    output_stage.assert_not_called()
+    state_stage.assert_not_called()
+
+    assert case.state.data == state_before
+    assert case.state.version == version_before
+    assert {field: getattr(case.run, field) for field in run_fields} == run_before
+    assert vars(case.attempt) == attempt_before
+    assert case.created_outputs == []
+    case.session.add.assert_not_called()
+    case.session.add_all.assert_not_called()
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+def test_finalisation_missing_ticket(finalisation_case):
+    case = finalisation_case
+    # A missing row returns None, which is distinct from False for an
+    # existing Ticket with SQL NULL execution_block.
+    case.session.scalar.side_effect = [None]
+
+    assert_finalisation_rejected(case, LookupError, "Ticket not found")
+
+    assert_ticket_guard_query(case)
+    case.session.scalar.assert_called_once()
+    case.session.get.assert_not_called()
+    case.transition_resolver.assert_not_called()

@@ -72,6 +72,25 @@ class StepRunRepository:
     def __init__(self, session: Session):
         self._session = session
 
+    def _lock_unblocked_ticket(self, ticket_id: UUID) -> None:
+        """Lock the Ticket and reject normal execution while a block exists.
+
+        Read a SQL boolean, not the JSONB payload or a cached ORM object.
+        Only SQL NULL is unblocked; even malformed non-null JSON must block.
+        The caller holds this lock until its transaction ends.
+        """
+        has_block = self._session.scalar(
+            select(Ticket.execution_block.is_not(None))
+            .where(Ticket.id == ticket_id)
+            .with_for_update()
+        )
+
+        if has_block is None:
+            raise LookupError("Ticket not found")
+
+        if has_block:
+            raise ValueError("Ticket execution is blocked")
+
     def start_step_run(
         self,
         *,
@@ -92,14 +111,7 @@ class StepRunRepository:
             )
 
         # 1. Lock Ticket.
-        locked_ticket_id = session.scalar(
-            select(Ticket.id)
-            .where(Ticket.id == ticket_id)
-            .with_for_update()
-        )
-
-        if locked_ticket_id is None:
-            raise LookupError("Ticket not found")
+        self._lock_unblocked_ticket(ticket_id)
 
         # 2. Lock State and validate its version.
         state = session.scalar(
@@ -396,14 +408,7 @@ class StepRunRepository:
             error_json = validated_error.model_dump(mode="json")
 
         # 2. Lock Ticket.
-        locked_ticket_id = session.scalar(
-            select(Ticket.id)
-            .where(Ticket.id == ticket_id)
-            .with_for_update()
-        )
-
-        if locked_ticket_id is None:
-            raise LookupError("Ticket not found")
+        self._lock_unblocked_ticket(ticket_id)
 
         # 3. Lock State and verify version.
         state = session.scalar(
