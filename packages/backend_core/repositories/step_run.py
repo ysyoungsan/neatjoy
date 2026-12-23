@@ -5,8 +5,8 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from copy import deepcopy
 
+from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import StepResult
 
 from backend_core.db.models.ticket import Ticket
@@ -293,11 +293,13 @@ class StepRunRepository:
         step_run_id: UUID,
         result: StepResult,
         resolve_transition: TransitionResolver,
-        error_json: dict | None = None,
+        error: ErrorData | None = None,
     ) -> FinalisedStepRun:
         """Finalise a StepRun within the caller's transaction.
 
         The caller must commit on success or roll back on error.
+        A failed result requires ErrorData; other results must omit it.
+        This is normal finalisation, not recovery of an uncertain operation.
         """
 
         # 1. Validate ownership and finalise execution records.
@@ -310,7 +312,7 @@ class StepRunRepository:
             step_run_id=step_run_id,
             result=result,
             resolve_transition=resolve_transition,
-            error_json=error_json,
+            error=error,
         )
 
         # 2. Create or reuse JobOutputs.
@@ -348,7 +350,7 @@ class StepRunRepository:
         step_run_id: UUID,
         result: StepResult,
         resolve_transition: TransitionResolver,
-        error_json: dict | None = None,
+        error: ErrorData | None = None,
     ) -> StagedStepRun:
         """Stage changes inside the atomic finalisation transaction.
 
@@ -368,15 +370,30 @@ class StepRunRepository:
             result.model_dump(mode="python")
         )
 
-        if error_json is not None and result.status != "failed":
+        if error is not None and result.status != "failed":
             raise ValueError(
-                "error_json is only allowed for failed steps"
+                "ErrorData is only allowed for failed steps"
             )
 
         if result.status == "failed" and result.outputs:
             raise ValueError(
                 "Failed steps cannot produce outputs"
             )
+
+        if result.status == "failed" and error is None:
+            raise ValueError("Failed steps require ErrorData")
+
+        # Validate and serialise before acquiring locks or staging writes.
+        # Revalidate fields because model_copy(update=...) can bypass validation.
+        error_json = None
+        if error is not None:
+            if not isinstance(error, ErrorData):
+                raise TypeError("error must be ErrorData")
+
+            validated_error = ErrorData.model_validate(
+                error.model_dump(mode="python")
+            )
+            error_json = validated_error.model_dump(mode="json")
 
         # 2. Lock Ticket.
         locked_ticket_id = session.scalar(
@@ -575,7 +592,7 @@ class StepRunRepository:
 
         step_run.outcome = result.outcome
         step_run.ended_at = now
-        step_run.error_json = deepcopy(error_json)
+        step_run.error_json = error_json
 
         return StagedStepRun(
             step_run=step_run,

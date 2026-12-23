@@ -18,6 +18,7 @@ from backend_core.repositories.job_output import JobOutputRepository
 from backend_core.repositories.step_run import (
     FinalisedStepRun, StagedStepRun, StepRunRepository,
 )
+from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import StepResult, WorkflowDefinition
 
@@ -412,20 +413,20 @@ def finalisation_case(repository_case):
 # Test 12: Map the StepResult to the actual execution record.
 
 @pytest.mark.parametrize(
-    "result_status, expected_status, error_json",
+    "result_status, expected_status, error",
     [
         ("completed", "completed", None),
         ("waiting", "yielded", None),
-        ("failed", "failed", {"code": "API_TIMEOUT", "retryable": True}),
+        ("failed", "failed", ErrorData(code="handler_error", message="Handler execution failed.")),
     ],
 )
 def test_stage_step_run_result(
-    finalisation_case, result_status, expected_status, error_json,
+    finalisation_case, result_status, expected_status, error,
 ):
     case = finalisation_case
     original_data = deepcopy(case.state.data)
     case.finalisation_kwargs.update(
-        result=StepResult(status=result_status), error_json=error_json,
+        result=StepResult(status=result_status), error=error,
     )
 
     staged = case.repository._stage_step_run_finalisation(
@@ -442,7 +443,7 @@ def test_stage_step_run_result(
     assert case.run.outcome is None
     assert case.run.started_at == case.now
     assert case.run.ended_at == case.finalised_at
-    assert case.run.error_json == error_json
+    assert case.run.error_json == (error.model_dump(mode="json") if error is not None else None)
     assert case.run.operation_key == f"{case.kwargs['job_id']}:validate_request"
 
     if result_status == "completed":
@@ -588,16 +589,17 @@ def test_invalid_finalisation_outcome(finalisation_case):
 # Test 16: Reject inconsistent result metadata.
 
 @pytest.mark.parametrize(
-    "result, error_json, message",
+    "result, error, message",
     [
-        (StepResult(status="completed"), {"code": "API_TIMEOUT"}, "error_json is only allowed"),
+        (StepResult(status="completed"), ErrorData(code="handler_error", message="Handler error."), "ErrorData is only allowed"),
+        (StepResult(status="failed"), None, "Failed steps require ErrorData"),
         (StepResult(status="failed", outputs={"quote": 1}), None, "Failed steps cannot produce outputs"),
         (StepResult(status="waiting").model_copy(update={"outcome": "approved"}), None, "Outcome is only allowed"),
     ],
 )
-def test_invalid_finalisation_result(finalisation_case, result, error_json, message):
+def test_invalid_finalisation_result(finalisation_case, result, error, message):
     case = finalisation_case
-    case.finalisation_kwargs.update(result=result, error_json=error_json)
+    case.finalisation_kwargs.update(result=result, error=error)
     assert_finalisation_rejected(case, ValueError, message)
     case.session.scalar.assert_not_called()
 
@@ -877,10 +879,13 @@ def test_complete_finalisation(
     case = complete_finalisation_case
     before = StateData.model_validate(case.state.data)
     outputs = {"approval": case.approval} if publish else {}
-    error_json = {"code": "API_TIMEOUT", "retryable": True} if status == "failed" else None
+    error = (
+        ErrorData(code="handler_error", message="Handler execution failed.")
+        if status == "failed" else None
+    )
     case.finalisation_kwargs.update(
         result=StepResult(status=status, outcome=outcome, outputs=outputs),
-        error_json=error_json,
+        error=error,
     )
     case.transition_resolver.return_value = target
 
@@ -892,7 +897,7 @@ def test_complete_finalisation(
     assert case.run.status == run_status
     assert case.run.outcome == outcome
     assert case.run.ended_at == case.finalised_at
-    assert case.run.error_json == error_json
+    assert case.run.error_json == (error.model_dump(mode="json") if error is not None else None)
     assert finalised.state_data.ticket == before.ticket
     assert finalised.state_data.jobs[0] == before.jobs[0]
     job = finalised.state_data.jobs[1]
@@ -1202,5 +1207,95 @@ def test_terminal_decline_preserves_original_step_outcome(complete_finalisation_
     assert finalised.state_data.outputs["approval"] == case.created_outputs[0].id
     assert case.workflow_record.definition == original_definition
     case.transition_resolver.assert_called_once_with(case.workflow, "validate_request", outcome)
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+# ErrorData integration: reject invalid diagnostics before database access.
+
+
+@pytest.mark.parametrize(
+    "status, error_kwargs, error_type, message",
+    [
+        ("failed", {}, ValueError, "Failed steps require ErrorData"),
+        ("failed", {"error": {"code": "handler_error", "message": "Handler error."}},
+         TypeError, "error must be ErrorData"),
+        ("failed", {"error": ErrorData(code="handler_error", message="Handler error.")
+                    .model_copy(update={"code": "API_TIMEOUT"})},
+         ValueError, "code"),
+        ("failed", {"error": ErrorData(code="handler_error", message="Handler error.")
+                    .model_copy(update={"message": "   "})},
+         ValueError, "message"),
+        ("completed", {"error": ErrorData(code="handler_error", message="Handler error.")},
+         ValueError, "ErrorData is only allowed"),
+        ("waiting", {"error": ErrorData(code="handler_error", message="Handler error.")},
+         ValueError, "ErrorData is only allowed"),
+    ],
+    ids=["missing", "raw_dict", "invalid_code", "blank_message", "completed", "waiting"],
+)
+def test_finalise_rejects_invalid_error_data(
+    complete_finalisation_case, monkeypatch, status, error_kwargs, error_type, message,
+):
+    case = complete_finalisation_case
+    before = deepcopy(case.state.data)
+    version = case.state.version
+    run_before = {
+        field: deepcopy(getattr(case.run, field))
+        for field in ("status", "outcome", "started_at", "ended_at", "error_json")
+    }
+    output_stage = Mock()
+    state_stage = Mock()
+    monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
+    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    case.finalisation_kwargs.update(
+        result=StepResult(status=status), **error_kwargs,
+    )
+
+    with pytest.raises(error_type, match=message):
+        case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert case.state.data == before
+    assert case.state.version == version
+    assert {field: getattr(case.run, field) for field in run_before} == run_before
+    case.session.scalar.assert_not_called()
+    case.session.get.assert_not_called()
+    case.session.add.assert_not_called()
+    case.session.add_all.assert_not_called()
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    case.transition_resolver.assert_not_called()
+    output_stage.assert_not_called()
+    state_stage.assert_not_called()
+
+
+def test_failed_finalisation_persists_independent_error_data(complete_finalisation_case):
+    case = complete_finalisation_case
+    error = ErrorData(code="handler_error", message="  Handler execution failed.  ")
+    expected = {"code": "handler_error", "message": "Handler execution failed."}
+    before = StateData.model_validate(case.state.data)
+    case.finalisation_kwargs.update(result=StepResult(status="failed"), error=error)
+
+    finalised = case.repository.finalise_step_run(**case.finalisation_kwargs)
+
+    assert case.run.status == "failed"
+    assert case.run.ended_at == case.finalised_at
+    assert case.run.outcome is None
+    assert case.run.error_json == expected
+    assert ErrorData.model_validate(case.run.error_json) == error
+    assert finalised.state_version == 7
+    assert finalised.state_data.ticket == before.ticket
+    assert finalised.state_data.jobs[0] == before.jobs[0]
+    assert finalised.state_data.jobs[1].status == "failed"
+    assert finalised.state_data.jobs[1].outcome is None
+    assert finalised.state_data.jobs[1].steps[0].status == "failed"
+    assert finalised.state_data.outputs == before.outputs
+    assert case.attempt.status == "running"  # Manager owns attempt finalisation.
+    assert case.attempt.ended_at is None
+    assert case.created_outputs == []
+    error.message = "Changed after finalisation."
+    assert case.run.error_json == expected
+    case.session.add_all.assert_not_called()
+    case.session.flush.assert_called_once_with()
     case.session.commit.assert_not_called()
     case.session.rollback.assert_not_called()
