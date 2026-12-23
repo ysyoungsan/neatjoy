@@ -1,4 +1,4 @@
-"""Caller-transaction-owned first claims for normal Job execution."""
+"""Caller-transaction-owned first claims and normal execution lease renewal."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -33,8 +33,9 @@ class JobAttemptRepository:
 
     This stage supports the first execution claim of an untouched idle Job
     on an initialised, in-progress Ticket. Waiting resumption, interrupted
-    claims, retries, reconciliation, renewal and release require separate
-    operations; a normal claim must never repair or reset their history.
+    claims, retries, reconciliation and release require separate operations;
+    a normal claim must never repair or reset their history. Normal execution
+    lease renewal changes ownership metadata without advancing State.
 
     All cooperating writers must acquire the Ticket row lock first. The
     caller owns the transaction and must commit before invoking any handler.
@@ -205,3 +206,90 @@ class JobAttemptRepository:
             lease_token=lease_token, lease_expires_at=expires_at,
             state_version=version, state_data=updated,
         )
+
+    def renew_lease(
+        self,
+        *,
+        ticket_id: UUID,
+        job_id: UUID,
+        job_attempt_id: UUID,
+        lease_token: UUID,
+        lease_duration_seconds: int,
+    ) -> datetime:
+        """Extend an owned, unexpired normal execution lease; never commit.
+
+        Use a dedicated short transaction, without pending business writes.
+        The caller must commit before relying on the returned expiry. A
+        blocked Ticket, ended Attempt, wrong token or expired lease cannot
+        be renewed. Reconciliation requires its own purpose-checked path.
+
+        Lock Ticket before JobAttempt (State is not read or changed). Use
+        the database clock after acquiring the locks, not the Worker clock.
+        Renewal neither rotates the token nor authorises a business effect.
+        The expiry is at least now + duration, without accumulating time
+        across early renewals or shortening an existing longer lease.
+        """
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+
+        for field, value in (
+            ("ticket_id", ticket_id), ("job_id", job_id),
+            ("job_attempt_id", job_attempt_id), ("lease_token", lease_token),
+        ):
+            if not isinstance(value, UUID):
+                raise TypeError(f"{field} must be a UUID")
+        if type(lease_duration_seconds) is not int or lease_duration_seconds < 1:
+            raise ValueError("lease_duration_seconds must be a positive integer")
+        duration = timedelta(seconds=lease_duration_seconds)
+
+        # 1. The Ticket row serialises renewal, blocking and recovery.
+        has_block = session.scalar(
+            select(Ticket.execution_block.is_not(None))
+            .where(Ticket.id == ticket_id)
+            .with_for_update()
+        )
+        if has_block is None:
+            raise LookupError("Ticket not found")
+        if has_block:
+            raise ValueError("Ticket execution is blocked")
+
+        # 2. Scope the locked Attempt to its actual persisted Job and Ticket.
+        # Do not lock an unrelated Attempt while holding this Ticket's lock.
+        # Job ownership is immutable after initialisation. Refresh a cached
+        # ORM instance so old status, token, purpose or expiry cannot win.
+        attempt = session.scalar(
+            select(JobAttempt)
+            .join(Job, Job.id == JobAttempt.job_id)
+            .where(
+                JobAttempt.id == job_attempt_id,
+                JobAttempt.job_id == job_id,
+                Job.ticket_id == ticket_id,
+            )
+            .with_for_update(of=JobAttempt)
+            .execution_options(populate_existing=True)
+        )
+        if attempt is None:
+            raise LookupError("JobAttempt not found for Ticket and Job")
+        if attempt.status != "running" or attempt.ended_at is not None:
+            raise ValueError("JobAttempt is not running")
+        if attempt.lease_token != lease_token:
+            raise ValueError("Invalid lease token")
+        if attempt.purpose != "execution":
+            raise ValueError("JobAttempt purpose is not execution")
+
+        # 3. Recheck expiry with database time, including equality. A lease
+        # that expired while waiting for either lock must not be revived.
+        now = session.scalar(select(func.clock_timestamp()))
+        if attempt.lease_expires_at is None or attempt.lease_expires_at <= now:
+            raise ValueError("Execution lease has expired")
+
+        # 4. A shorter request or an early heartbeat is a valid no-op, not
+        # a reason to reduce the current lease or accumulate extra duration.
+        expires_at = now + duration
+        if expires_at <= attempt.lease_expires_at:
+            return attempt.lease_expires_at
+
+        attempt.lease_expires_at = expires_at
+        session.flush()
+        return expires_at
