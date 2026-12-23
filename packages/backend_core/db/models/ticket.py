@@ -27,6 +27,11 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
             name="ck_tickets_request_json",
         ),
         CheckConstraint(
+            "execution_block IS NULL OR "
+            "jsonb_typeof(execution_block) = 'object'",
+            name="ck_tickets_execution_block",
+        ),
+        CheckConstraint(
             "complaint_id IS NULL OR customer_property_id IS NOT NULL",
             name="ck_tickets_complaint_customer_property",
         ),
@@ -101,6 +106,13 @@ class Ticket(UUIDMixin, TimestampMixin, Base):
     )
 
     request_json: Mapped[dict] = mapped_column(JSONB)
+
+    # Durable execution guard independent of State.data.
+    # SQL NULL means normal execution is not blocked by this field.
+    execution_block: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True),
+        nullable=True,
+    )
 
     # Prevents duplicate Ticket creation when the same
     # request is submitted multiple times (idempotency).
