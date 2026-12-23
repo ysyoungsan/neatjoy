@@ -10,6 +10,7 @@ from pydantic import (
 )
 
 
+from .recovery import RecoveryConfig
 from .statuses import StepResultStatus
 
 
@@ -116,6 +117,11 @@ class StepDefinition(Contract):
         description="Mapping of business outcomes to destinations",
     )
 
+    recovery: RecoveryConfig | None = Field(
+        default=None,
+        description="Pinned recovery configuration (schema v3 only)",
+    )
+
     @model_validator(mode="after")
     def validate_contract(self):
         if self.next is not None and self.transitions is not None:
@@ -138,6 +144,17 @@ class StepDefinition(Contract):
 
         return self
 
+    def get_recovery_config(self) -> RecoveryConfig:
+        """Return effective policy without altering the pinned definition.
+
+        Legacy Steps and v3 Steps without configuration default to manual.
+        A returned policy is not an execution authorisation.
+        """
+        if self.recovery is None:
+            return RecoveryConfig()
+
+        return RecoveryConfig.model_validate(self.recovery)
+
     def get_destinations(self) -> list[str]:
         """Return all possible transition destinations."""
 
@@ -156,7 +173,7 @@ class StepDefinition(Contract):
 class WorkflowDefinition(Contract):
     """Defines a versioned, declarative business Workflow."""
 
-    schema_version: Literal[2]
+    schema_version: Literal[2, 3]
 
     steps: list[StepDefinition] = Field(
         min_length=1
@@ -164,6 +181,15 @@ class WorkflowDefinition(Contract):
 
     @model_validator(mode="after")
     def validate_graph(self):
+        # v2 retains its original routing semantics and cannot opt into
+        # automatic recovery. Accept null only for default model dumps.
+        if self.schema_version == 2 and any(
+            step.recovery is not None for step in self.steps
+        ):
+            raise ValueError(
+                "Recovery configuration requires Workflow schema version 3"
+            )
+
         positions = {
             step.key: i
             for i, step in enumerate(self.steps)
