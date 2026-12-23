@@ -1,4 +1,4 @@
-"""First-claim and lease-renewal unit tests: real contracts and SQL, mocked Session.
+"""Normal JobAttempt lifecycle unit tests: real contracts and SQL, mocked Session.
 
 PostgreSQL lock contention, uniqueness and transaction rollback need real DB
 integration tests. No handler execution or recovery is performed here.
@@ -17,7 +17,10 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.workflow import Workflow
-from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
+from backend_core.repositories.job_attempt import (
+    ClaimedJobAttempt, FinalisedJobAttempt, JobAttemptRepository,
+)
+from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import WorkflowDefinition
 
@@ -530,3 +533,360 @@ def test_renewal_flush_failure_propagates(renewal_case):
     # An actual Session transaction must roll back the staged expiry. A
     # mocked Session cannot implement rollback; do not return success.
     assert_renewal_no_other_operations(case)
+
+
+# Normal Attempt finalisation. State and StepRun history are already persisted
+# by StepRunRepository. These tests do not implement recovery or handler replay.
+
+
+@pytest.fixture
+def finalisation_case(renewal_case):
+    case = renewal_case
+    case.args.pop("lease_duration_seconds")
+    case.args["expected_state_version"] = case.state.version
+    case.run_ids = [uuid4(), uuid4()]
+    case.run_rows = Mock()
+    case.session.execute.side_effect = None
+    case.session.execute.return_value = case.run_rows
+    case.session.scalar.side_effect = [False, case.state, case.attempt, case.now]
+    set_finalisation_progress(case, "completed")
+    return case
+
+
+def set_finalisation_progress(case, status, *, declined=False):
+    job = case.state.data["jobs"][1]
+    job.update(status=status, outcome="declined" if declined else None)
+    job["steps"][0].update(status="completed", step_run_id=str(case.run_ids[0]),
+                           outcome="unsupported_service" if declined else None)
+    job["steps"][1].update(status="idle" if declined else status,
+                           step_run_id=None if declined else str(case.run_ids[1]),
+                           outcome=None)
+    mapped = {"completed": "completed", "waiting": "yielded", "failed": "failed"}
+    rows = [(case.run_ids[0], "validate_request", "completed",
+             job["steps"][0]["outcome"], case.now - timedelta(seconds=2))]
+    if not declined:
+        rows.append((case.run_ids[1], "generate_quote", mapped[status], None,
+                     case.now - timedelta(seconds=1)))
+    case.run_rows.all.return_value = rows
+    case.args["error"] = (ErrorData(code="handler_error", message=" Handler failed. ")
+                          if status == "failed" else None)
+
+
+def assert_finalisation_no_other_writes(case):
+    case.session.get.assert_not_called()
+    case.session.add.assert_not_called()
+    case.session.add_all.assert_not_called()
+    case.session.delete.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+def reject_finalisation(case, exception, message, read_count=None):
+    original_attempt = attempt_snapshot(case.attempt)
+    original_state = deepcopy(vars(case.state))
+    original_rows = deepcopy(case.run_rows.all.return_value)
+    with pytest.raises(exception, match=message):
+        case.repository.finalise_attempt(**case.args)
+    assert attempt_snapshot(case.attempt) == original_attempt
+    assert vars(case.state) == original_state
+    assert case.run_rows.all.return_value == original_rows
+    if read_count is not None:
+        assert case.session.scalar.call_count == read_count
+    case.session.flush.assert_not_called()
+    assert_finalisation_no_other_writes(case)
+
+
+@pytest.mark.parametrize("status,expected,declined", [
+    ("completed", "completed", False), ("completed", "completed", True),
+    ("waiting", "yielded", False), ("failed", "failed", False),
+], ids=["completed", "declined", "waiting", "failed"])
+def test_finalise_attempt(finalisation_case, status, expected, declined):
+    case = finalisation_case
+    set_finalisation_progress(case, status, declined=declined)
+    original = attempt_snapshot(case.attempt)
+    original_state = deepcopy(vars(case.state))
+    original_rows = deepcopy(case.run_rows.all.return_value)
+    result = case.repository.finalise_attempt(**case.args)
+    assert result == FinalisedJobAttempt(
+        job_attempt_id=case.attempt.id, job_id=case.attempt.job_id,
+        status=expected, ended_at=case.now,
+    )
+    original.update(status=expected, ended_at=case.now,
+                    error_json={"code": "handler_error", "message": "Handler failed."}
+                    if status == "failed" else None)
+    assert attempt_snapshot(case.attempt) == original
+    if status == "failed":
+        case.args["error"].message = "Changed by caller."
+        assert case.attempt.error_json == original["error_json"]
+    assert vars(case.state) == original_state
+    assert case.run_rows.all.return_value == original_rows
+    case.session.flush.assert_called_once_with()
+    assert_finalisation_no_other_writes(case)
+
+
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_finalisation_allows_completed_prefix_from_prior_attempt(finalisation_case, status):
+    case = finalisation_case
+    set_finalisation_progress(case, status)
+    case.attempt.attempt_no = 2
+    # First Step's completed result belongs to the earlier, ended attempt.
+    # Its full historical provenance is outside this normal-close operation.
+    case.run_rows.all.return_value.pop(0)
+    result = case.repository.finalise_attempt(**case.args)
+    assert result.status == {"completed": "completed", "waiting": "yielded", "failed": "failed"}[status]
+
+
+def test_finalisation_uses_scoped_locks_and_database_clock(finalisation_case):
+    case = finalisation_case
+    case.repository.finalise_attempt(**case.args)
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("scalar", "execute")]
+    assert [name for name, _ in reads] == ["scalar", "scalar", "scalar", "execute", "scalar"]
+    ticket, state, attempt, runs, clock = [sql(query) for _, query in reads]
+    assert "NEATJOY.TICKETS.EXECUTION_BLOCK IS NOT NULL" in ticket and "FOR UPDATE" in ticket
+    assert "NEATJOY.STATES" in state and "FOR UPDATE" in state
+    assert reads[1][1].get_execution_options()["populate_existing"] is True
+    assert "JOIN NEATJOY.JOBS ON NEATJOY.JOBS.ID = NEATJOY.JOB_ATTEMPTS.JOB_ID" in attempt
+    assert "NEATJOY.JOBS.TICKET_ID =" in attempt and "NEATJOY.JOBS.WORKFLOW_ID =" in attempt
+    assert "FOR UPDATE OF JOB_ATTEMPTS" in attempt.replace("NEATJOY.", "")
+    assert reads[2][1].get_execution_options()["populate_existing"] is True
+    assert set(reads[2][1].compile(dialect=postgresql.dialect()).params.values()) == {
+        case.args["ticket_id"], case.args["job_id"], case.args["job_attempt_id"],
+        StateData.model_validate(case.state.data).jobs[1].workflow_id,
+    }
+    assert "NEATJOY.STEP_RUNS.JOB_ATTEMPT_ID =" in runs
+    assert "ORDER BY NEATJOY.STEP_RUNS.ID" in runs
+    assert "FOR UPDATE OF STEP_RUNS" in runs.replace("NEATJOY.", "")
+    assert list(reads[3][1].compile(dialect=postgresql.dialect()).params.values()) == [case.args["job_attempt_id"]]
+    assert "CLOCK_TIMESTAMP()" in clock
+
+
+def test_finalisation_requires_transaction(finalisation_case):
+    finalisation_case.session.in_transaction.return_value = False
+    reject_finalisation(finalisation_case, RuntimeError, "active transaction", 0)
+
+
+@pytest.mark.parametrize("field", ["ticket_id", "job_id", "job_attempt_id", "lease_token"])
+def test_finalisation_requires_uuid_inputs(finalisation_case, field):
+    finalisation_case.args[field] = str(finalisation_case.args[field])
+    reject_finalisation(finalisation_case, TypeError, f"{field} must be a UUID", 0)
+
+
+@pytest.mark.parametrize("version", [0, -1, True, 1.5, "5", None])
+def test_finalisation_requires_valid_version(finalisation_case, version):
+    finalisation_case.args["expected_state_version"] = version
+    reject_finalisation(finalisation_case, ValueError, "expected_state_version", 0)
+
+
+@pytest.mark.parametrize("has_block,exception,message", [
+    (None, LookupError, "Ticket not found"),
+    (True, ValueError, "Ticket execution is blocked"),
+])
+def test_finalisation_rejects_before_reading_state(finalisation_case, has_block, exception, message):
+    case = finalisation_case
+    case.state.data = {}
+    case.session.scalar.side_effect = [has_block]
+    reject_finalisation(case, exception, message, 1)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,exception,message", [
+    ("missing", LookupError, "State not found"),
+    ("stale", ValueError, "State version mismatch"),
+    ("invalid", ValidationError, "Field required"),
+    ("wrong_ticket", ValueError, "State Ticket mismatch"),
+    ("open", ValueError, "Ticket is not in_progress"),
+    ("closed", ValueError, "Ticket is not in_progress"),
+    ("missing_job", ValueError, "Job does not exist in State"),
+    ("previous_waiting", ValueError, "Previous Jobs are not completed"),
+    ("previous_declined", ValueError, "Previous Job has declined outcome"),
+    ("idle", ValueError, "normal finalisation point"),
+    ("running", ValueError, "normal finalisation point"),
+])
+def test_finalisation_rejects_invalid_logical_state(finalisation_case, problem, exception, message):
+    case = finalisation_case
+    if problem == "missing":
+        case.session.scalar.side_effect = [False, None]
+    elif problem == "stale":
+        case.args["expected_state_version"] -= 1
+    elif problem == "invalid":
+        case.state.data = {}
+    elif problem == "wrong_ticket":
+        case.state.data["ticket"]["id"] = str(uuid4())
+    elif problem in ("open", "closed"):
+        case.state.data["ticket"].update(status=problem,
+            closure_reason="cancelled" if problem == "closed" else None)
+    elif problem == "missing_job":
+        case.args["job_id"] = uuid4()
+    elif problem == "previous_waiting":
+        case.state.data["jobs"][0]["status"] = "waiting"
+    elif problem == "previous_declined":
+        case.state.data["jobs"][0]["outcome"] = "declined"
+    else:
+        case.state.data["jobs"][1]["status"] = problem
+    reject_finalisation(case, exception, message, 2)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("status,problem,message", [
+    ("completed", "running", "running Step"),
+    ("completed", "idle", "inconsistent Step progress"),
+    ("waiting", "no_stop", "stopping point does not match"),
+    ("waiting", "two_stops", "stopping point does not match"),
+    ("failed", "wrong_stop", "stopping point does not match"),
+])
+def test_finalisation_checks_logical_stopping_point(finalisation_case, status, problem, message):
+    case = finalisation_case
+    set_finalisation_progress(case, status)
+    steps = case.state.data["jobs"][1]["steps"]
+    if problem == "idle":
+        steps[1].update(status="idle", step_run_id=None)
+    elif problem == "running":
+        steps[1]["status"] = "running"
+    elif problem == "no_stop":
+        steps[1]["status"] = "completed"
+    elif problem == "two_stops":
+        steps[0]["status"] = "waiting"
+    else:
+        steps[1]["status"] = "waiting"
+    reject_finalisation(case, ValueError, message, 2)
+
+
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_finalisation_requires_correct_error_presence(finalisation_case, status):
+    case = finalisation_case
+    set_finalisation_progress(case, status)
+    case.args["error"] = None if status == "failed" else ErrorData(code="handler_error", message="Failure.")
+    reject_finalisation(case, ValueError,
+        "Failed attempts require ErrorData" if status == "failed" else "ErrorData is only allowed", 2)
+
+
+@pytest.mark.parametrize("problem,exception,message", [
+    ("raw", TypeError, "error must be ErrorData"),
+    ("code", ValidationError, "code"),
+    ("message", ValidationError, "message"),
+])
+def test_finalisation_revalidates_error(finalisation_case, problem, exception, message):
+    case = finalisation_case
+    set_finalisation_progress(case, "failed")
+    case.args["error"] = ({"code": "handler_error", "message": "Failure."} if problem == "raw"
+                          else case.args["error"].model_copy(update={problem: "INVALID" if problem == "code" else " "}))
+    reject_finalisation(case, exception, message, 0)
+
+
+@pytest.mark.parametrize("problem,exception,message", [
+    ("missing_scope", LookupError, "JobAttempt not found for Ticket, Job and Workflow"),
+    ("completed", ValueError, "JobAttempt is not running"),
+    ("yielded", ValueError, "JobAttempt is not running"),
+    ("failed", ValueError, "JobAttempt is not running"),
+    ("ended_running", ValueError, "JobAttempt is not running"),
+    ("token", ValueError, "Invalid lease token"),
+    ("reconciliation", ValueError, "JobAttempt purpose is not execution"),
+    ("null_purpose", ValueError, "JobAttempt purpose is not execution"),
+])
+def test_finalisation_checks_attempt_ownership(finalisation_case, problem, exception, message):
+    case = finalisation_case
+    if problem == "missing_scope":
+        case.session.scalar.side_effect = [False, case.state, None]
+    elif problem in ("completed", "yielded", "failed"):
+        case.attempt.status, case.attempt.ended_at = problem, case.now
+    elif problem == "ended_running":
+        case.attempt.ended_at = case.now
+    elif problem == "token":
+        case.args["lease_token"] = uuid4()
+    else:
+        case.attempt.purpose = None if problem == "null_purpose" else problem
+    reject_finalisation(case, exception, message, 3)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("running", "unfinished StepRun"),
+    ("missing_end", "unfinished StepRun"),
+    ("empty", "no StepRun history"),
+    ("wrong_id", "history does not match State"),
+    ("wrong_key", "history does not match State"),
+    ("wrong_status", "history does not match State"),
+    ("wrong_outcome", "history does not match State"),
+    ("extra_run", "history does not match State"),
+    ("stale_stop", "stopping result is not from this JobAttempt"),
+    ("duplicate_reference", "Duplicate StepRun reference"),
+])
+def test_finalisation_rejects_inconsistent_current_attempt_history(finalisation_case, problem, message):
+    case = finalisation_case
+    rows = case.run_rows.all.return_value
+    if problem == "empty":
+        rows.clear()
+    elif problem == "stale_stop":
+        rows.pop()
+    elif problem == "extra_run":
+        rows.append((uuid4(), "validate_request", "completed", None, case.now))
+    elif problem == "duplicate_reference":
+        case.state.data["jobs"][1]["steps"][1]["step_run_id"] = str(case.run_ids[0])
+    else:
+        row = list(rows[-1])
+        index, value = {
+            "running": (2, "running"), "missing_end": (4, None),
+            "wrong_id": (0, uuid4()), "wrong_key": (1, "wrong_step"),
+            "wrong_status": (2, "failed"), "wrong_outcome": (3, "different"),
+        }[problem]
+        row[index] = value
+        rows[-1] = tuple(row)
+    reject_finalisation(case, ValueError, message, 3)
+    case.session.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("remaining", [-1, 0, None], ids=["expired", "exact_expiry", "missing"])
+def test_finalisation_rejects_expired_lease(finalisation_case, remaining):
+    case = finalisation_case
+    case.attempt.lease_expires_at = None if remaining is None else case.now + timedelta(seconds=remaining)
+    reject_finalisation(case, ValueError, "Execution lease has expired", 4)
+
+
+@pytest.mark.parametrize("problem", ["future_attempt", "future_run"])
+def test_finalisation_rejects_end_before_execution(finalisation_case, problem):
+    case = finalisation_case
+    if problem == "future_attempt":
+        case.attempt.started_at = case.now + timedelta(seconds=1)
+    else:
+        rows = case.run_rows.all.return_value
+        rows[-1] = (*rows[-1][:4], case.now + timedelta(seconds=1))
+    reject_finalisation(case, ValueError, "end time precedes execution history", 4)
+
+
+def test_finalisation_flush_failure_propagates(finalisation_case):
+    case = finalisation_case
+    original_state = deepcopy(vars(case.state))
+    case.session.flush.side_effect = RuntimeError("injected finalisation flush error")
+    with pytest.raises(RuntimeError, match="injected finalisation flush error"):
+        case.repository.finalise_attempt(**case.args)
+    assert vars(case.state) == original_state
+    case.session.flush.assert_called_once_with()
+    # Caller rolls back staged Attempt changes; mock does not simulate rollback.
+    assert_finalisation_no_other_writes(case)
+
+
+
+@pytest.mark.parametrize("status,suffix_status", [
+    ("completed", "skipped"), ("waiting", "idle"), ("failed", "idle"),
+], ids=["early_completion", "first_step_waiting", "first_step_failed"])
+def test_finalisation_after_first_step(finalisation_case, status, suffix_status):
+    case = finalisation_case
+    set_finalisation_progress(case, status)
+    steps = case.state.data["jobs"][1]["steps"]
+    steps[0].update(status=status, outcome=None)
+    steps[1].update(status=suffix_status, step_run_id=None, outcome=None)
+    expected = {"completed": "completed", "waiting": "yielded", "failed": "failed"}[status]
+    case.run_rows.all.return_value = [(
+        case.run_ids[0], "validate_request", expected, None, case.now - timedelta(seconds=1),
+    )]
+    assert case.repository.finalise_attempt(**case.args).status == expected
+    case.session.flush.assert_called_once_with()
+
+
+def test_finalisation_first_attempt_requires_its_full_selected_history(finalisation_case):
+    case = finalisation_case
+    # The terminal Step exists, but the selected earlier Step does not
+    # belong to this first Attempt. There can be no legitimate prior prefix.
+    case.run_rows.all.return_value.pop(0)
+    reject_finalisation(case, ValueError, "First JobAttempt history does not cover State", 3)

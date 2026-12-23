@@ -1,4 +1,4 @@
-"""Caller-transaction-owned first claims and normal execution lease renewal."""
+"""Caller-transaction-owned normal JobAttempt lifecycle operations."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -13,7 +13,9 @@ from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
+from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.state import StateData
+from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
 
 
@@ -28,14 +30,23 @@ class ClaimedJobAttempt:
     state_data: StateData
 
 
+@dataclass(frozen=True)
+class FinalisedJobAttempt:
+    job_attempt_id: UUID
+    job_id: UUID
+    status: ExecutionStatus
+    ended_at: datetime
+
+
 class JobAttemptRepository:
     """Manage durable JobAttempt ownership.
 
-    This stage supports the first execution claim of an untouched idle Job
-    on an initialised, in-progress Ticket. Waiting resumption, interrupted
-    claims, retries, reconciliation and release require separate operations;
-    a normal claim must never repair or reset their history. Normal execution
-    lease renewal changes ownership metadata without advancing State.
+    Supports first execution claims on an initialised, in-progress Ticket,
+    normal lease renewal, and normal finalisation after StepRunRepository
+    has persisted logical Job progress. Waiting resumption, interrupted
+    claims, retries and reconciliation require separate operations; these
+    methods must never repair or reset their history. Renewal and normal
+    finalisation do not advance State.
 
     All cooperating writers must acquire the Ticket row lock first. The
     caller owns the transaction and must commit before invoking any handler.
@@ -293,3 +304,193 @@ class JobAttemptRepository:
         attempt.lease_expires_at = expires_at
         session.flush()
         return expires_at
+
+    def finalise_attempt(
+        self,
+        *,
+        ticket_id: UUID,
+        job_id: UUID,
+        job_attempt_id: UUID,
+        lease_token: UUID,
+        expected_state_version: int,
+        error: ErrorData | None = None,
+    ) -> FinalisedJobAttempt:
+        """Close an owned normal Attempt after its Job reaches a stopping point.
+
+        Derive execution status from persistent logical Job progress:
+        completed -> completed, waiting -> yielded, failed -> failed.
+        A definitive failure requires ErrorData; other endings forbid it.
+        All current Attempt StepRuns must be ended and consistent with State.
+        This is not a recovery operation and cannot close expired ownership,
+        bypass a block or resolve an uncertain external effect.
+
+        Lock Ticket, State, scoped Attempt, then its StepRuns. Use database
+        time after locking. Do not modify State, release/rotate the token,
+        alter StepRun history, or commit. The caller must roll back on error
+        and commit before treating the attempt as ended. If interrupted after
+        StepRun finalisation, recovery must resolve the remaining Attempt.
+        """
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+
+        for field, value in (
+            ("ticket_id", ticket_id), ("job_id", job_id),
+            ("job_attempt_id", job_attempt_id), ("lease_token", lease_token),
+        ):
+            if not isinstance(value, UUID):
+                raise TypeError(f"{field} must be a UUID")
+        if type(expected_state_version) is not int or expected_state_version < 1:
+            raise ValueError("expected_state_version must be a positive integer")
+
+        # Revalidate before persistence; do not retain the caller's mutable
+        # diagnostic object. A model_copy(update=...) can bypass validation.
+        error_json = None
+        if error is not None:
+            if not isinstance(error, ErrorData):
+                raise TypeError("error must be ErrorData")
+            error_json = ErrorData.model_validate(
+                error.model_dump(mode="python")
+            ).model_dump(mode="json")
+
+        # 1. Ticket first: only SQL NULL means there is no block.
+        has_block = session.scalar(
+            select(Ticket.execution_block.is_not(None))
+            .where(Ticket.id == ticket_id)
+            .with_for_update()
+        )
+        if has_block is None:
+            raise LookupError("Ticket not found")
+        if has_block:
+            raise ValueError("Ticket execution is blocked")
+
+        # 2. Refresh and validate the persistent State snapshot.
+        state = session.scalar(
+            select(State).where(State.ticket_id == ticket_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        if state is None:
+            raise LookupError("State not found")
+        if state.version != expected_state_version:
+            raise ValueError("State version mismatch")
+        progress = StateData.model_validate(state.data)
+        if progress.ticket.id != ticket_id:
+            raise ValueError("State Ticket mismatch")
+        if progress.ticket.status != "in_progress":
+            raise ValueError("Ticket is not in_progress")
+
+        index = next((i for i, item in enumerate(progress.jobs) if item.id == job_id), None)
+        if index is None:
+            raise ValueError("Job does not exist in State")
+        job = progress.jobs[index]
+        if any(item.status != "completed" for item in progress.jobs[:index]):
+            raise ValueError("Previous Jobs are not completed")
+        if any(item.outcome == "declined" for item in progress.jobs[:index]):
+            raise ValueError("Previous Job has declined outcome")
+        if job.status not in ("completed", "waiting", "failed"):
+            raise ValueError("Job has not reached a normal finalisation point")
+
+        final_status: ExecutionStatus = {
+            "completed": "completed", "waiting": "yielded", "failed": "failed",
+        }[job.status]
+        if final_status == "failed" and error_json is None:
+            raise ValueError("Failed attempts require ErrorData")
+        if final_status != "failed" and error_json is not None:
+            raise ValueError("ErrorData is only allowed for failed attempts")
+
+        # Logical progress must agree with the stopping point. A decline can
+        # leave an untouched suffix; ordinary completion uses skipped Steps.
+        if any(step.status == "running" for step in job.steps):
+            raise ValueError("Job has a running Step")
+        if job.status == "completed":
+            allowed = {"completed", "skipped"}
+            if job.outcome == "declined":
+                allowed.add("idle")
+            if any(step.status not in allowed for step in job.steps):
+                raise ValueError("Completed Job has inconsistent Step progress")
+        elif (
+            sum(step.status == job.status for step in job.steps) != 1
+            or any(step.status not in ("completed", "skipped", "idle", job.status)
+                   for step in job.steps)
+        ):
+            raise ValueError("Job stopping point does not match Step progress")
+
+        # 3. Lock only the Attempt belonging to this Ticket, Job and pinned
+        # Workflow; refresh the identity map. Job ownership is immutable.
+        attempt = session.scalar(
+            select(JobAttempt)
+            .join(Job, Job.id == JobAttempt.job_id)
+            .where(
+                JobAttempt.id == job_attempt_id,
+                JobAttempt.job_id == job_id,
+                Job.ticket_id == ticket_id,
+                Job.workflow_id == job.workflow_id,
+            )
+            .with_for_update(of=JobAttempt)
+            .execution_options(populate_existing=True)
+        )
+        if attempt is None:
+            raise LookupError("JobAttempt not found for Ticket, Job and Workflow")
+        if attempt.status != "running" or attempt.ended_at is not None:
+            raise ValueError("JobAttempt is not running")
+        if attempt.lease_token != lease_token:
+            raise ValueError("Invalid lease token")
+        if attempt.purpose != "execution":
+            raise ValueError("JobAttempt purpose is not execution")
+
+        # 4. Fresh SQL projections under StepRun locks. Verify the current
+        # Attempt's own history; previously completed Steps may belong to
+        # older Attempts after resumption. Never edit existing StepRuns.
+        runs = session.execute(
+            select(StepRun.id, StepRun.step_key, StepRun.status,
+                   StepRun.outcome, StepRun.ended_at)
+            .where(StepRun.job_attempt_id == job_attempt_id)
+            .order_by(StepRun.id).with_for_update(of=StepRun)
+        ).all()
+        if any(status == "running" or ended_at is None
+               for _, _, status, _, ended_at in runs):
+            raise ValueError("JobAttempt has an unfinished StepRun")
+        if not runs:
+            raise ValueError("JobAttempt has no StepRun history")
+
+        selected = {step.step_run_id: step for step in job.steps if step.step_run_id is not None}
+        if len(selected) != sum(step.step_run_id is not None for step in job.steps):
+            raise ValueError("Duplicate StepRun reference in Job progress")
+        expected_status = {"completed": "completed", "waiting": "yielded", "failed": "failed"}
+        for run_id, key, status, outcome, _ in runs:
+            step = selected.get(run_id)
+            if (step is None or step.key != key or expected_status.get(step.status) != status
+                    or step.outcome != outcome):
+                raise ValueError("JobAttempt StepRun history does not match State")
+
+        # Require the stopping result to be produced by this Attempt, not
+        # merely selected from an earlier one. Completed Steps in the prior
+        # prefix may be from previous Attempts, but the last executed Step
+        # must be part of this Attempt's normal finalisation.
+        last_executed = next((step for step in reversed(job.steps) if step.step_run_id is not None), None)
+        run_ids = {row[0] for row in runs}
+        if (last_executed is None or last_executed.status != job.status
+                or last_executed.step_run_id not in run_ids):
+            raise ValueError("Job stopping result is not from this JobAttempt")
+        if attempt.attempt_no == 1 and set(selected) != run_ids:
+            # A first attempt has no earlier attempt from which a completed
+            # prefix could legitimately originate.
+            raise ValueError("First JobAttempt history does not cover State")
+
+        # 5. Recheck expiry after acquiring all locks. Never revive or close
+        # expired ownership through the normal path. Preserve the lease
+        # metadata for history; the terminal status releases ownership.
+        now = session.scalar(select(func.clock_timestamp()))
+        if attempt.lease_expires_at is None or attempt.lease_expires_at <= now:
+            raise ValueError("Execution lease has expired")
+        if now < attempt.started_at or any(row[4] > now for row in runs):
+            raise ValueError("JobAttempt end time precedes execution history")
+
+        attempt.status = final_status
+        attempt.ended_at = now
+        attempt.error_json = error_json
+        session.flush()
+        return FinalisedJobAttempt(
+            job_attempt_id=job_attempt_id, job_id=job_id,
+            status=final_status, ended_at=now,
+        )
