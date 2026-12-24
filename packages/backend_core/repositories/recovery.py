@@ -12,7 +12,9 @@ from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.execution_block import ExecutionBlock
 
+from .execution_block import ExecutionBlockRepository
 from .job_attempt import FinalisedJobAttempt
 
 
@@ -94,6 +96,55 @@ class RecoveryRepository:
         rows and ended_at must come from load_history in this transaction.
         This write boundary does not establish recovery authority by itself.
         """
+        error_json = self._validate_expired_attempt_end(
+            attempt, runs=runs, ended_at=ended_at, error=error,
+            stopping_point=True,
+        )
+        return self._close_expired_attempt(attempt, ended_at, error_json)
+
+    def stage_expired_attempt_without_running_step(
+        self,
+        attempt: JobAttempt,
+        *,
+        ticket_id: UUID,
+        runs: tuple[StepRun, ...],
+        ended_at: datetime,
+        block: ExecutionBlock,
+    ) -> FinalisedJobAttempt:
+        """Close an expired Attempt at a Step boundary and establish its block.
+
+        Caller MUST hold the Ticket, State, Attempt and relevant StepRun
+        locks, and verify the Job is running with an idle next Step and no
+        unfinished StepRun. The block is a conservative manual hold, not a
+        retry authorisation. Its step_key is the next idle Step; there is no
+        source StepRun. Validate before staging either write. Flush both
+        together, leaving commit and rollback to the caller.
+        """
+        if not isinstance(block, ExecutionBlock):
+            raise TypeError("block must be ExecutionBlock")
+        if (block.policy != "manual" or block.job_id != attempt.job_id
+                or block.step_key is None or block.source_step_run_id is not None
+                or block.created_at != ended_at):
+            raise ValueError("Invalid execution block for expired attempt without running Step")
+        error_json = self._validate_expired_attempt_end(
+            attempt, runs=runs, ended_at=ended_at, error=block.error,
+            stopping_point=False,
+        )
+        # Reuse the block repository's locked non-overwrite guard. Stage the
+        # block first; never leave a closed Attempt without a durable guard.
+        ExecutionBlockRepository(self._session).stage_execution_block(ticket_id, block)
+        return self._close_expired_attempt(attempt, ended_at, error_json)
+
+    def _validate_expired_attempt_end(
+        self,
+        attempt: JobAttempt,
+        *,
+        runs: tuple[StepRun, ...],
+        ended_at: datetime,
+        error: ErrorData,
+        stopping_point: bool,
+    ) -> dict:
+        """Shared write preconditions for closing an expired normal Attempt."""
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
         # Local write preconditions protect against accidental use with a live,
@@ -107,11 +158,13 @@ class RecoveryRepository:
         ):
             raise ValueError("JobAttempt is not an expired normal execution")
         current_runs = [run for run in runs if run.job_attempt_id == attempt.id]
-        if not current_runs or any(
+        if (stopping_point and not current_runs) or any(
             run.status not in ("completed", "yielded", "failed") or run.ended_at is None
             for run in current_runs
         ):
             raise ValueError("JobAttempt has missing or unfinished StepRun history")
+        if not stopping_point and any(run.status != "completed" for run in current_runs):
+            raise ValueError("Expired attempt without running Step requires completed StepRun history")
         if ended_at < attempt.started_at or any(
             run.started_at < attempt.started_at
             or run.ended_at < run.started_at
@@ -123,6 +176,11 @@ class RecoveryRepository:
         if error_json["code"] != "lease_expired":
             raise ValueError("Expired attempt finalisation requires lease_expired diagnostics")
 
+        return error_json
+
+    def _close_expired_attempt(
+        self, attempt: JobAttempt, ended_at: datetime, error_json: dict,
+    ) -> FinalisedJobAttempt:
         # Abandoned execution is failed; do not reinterpret the business
         # result or change the selected StepRuns, outputs or State version.
         attempt.status = "failed"

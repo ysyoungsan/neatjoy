@@ -86,6 +86,21 @@ class ExecutionBlockRepository:
         transaction and must stage any required execution history/audit in
         the same transaction. The supplied created_at is retained.
         """
+        validated = self.stage_execution_block(ticket_id, block)
+        self._session.flush()
+        return validated
+
+    def stage_execution_block(
+        self, ticket_id: UUID, block: ExecutionBlock,
+    ) -> ExecutionBlock:
+        """Stage a new block without flushing or committing.
+
+        Apply the same non-overwrite guard as set_execution_block. Use this
+        in a coordinated recovery transaction so the block and execution
+        history can be flushed together. Caller must commit or roll back
+        the entire transition; this method grants no recovery authority.
+        Stage the block before other writes (ORM queries may autoflush).
+        """
         self._require_transaction()
         validated = self._validate_block(block)
         ticket, has_block = self._load_ticket(ticket_id, for_update=True)
@@ -93,7 +108,6 @@ class ExecutionBlockRepository:
             raise ValueError("Ticket already has an execution block")
 
         ticket.execution_block = validated.model_dump(mode="json")
-        self._session.flush()
         return validated
 
     def clear_execution_block(
