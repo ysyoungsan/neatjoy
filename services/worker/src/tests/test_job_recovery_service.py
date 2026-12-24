@@ -1,6 +1,6 @@
-"""Recovery assessment tests: real contracts and query compilation, mocked Session.
+"""Recovery assessment and finalisation tests: real contracts, mocked Session.
 
-No external handlers, CrewAI kickoff, recovery mutation or database effects.
+No external handlers, CrewAI kickoff or actual database effects.
 The routing callback is the same contract used by JobFlowManager; tests
 supply explicit routing decisions to isolate assessment from CrewAI.
 """
@@ -882,30 +882,35 @@ def reject_boundary(case, args, error_type, message):
     reject_finalisation(case, args, error_type, message, operation=boundary_operation(case))
 
 
-def finalise_boundary_and_verify(case, attempt, index):
+def finalise_blocked_and_verify(case, attempt, index, *, source_run=None, policy="manual"):
     before_state = deepcopy(vars(case.state))
-    before_runs = snapshot(case.runs)
+    expected_runs = snapshot(case.runs)
     expected_attempts = snapshot(case.attempts)
     expected_error = {"code": "lease_expired", "message": "Execution lease has expired."}
     expected_block = ExecutionBlock(
         job_id=attempt.job_id, step_key=case.workflow.steps[index].key,
-        source_step_run_id=None, error=ErrorData.model_validate(expected_error),
-        policy="manual", created_at=case.now,
+        source_step_run_id=source_run.id if source_run is not None else None,
+        error=ErrorData.model_validate(expected_error), policy=policy, created_at=case.now,
     ).model_dump(mode="json")
     saved = next(row for row in expected_attempts if row["id"] == attempt.id)
     saved.update(status="failed", ended_at=case.now, error_json=expected_error)
+    operation = boundary_operation(case)
+    if source_run is not None:
+        saved_run = next(row for row in expected_runs if row["id"] == source_run.id)
+        saved_run.update(status="failed", ended_at=case.now, error_json=expected_error)
+        operation = case.service.finalise_expired_attempt_with_running_step
     allow_block_write(case)
 
     def verify_staged():
-        # Both the guard and history must exist before the first explicit
+        # All required guard and history changes must exist before the first explicit
         # flush. Neither the attempt nor the guard is committed independently.
         assert case.ticket.execution_block == expected_block
         assert snapshot(case.attempts) == expected_attempts
-        assert snapshot(case.runs) == before_runs
+        assert snapshot(case.runs) == expected_runs
         assert vars(case.state) == before_state
 
     case.session.flush.side_effect = verify_staged
-    result = boundary_operation(case)(**finalisation_arguments(case, attempt))
+    result = operation(**finalisation_arguments(case, attempt))
     assert result == FinalisedJobAttempt(attempt.id, attempt.job_id, "failed", case.now)
     verify_staged()
     case.session.flush.assert_called_once_with()
@@ -934,7 +939,7 @@ def test_recover_expired_attempt_without_running_step(clean_case, phase, index, 
     attempt = prepare_running(case, remaining=remaining, phase=phase)
     if index:
         case.state.data["outputs"]["existing_output"] = str(uuid4())
-    finalise_boundary_and_verify(case, attempt, index)
+    finalise_blocked_and_verify(case, attempt, index)
     assert job(case)["status"] == "running"
     assert job(case)["steps"][index]["status"] == "idle"
     # The next Step's pinned retry/reconcile policy is not an authorisation
@@ -952,7 +957,7 @@ def test_recover_boundary_of_later_attempt_preserves_completed_prefix(clean_case
     current = add_attempt(case, attempt_no=2)
     route(case, "ready", 1)
     case.state.data["outputs"]["existing_output"] = str(uuid4())
-    finalise_boundary_and_verify(case, current, 1)
+    finalise_blocked_and_verify(case, current, 1)
     assert job(case)["steps"][0]["step_run_id"] == str(run.id)
 
 
@@ -960,7 +965,7 @@ def test_recover_boundary_does_not_advance_to_successor(clean_case):
     case = clean_case
     attempt = prepare_running(case, phase="between_steps")
     successor = add_successor(case)
-    finalise_boundary_and_verify(case, attempt, 1)
+    finalise_blocked_and_verify(case, attempt, 1)
     assert case.state.data["jobs"][1]["id"] == str(successor)
     assert case.state.data["jobs"][1]["status"] == "idle"
 
@@ -968,7 +973,7 @@ def test_recover_boundary_does_not_advance_to_successor(clean_case):
 def test_recovered_boundary_is_blocked_and_cannot_be_recovered_twice(clean_case):
     case = clean_case
     attempt = prepare_running(case)
-    finalise_boundary_and_verify(case, attempt, 0)
+    finalise_blocked_and_verify(case, attempt, 0)
     case.block_read.one_or_none.return_value = (case.ticket, True)
     reset_inspection(case)
     finding = assess(case, "execution_blocked")
@@ -1130,6 +1135,282 @@ def test_boundary_repository_requires_completed_history(clean_case, status):
             attempt, ticket_id=case.ticket_id, runs=tuple(case.runs), ended_at=case.now, block=block,
         )
     assert snapshot(case.attempts) == original
+    assert case.ticket.execution_block is None
+    case.session.execute.assert_not_called()
+    assert_no_writes(case)
+
+
+# Expired attempt with a running Step. Preserve selected logical progress;
+# only the original unfinished history and its block change in this transaction.
+
+
+def running_operation(case):
+    return case.service.finalise_expired_attempt_with_running_step
+
+
+def reject_running(case, args, error_type, message):
+    reject_finalisation(case, args, error_type, message, operation=running_operation(case))
+
+
+def configure_recovery(case, index, policy):
+    definition = case.workflow.model_dump(mode="json", exclude_none=True)
+    if policy == "legacy":
+        definition["schema_version"] = 2
+        for step in definition["steps"]:
+            step.pop("recovery", None)
+    elif policy == "default":
+        definition["steps"][index].pop("recovery", None)
+    else:
+        definition["steps"][index]["recovery"] = {"policy": policy}
+        if policy == "retry":
+            definition["steps"][index]["recovery"].update(max_retries=2, retry_delay_seconds=15)
+    case.workflow = WorkflowDefinition.model_validate(definition)
+    case.definitions.all.return_value = [(case.workflow_id, definition)]
+
+
+@pytest.mark.parametrize("phase,index", [("during_step", 0), ("during_second_step", 1)])
+@pytest.mark.parametrize("policy,block_policy", [("manual", "manual"), ("retry", "manual"), ("reconcile", "reconcile")])
+@pytest.mark.parametrize("remaining", [-1, 0], ids=["expired", "exact_expiry"])
+def test_recover_expired_attempt_with_running_step(clean_case, phase, index, policy, block_policy, remaining):
+    case = clean_case
+    configure_recovery(case, index, policy)
+    attempt = prepare_running(case, remaining=remaining, phase=phase)
+    source = case.runs[-1]
+    if index:
+        case.state.data["outputs"]["existing_output"] = str(uuid4())
+    finalise_blocked_and_verify(case, attempt, index, source_run=source, policy=block_policy)
+    assert job(case)["status"] == "running"
+    assert job(case)["steps"][index]["status"] == "running"
+    assert job(case)["steps"][index]["step_run_id"] == str(source.id)
+    assert job(case)["steps"][index]["outcome"] is None
+    assert attempt.error_json == source.error_json
+    assert attempt.error_json is not source.error_json
+    assert case.ticket.execution_block["error"] is not source.error_json
+    assert case.route.call_count == 1
+    # Pinned Workflow and retry budget configuration are not rewritten.
+    assert case.workflow == WorkflowDefinition.model_validate(case.definitions.all.return_value[0][1])
+
+
+@pytest.mark.parametrize("policy", ["legacy", "default"])
+def test_recover_running_step_without_explicit_policy(clean_case, policy):
+    configure_recovery(clean_case, 0, policy)
+    attempt = prepare_running(clean_case, phase="during_step")
+    finalise_blocked_and_verify(clean_case, attempt, 0, source_run=clean_case.runs[-1])
+    assert clean_case.ticket.execution_block["policy"] == "manual"
+
+
+def test_recover_later_running_attempt_preserves_completed_prefix(clean_case):
+    case = clean_case
+    job(case)["status"] = "running"
+    prior = add_attempt(case, status="failed", attempt_no=1)
+    completed = add_run(case, prior, status="completed", outcome="valid")
+    current = add_attempt(case, attempt_no=2)
+    source = add_run(case, current, index=1)
+    route(case, "recovery_required", 1)
+    case.state.data["outputs"]["existing_output"] = str(uuid4())
+    finalise_blocked_and_verify(case, current, 1, source_run=source, policy="reconcile")
+    assert job(case)["steps"][0]["step_run_id"] == str(completed.id)
+    assert completed.status == "completed"
+
+
+def test_recover_running_step_preserves_idle_successor(clean_case):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    successor = add_successor(case)
+    finalise_blocked_and_verify(case, attempt, 1, source_run=case.runs[-1], policy="reconcile")
+    assert case.state.data["jobs"][1]["id"] == str(successor)
+    assert case.state.data["jobs"][1]["status"] == "idle"
+
+
+def test_recovered_running_step_is_blocked_and_cannot_be_closed_twice(clean_case):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    source = case.runs[-1]
+    finalise_blocked_and_verify(case, attempt, 1, source_run=source, policy="reconcile")
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    reset_inspection(case)
+    finding = assess(case, "execution_blocked")
+    assert finding.block.source_step_run_id == source.id
+    assert finding.block.policy == "reconcile"
+    reset_inspection(case)
+    reject_running(case, finalisation_arguments(case, attempt), ValueError, "execution_blocked")
+
+
+@pytest.mark.parametrize("phase", ["before_step", "between_steps"])
+def test_running_step_recovery_cannot_handle_step_boundary(clean_case, phase):
+    attempt = prepare_running(clean_case, phase=phase)
+    reject_running(clean_case, finalisation_arguments(clean_case, attempt), ValueError,
+                   "expired_attempt_without_running_step")
+
+
+@pytest.mark.parametrize("status", ["completed", "declined", "waiting", "failed"])
+def test_running_step_recovery_cannot_handle_saved_stopping_point(clean_case, status):
+    attempt, _ = prepare_stopping(clean_case, status)
+    reject_running(clean_case, finalisation_arguments(clean_case, attempt), ValueError,
+                   "expired_attempt_pending_finalisation")
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("renewed", "active_lease"), ("wrong_attempt", "Recovery JobAttempt mismatch"),
+    ("stale_version", "State version mismatch"), ("invalid_state", "quarantine_required"),
+    ("invalid_lineage", "quarantine_required"), ("wrong_purpose", "quarantine_required"),
+    ("multiple_attempts", "quarantine_required"), ("closed_ticket", "quarantine_required"),
+    ("malformed_block", "quarantine_required"), ("existing_block", "execution_blocked"),
+])
+def test_running_step_recovery_rechecks_fresh_inspection(clean_case, problem, message):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    stale = assess(case, "expired_attempt_with_running_step")
+    reset_inspection(case)
+    args = dict(ticket_id=stale.ticket_id, job_attempt_id=stale.job_attempt_id,
+                expected_state_version=stale.state_version)
+    if problem == "renewed":
+        attempt.lease_expires_at = case.now + timedelta(seconds=60)
+    elif problem == "wrong_attempt":
+        args["job_attempt_id"] = uuid4()
+    elif problem == "stale_version":
+        case.state.version += 1
+    elif problem == "invalid_state":
+        case.state.data = {}
+    elif problem == "invalid_lineage":
+        case.runs[-1].operation_key = "unrelated"
+    elif problem == "wrong_purpose":
+        attempt.purpose = "reconciliation"
+    elif problem == "multiple_attempts":
+        add_attempt(case, attempt_no=2)
+    elif problem == "closed_ticket":
+        case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    else:
+        case.ticket.execution_block = {} if problem == "malformed_block" else ExecutionBlock(
+            error=ErrorData(code="invalid_state", message="Existing guard."), created_at=case.now,
+        ).model_dump(mode="json")
+        case.block_read.one_or_none.return_value = (case.ticket, True)
+    reject_running(case, args, ValueError, message)
+
+
+@pytest.mark.parametrize("problem", ["attempt_in_future", "source_before_attempt", "source_in_future",
+                                     "run_end_before_start", "run_end_in_future"])
+def test_running_step_recovery_rejects_inconsistent_times_before_staging(clean_case, problem):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    prior, source = case.runs
+    if problem == "attempt_in_future":
+        attempt.started_at = case.now + timedelta(seconds=1)
+    elif problem == "source_before_attempt":
+        source.started_at = attempt.started_at - timedelta(seconds=1)
+    elif problem == "source_in_future":
+        source.started_at = case.now + timedelta(seconds=1)
+    elif problem == "run_end_before_start":
+        prior.ended_at = prior.started_at - timedelta(seconds=1)
+    else:
+        prior.ended_at = case.now + timedelta(seconds=1)
+    reject_running(case, finalisation_arguments(case, attempt), ValueError, "end time conflicts with execution history")
+    assert case.session.execute.call_count == 3
+
+
+@pytest.mark.parametrize("problem", ["conflict", "missing_ticket", "database_error"])
+def test_running_step_block_staging_failure_does_not_close_history(clean_case, problem):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    block_result = Mock()
+    if problem == "conflict":
+        block_result.one_or_none.return_value = (case.ticket, True)
+        error_type, message = ValueError, "Ticket already has an execution block"
+    elif problem == "missing_ticket":
+        block_result.one_or_none.return_value = None
+        error_type, message = LookupError, "Ticket not found"
+    else:
+        block_result = OperationalError("SELECT", {}, RuntimeError("block read failure"))
+        error_type, message = OperationalError, "block read failure"
+    case.session.execute.side_effect = [case.block_read, case.plan, case.definitions, block_result]
+    reject_running(case, finalisation_arguments(case, attempt), error_type, message)
+
+
+def test_running_step_flush_failure_requires_rollback_of_all_three_writes(clean_case):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    source = case.runs[-1]
+    before_state, before_prefix = deepcopy(vars(case.state)), snapshot(case.runs[:-1])
+    allow_block_write(case)
+
+    def fail_flush():
+        assert attempt.status == source.status == "failed"
+        assert attempt.ended_at == source.ended_at == case.now
+        assert case.ticket.execution_block["source_step_run_id"] == str(source.id)
+        raise RuntimeError("injected atomic flush failure")
+
+    case.session.flush.side_effect = fail_flush
+    with pytest.raises(RuntimeError, match="injected atomic flush failure"):
+        running_operation(case)(**finalisation_arguments(case, attempt))
+    assert vars(case.state) == before_state
+    assert snapshot(case.runs[:-1]) == before_prefix
+    # Actual rollback is caller-owned; mocked Session cannot implement it.
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("job_id", "Invalid execution block"), ("missing_key", "Invalid execution block"),
+    ("wrong_key", "does not match the unfinished StepRun"),
+    ("missing_source", "Invalid execution block"),
+    ("wrong_source", "exactly one matching unfinished StepRun"),
+    ("wrong_policy", "Invalid execution block"), ("created_at", "Invalid execution block"),
+    ("error", "lease_expired diagnostics"),
+    ("wrong_operation", "does not match the unfinished StepRun"),
+    ("wrong_owner", "exactly one matching unfinished StepRun"),
+    ("ended_source", "Source StepRun is not an unfinished execution"),
+    ("running_with_end", "Source StepRun is not an unfinished execution"),
+    ("running_with_outcome", "Source StepRun is not an unfinished execution"),
+    ("running_with_error", "Source StepRun is not an unfinished execution"),
+    ("other_running", "unfinished StepRun history"),
+    ("other_failed", "completed StepRun history"),
+    ("duplicate_source", "exactly one matching unfinished StepRun"),
+    ("no_history", "exactly one matching unfinished StepRun"),
+])
+def test_running_step_repository_rejects_invalid_block_or_history(clean_case, problem, message):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_second_step")
+    prior, source = case.runs
+    block = ExecutionBlock(job_id=case.job_id, step_key=source.step_key,
+                           source_step_run_id=source.id, policy="reconcile", created_at=case.now,
+                           error=ErrorData(code="lease_expired", message="Expired."))
+    changes = {
+        "job_id": {"job_id": uuid4()}, "missing_key": {"step_key": None},
+        "wrong_key": {"step_key": prior.step_key}, "missing_source": {"source_step_run_id": None},
+        "wrong_source": {"source_step_run_id": uuid4()}, "wrong_policy": {"policy": "retry"},
+        "created_at": {"created_at": case.now - timedelta(seconds=1)},
+        "error": {"error": ErrorData(code="handler_error", message="Wrong diagnostic.")},
+    }
+    if problem in changes:
+        block = block.model_copy(update=changes[problem])
+    elif problem == "wrong_operation":
+        source.operation_key = "unrelated"
+    elif problem == "wrong_owner":
+        source.job_attempt_id = uuid4()
+    elif problem == "ended_source":
+        source.status, source.ended_at = "completed", case.now
+    elif problem == "running_with_end":
+        source.ended_at = case.now
+    elif problem == "running_with_outcome":
+        source.outcome = "valid"
+    elif problem == "running_with_error":
+        source.error_json = {"code": "handler_error", "message": "Unexpected."}
+    elif problem == "other_running":
+        prior.status, prior.ended_at = "running", None
+    elif problem == "other_failed":
+        prior.status = "failed"
+    elif problem == "duplicate_source":
+        case.runs.append(source)
+    else:
+        case.runs.clear()
+    before_attempts, before_runs = snapshot(case.attempts), snapshot(case.runs)
+    with pytest.raises(ValueError, match=message):
+        RecoveryRepository(case.session).stage_expired_attempt_with_running_step(
+            attempt, ticket_id=case.ticket_id, runs=tuple(case.runs), ended_at=case.now, block=block,
+        )
+    assert snapshot(case.attempts) == before_attempts
+    assert snapshot(case.runs) == before_runs
     assert case.ticket.execution_block is None
     case.session.execute.assert_not_called()
     assert_no_writes(case)

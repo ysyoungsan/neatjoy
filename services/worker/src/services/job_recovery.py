@@ -60,8 +60,9 @@ class JobRecoveryService:
     Pending-finalisation recovery closes only the abandoned Attempt after
     its logical Job has reached a saved stopping point. At a Step boundary,
     close the abandoned Attempt and establish a manual block atomically.
-    Neither path can retry, reset a Step, clear a block or recover a
-    reconciliation attempt. Recovery during an unfinished Step is separate.
+    For an unfinished Step, close its expired execution records and establish
+    a manual/reconcile block atomically. None of these paths can retry, reset
+    a Step, clear a block or recover a reconciliation attempt.
     An existing block takes precedence, including a malformed one. Full
     output/effect verification and historical auditing are later recovery
     stages. Database/connection errors propagate, not quarantine.
@@ -127,6 +128,28 @@ class JobRecoveryService:
             disposition="expired_attempt_without_running_step",
         )
 
+    def finalise_expired_attempt_with_running_step(
+        self,
+        *,
+        ticket_id: UUID,
+        job_attempt_id: UUID,
+        expected_state_version: int,
+    ) -> FinalisedJobAttempt:
+        """Close an expired Attempt and its selected unfinished StepRun.
+
+        Keep the logical Job/Step running and preserve the source StepRun ID.
+        A failed execution is not evidence of absent business effects. Use
+        the pinned recovery policy to choose the block's resolution route:
+        reconcile stays reconcile; manual and retry are held for manual
+        resolution until durable retry accounting and authorisation exist.
+        The caller must commit or roll back all three writes together.
+        """
+        return self._finalise_expired_attempt(
+            ticket_id=ticket_id, job_attempt_id=job_attempt_id,
+            expected_state_version=expected_state_version,
+            disposition="expired_attempt_with_running_step",
+        )
+
     def _finalise_expired_attempt(
         self,
         *,
@@ -156,19 +179,34 @@ class JobRecoveryService:
         attempt, now = inspection.attempt, inspection.now
         if attempt is None or now is None or finding.error is None:
             raise RuntimeError("Incomplete locked recovery inspection")
+        if disposition == "expired_attempt_pending_finalisation":
+            return self._repository.stage_expired_attempt_finalisation(
+                attempt, runs=inspection.runs, ended_at=now, error=finding.error,
+            )
+
+        if finding.job_id is None or finding.step_key is None:
+            raise RuntimeError("Incomplete locked recovery inspection")
         if disposition == "expired_attempt_without_running_step":
-            if finding.job_id is None or finding.step_key is None or finding.source_step_run_id is not None:
+            if finding.source_step_run_id is not None:
                 raise RuntimeError("Incomplete locked Step-boundary inspection")
-            block = ExecutionBlock(
-                job_id=finding.job_id, step_key=finding.step_key,
-                error=finding.error, policy="manual", created_at=now,
-            )
-            return self._repository.stage_expired_attempt_without_running_step(
-                attempt, ticket_id=ticket_id, runs=inspection.runs,
-                ended_at=now, block=block,
-            )
-        return self._repository.stage_expired_attempt_finalisation(
-            attempt, runs=inspection.runs, ended_at=now, error=finding.error,
+            policy = "manual"
+            stage = self._repository.stage_expired_attempt_without_running_step
+        elif disposition == "expired_attempt_with_running_step":
+            if finding.source_step_run_id is None or finding.recovery_config is None:
+                raise RuntimeError("Incomplete locked running-Step inspection")
+            policy = "reconcile" if finding.recovery_config.policy == "reconcile" else "manual"
+            stage = self._repository.stage_expired_attempt_with_running_step
+        else:
+            raise RuntimeError("Unsupported recovery finalisation disposition")
+
+        block = ExecutionBlock(
+            job_id=finding.job_id, step_key=finding.step_key,
+            source_step_run_id=finding.source_step_run_id,
+            error=finding.error, policy=policy, created_at=now,
+        )
+        return stage(
+            attempt, ticket_id=ticket_id, runs=inspection.runs,
+            ended_at=now, block=block,
         )
 
     def _inspect(self, ticket_id: UUID) -> _RecoveryInspection:
