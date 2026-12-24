@@ -16,12 +16,15 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryRepository
+from backend_core.repositories.recovery_action import RecoveryActionRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.recovery import RecoveryActionKind
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.statuses import ExecutionPurpose, ExecutionStatus
-from backend_core.schemas.workflow import WorkflowDefinition
-from schemas import RecoveryAssessment, RecoveryDisposition
+from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
+from config import RecoveryBudgetConfig
+from schemas import RecoveryAssessment, RecoveryBudgetAssessment, RecoveryDisposition
 
 if TYPE_CHECKING:
     from flows.job_flow import RoutingDecision
@@ -72,15 +75,115 @@ class JobRecoveryService:
         self,
         session: Session,
         determine_eligible_step: Callable[[WorkflowDefinition, JobProgress], RoutingDecision],
+        *,
+        budget_config: RecoveryBudgetConfig | None = None,
     ):
+        if budget_config is not None and not isinstance(budget_config, RecoveryBudgetConfig):
+            raise TypeError("budget_config must be RecoveryBudgetConfig")
+        self._budget_config = budget_config if budget_config is not None else RecoveryBudgetConfig()
         self._session = session
         self._blocks = ExecutionBlockRepository(session)
         self._repository = RecoveryRepository(session)
+        self._actions = RecoveryActionRepository(session)
         self._determine_eligible_step = determine_eligible_step
 
     def assess(self, ticket_id: UUID) -> RecoveryAssessment:
         """Read-only classification; the caller owns the transaction."""
         return self._inspect(ticket_id).assessment
+
+    def assess_recovery_budget(
+        self,
+        *,
+        ticket_id: UUID,
+        job_id: UUID,
+        kind: RecoveryActionKind,
+        step_key: str | None = None,
+    ) -> RecoveryBudgetAssessment:
+        """Inspect numerical budget capacity in the caller's transaction.
+
+        Lock Ticket first and obtain the pinned definition from persistence,
+        never from a caller-supplied configuration. Claim retries are Job-wide;
+        Step retries and reconciliation require an existing pinned Step.
+        A manual or reconciliation hold does not become executable merely
+        because this method reports capacity. This is a budget observation,
+        not a full recovery assessment, eligibility decision or claim.
+
+        Use a clean Session and roll back on error. For an authorisation
+        decision, keep the Ticket lock through the later mutation/commit and
+        recheck all other recovery preconditions in that same transaction.
+        A finding from an earlier transaction is never sufficient authority.
+        No schedule, block or execution history is written by this method.
+        """
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        if not isinstance(ticket_id, UUID) or not isinstance(job_id, UUID):
+            raise TypeError("ticket_id and job_id must be UUIDs")
+        if kind not in get_args(RecoveryActionKind):
+            raise ValueError("Invalid RecoveryAction kind")
+        if kind == "claim_retry":
+            if step_key is not None:
+                raise ValueError("Claim retry budget is Job-wide; omit step_key")
+        elif not isinstance(step_key, str) or not 1 <= len(step_key) <= 100:
+            raise ValueError("Step recovery budget requires a valid step_key")
+        if session.new or session.dirty or session.deleted:
+            raise RuntimeError("A clean Session is required for recovery budget assessment")
+
+        with session.no_autoflush:
+            # Reuse the existing Ticket lock. Invalid non-null blocks fail
+            # closed, but valid blocks are not changed or used as authority.
+            self._blocks.get_execution_block(ticket_id, for_update=True)
+            step = None
+            if kind != "claim_retry":
+                raw = self._repository.load_job_workflow(ticket_id, job_id)
+                if raw is None:
+                    raise LookupError("Pinned Workflow not found for Ticket and Job")
+                workflow = WorkflowDefinition.model_validate(raw)
+                step = next((item for item in workflow.steps if item.key == step_key), None)
+                if step is None:
+                    raise ValueError("Step does not exist in pinned Workflow")
+            return self._assess_locked_budget(
+                ticket_id=ticket_id, job_id=job_id, kind=kind, step=step,
+            )
+
+    def _assess_locked_budget(
+        self,
+        *,
+        ticket_id: UUID,
+        job_id: UUID,
+        kind: RecoveryActionKind,
+        step: StepDefinition | None,
+    ) -> RecoveryBudgetAssessment:
+        """Reuse with a freshly verified pinned Step under the Ticket lock.
+
+        Scheduling and authorisation coordinators can use their already
+        validated StepDefinition here; do not re-read the Workflow or pass
+        an untrusted Step. The caller must have flushed prior action writes.
+        """
+        settings = self._budget_config
+        if kind == "claim_retry" and step is None:
+            limit, delay = settings.claim_max_retries, settings.claim_retry_delay_seconds
+        elif kind == "step_retry" and step is not None:
+            config = step.get_recovery_config()
+            limit, delay = config.max_retries, config.retry_delay_seconds
+        elif kind == "reconciliation" and step is not None:
+            # Independent numerical budget; the pinned policy and evidence
+            # determine whether reconciliation (or a later retry) is legal.
+            limit = settings.reconciliation_max_attempts
+            delay = settings.reconciliation_delay_seconds
+        else:
+            raise ValueError("Recovery budget kind and Step scope do not match")
+
+        step_key = step.key if step is not None else None
+        authorised = self._actions.count_authorised_actions(
+            ticket_id=ticket_id, job_id=job_id, kind=kind, step_key=step_key,
+        )
+        if type(authorised) is not int or authorised < 0:
+            raise RuntimeError("Invalid authorised recovery action count")
+        return RecoveryBudgetAssessment(
+            ticket_id=ticket_id, job_id=job_id, kind=kind, step_key=step_key,
+            max_actions=limit, authorised_actions=authorised, delay_seconds=delay,
+        )
 
     def finalise_pending_attempt(
         self,

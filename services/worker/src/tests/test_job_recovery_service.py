@@ -20,12 +20,13 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryRepository
+from config import RecoveryBudgetConfig
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import WorkflowDefinition
-from schemas import RecoveryAssessment
+from schemas import RecoveryAssessment, RecoveryBudgetAssessment
 from services.job_recovery import JobRecoveryService
 
 
@@ -1448,3 +1449,289 @@ def test_recovery_allocates_new_identity_without_changing_policy(clean_case, pha
     assert block.policy == "manual"
     assert block.created_at == case.now
     case.session.flush.assert_called_once_with()
+
+
+# Recovery budget assessment is read-only. Exercise the real repository
+# count query with mocked database results, separate from finalisation.
+
+
+def budget_arguments(case, kind, step_key=None):
+    return dict(ticket_id=case.ticket_id, job_id=case.job_id, kind=kind, step_key=step_key)
+
+
+def budget_reads(case, kind, used, *, definition=None):
+    case.session.execute.side_effect = [case.block_read]
+    if kind == "claim_retry":
+        case.session.scalar.side_effect = [used]
+    else:
+        if definition is None:
+            definition = case.workflow.model_dump(mode="json")
+        case.session.scalar.side_effect = [definition, used]
+
+
+def assert_budget_reads(case, kind, step_key):
+    # Ticket row lock must precede all scoped reads, with no implicit flush.
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("execute", "scalar", "scalars")]
+    expected = ["execute", "scalar"] if kind == "claim_retry" else ["execute", "scalar", "scalar"]
+    assert [method for method, _ in reads] == expected
+    assert "FOR UPDATE" in sql(reads[0][1])
+    assert "NEATJOY.TICKETS" in sql(reads[0][1])
+    assert set(reads[0][1].compile(dialect=postgresql.dialect()).params.values()) == {case.ticket_id}
+    if kind != "claim_retry":
+        query = reads[1][1]
+        assert "NEATJOY.WORKFLOWS.DEFINITION" in sql(query)
+        assert "NEATJOY.JOBS.WORKFLOW_ID = NEATJOY.WORKFLOWS.ID" in sql(query)
+        assert "NEATJOY.JOBS.TICKET_ID =" in sql(query)
+        assert "NEATJOY.JOBS.ID =" in sql(query)
+        assert set(query.compile(dialect=postgresql.dialect()).params.values()) == {case.ticket_id, case.job_id}
+    count = reads[-1][1]
+    count_sql = sql(count)
+    assert "COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" in count_sql
+    assert "LEFT OUTER JOIN NEATJOY.RECOVERY_ACTIONS" in count_sql
+    assert "NEATJOY.RECOVERY_ACTIONS.AUTHORISED_AT IS NOT NULL" in count_sql
+    assert "NEATJOY.RECOVERY_ACTIONS.KIND =" in count_sql
+    assert "NEATJOY.JOBS.TICKET_ID =" in count_sql and "NEATJOY.JOBS.ID =" in count_sql
+    assert ("NEATJOY.RECOVERY_ACTIONS.STEP_KEY =" in count_sql) == (step_key is not None)
+    expected_params = {case.ticket_id, case.job_id, kind}
+    if step_key is not None:
+        expected_params.add(step_key)
+    assert set(count.compile(dialect=postgresql.dialect()).params.values()) == expected_params
+    assert "NEATJOY.STATES" not in " ".join(sql(q) for _, q in reads)
+    assert "NEATJOY.JOB_ATTEMPTS" not in count_sql and "NEATJOY.STEP_RUNS" not in count_sql
+    assert_no_writes(case)
+    case.route.assert_not_called()
+
+
+@pytest.mark.parametrize("kind,index,limit,delay", [
+    ("claim_retry", None, 3, 15), ("step_retry", 0, 2, 15),
+    ("reconciliation", 1, 3, 30),
+])
+@pytest.mark.parametrize("used", [0, 1, 2, 3, 5])
+def test_recovery_budget_capacity(clean_case, kind, index, limit, delay, used):
+    case = clean_case
+    key = case.workflow.steps[index].key if index is not None else None
+    before = deepcopy(vars(case.state))
+    budget_reads(case, kind, used)
+    budget = case.service.assess_recovery_budget(**budget_arguments(case, kind, key))
+    assert budget == RecoveryBudgetAssessment(case.ticket_id, case.job_id, kind, key, limit, used, delay)
+    assert budget.remaining_actions == max(0, limit - used)
+    assert budget.exhausted is (used >= limit)
+    assert vars(case.state) == before
+    assert case.ticket.execution_block is None
+    assert_budget_reads(case, kind, key)
+
+
+@pytest.mark.parametrize("kind,key,limit,delay", [
+    ("claim_retry", None, 5, 12), ("reconciliation", "generate_quote", 2, 8),
+    ("step_retry", "validate_request", 2, 15),
+])
+def test_recovery_budget_config_override(clean_case, kind, key, limit, delay):
+    case = clean_case
+    config = RecoveryBudgetConfig(claim_max_retries=5, claim_retry_delay_seconds=12,
+                                  reconciliation_max_attempts=2, reconciliation_delay_seconds=8)
+    case.service = JobRecoveryService(case.session, case.route, budget_config=config)
+    budget_reads(case, kind, 1)
+    result = case.service.assess_recovery_budget(**budget_arguments(case, kind, key))
+    assert (result.max_actions, result.delay_seconds, result.remaining_actions) == (limit, delay, limit - 1)
+    assert_budget_reads(case, kind, key)
+
+
+@pytest.mark.parametrize("kind,key", [("claim_retry", None), ("reconciliation", "generate_quote")])
+def test_zero_worker_budget_disables_automatic_recovery_capacity(clean_case, kind, key):
+    case = clean_case
+    case.service = JobRecoveryService(case.session, case.route, budget_config=RecoveryBudgetConfig(
+        claim_max_retries=0, reconciliation_max_attempts=0,
+    ))
+    budget_reads(case, kind, 0)
+    budget = case.service.assess_recovery_budget(**budget_arguments(case, kind, key))
+    assert budget.exhausted and budget.remaining_actions == 0
+    assert_budget_reads(case, kind, key)
+
+
+@pytest.mark.parametrize("policy", ["legacy", "default", "manual", "reconcile"])
+def test_step_retry_with_no_pinned_retry_capacity(clean_case, policy):
+    case = clean_case
+    configure_recovery(case, 0, policy)
+    budget_reads(case, "step_retry", 0)
+    key = case.workflow.steps[0].key
+    result = case.service.assess_recovery_budget(**budget_arguments(case, "step_retry", key))
+    assert result.max_actions == result.delay_seconds == result.remaining_actions == 0
+    assert result.exhausted
+    assert_budget_reads(case, "step_retry", key)
+
+
+def test_reconcile_policy_can_have_independent_execution_retry_budget(clean_case):
+    case = clean_case
+    definition = case.workflow.model_dump(mode="json")
+    definition["steps"][1]["recovery"] = {"policy": "reconcile", "max_retries": 4, "retry_delay_seconds": 45}
+    key = case.workflow.steps[1].key
+    budget_reads(case, "step_retry", 2, definition=definition)
+    budget = case.service.assess_recovery_budget(**budget_arguments(case, "step_retry", key))
+    assert (budget.max_actions, budget.delay_seconds, budget.remaining_actions) == (4, 45, 2)
+    # This is capacity only, not authority to replay after reconciliation.
+    assert_budget_reads(case, "step_retry", key)
+
+
+@pytest.mark.parametrize("policy", ["manual", "retry", "reconcile"])
+def test_numeric_reconciliation_budget_is_not_a_policy_decision(clean_case, policy):
+    case = clean_case
+    configure_recovery(case, 0, policy)
+    budget_reads(case, "reconciliation", 0)
+    key = case.workflow.steps[0].key
+    result = case.service.assess_recovery_budget(**budget_arguments(case, "reconciliation", key))
+    assert result.remaining_actions == 3  # separate budget, not a permission flag
+    assert_budget_reads(case, "reconciliation", key)
+
+
+@pytest.mark.parametrize("policy", ["manual", "retry", "reconcile", "legacy"])
+def test_budget_read_does_not_change_existing_block_or_execution(clean_case, policy):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_step")
+    run = case.runs[0]
+    block = ExecutionBlock(id=None if policy == "legacy" else uuid4(),
+                           job_id=case.job_id, step_key=run.step_key,
+                           source_step_run_id=run.id,
+                           policy="manual" if policy == "legacy" else policy,
+                           error=ErrorData(code="lease_expired", message="Expired."), created_at=case.now)
+    payload = block.model_dump(mode="json")
+    if policy == "legacy":
+        del payload["id"]
+    case.ticket.execution_block = deepcopy(payload)
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    before_state, before_attempts, before_runs = deepcopy(vars(case.state)), snapshot(case.attempts), snapshot(case.runs)
+    budget_reads(case, "step_retry", 0)
+    result = case.service.assess_recovery_budget(**budget_arguments(case, "step_retry", run.step_key))
+    assert result.remaining_actions == 2
+    assert case.ticket.execution_block == payload
+    assert vars(case.state) == before_state
+    assert snapshot(case.attempts) == before_attempts and snapshot(case.runs) == before_runs
+    assert_budget_reads(case, "step_retry", run.step_key)
+
+
+def test_budget_rechecks_consumption_without_caching(clean_case):
+    case = clean_case
+    key = case.workflow.steps[0].key
+    args = budget_arguments(case, "step_retry", key)
+    budget_reads(case, "step_retry", 1)
+    earlier = case.service.assess_recovery_budget(**args)
+    case.session.reset_mock()
+    budget_reads(case, "step_retry", 2)
+    latest = case.service.assess_recovery_budget(**args)
+    assert earlier.remaining_actions == 1 and latest.exhausted
+    assert_budget_reads(case, "step_retry", key)
+
+
+@pytest.mark.parametrize("field,value", [("ticket_id", "invalid"), ("job_id", None)])
+def test_budget_requires_uuid_scope(clean_case, field, value):
+    args = budget_arguments(clean_case, "claim_retry")
+    args[field] = value
+    with pytest.raises(TypeError, match="must be UUIDs"):
+        clean_case.service.assess_recovery_budget(**args)
+    clean_case.session.execute.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+@pytest.mark.parametrize("kind,key", [("unknown", None), (None, None), ("claim_retry", "validate_request"),
+                                       ("step_retry", None), ("reconciliation", None), ("step_retry", 1),
+                                       ("reconciliation", ""), ("step_retry", "a" * 101)])
+def test_budget_rejects_invalid_kind_or_scope(clean_case, kind, key):
+    with pytest.raises(ValueError):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, kind, key))
+    clean_case.session.execute.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+def test_budget_requires_active_transaction(clean_case):
+    clean_case.session.in_transaction.return_value = False
+    with pytest.raises(RuntimeError, match="active transaction"):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "claim_retry"))
+    clean_case.session.execute.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+@pytest.mark.parametrize("pending", ["new", "dirty", "deleted"])
+def test_budget_requires_clean_session(clean_case, pending):
+    setattr(clean_case.session, pending, {object()})
+    with pytest.raises(RuntimeError, match="clean Session"):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "claim_retry"))
+    clean_case.session.execute.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+def test_budget_rejects_unknown_ticket(clean_case):
+    clean_case.block_read.one_or_none.return_value = None
+    budget_reads(clean_case, "claim_retry", 0)
+    with pytest.raises(LookupError, match="Ticket not found"):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "claim_retry"))
+    clean_case.session.scalar.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+@pytest.mark.parametrize("kind,key", [("claim_retry", None), ("step_retry", "validate_request"),
+                                       ("reconciliation", "generate_quote")])
+def test_budget_rejects_missing_or_cross_ticket_job(clean_case, kind, key):
+    case = clean_case
+    case.session.execute.side_effect = [case.block_read]
+    case.session.scalar.side_effect = [None]
+    with pytest.raises(LookupError, match="Job"):
+        case.service.assess_recovery_budget(**budget_arguments(case, kind, key))
+    case.session.scalar.assert_called_once()
+    assert_no_writes(case)
+
+
+@pytest.mark.parametrize("kind", ["step_retry", "reconciliation"])
+def test_budget_rejects_nonexistent_step(clean_case, kind):
+    budget_reads(clean_case, kind, 0)
+    with pytest.raises(ValueError, match="Step does not exist"):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, kind, "missing_step"))
+    clean_case.session.scalar.assert_called_once()
+    assert_no_writes(clean_case)
+
+
+def test_budget_rejects_invalid_pinned_definition(clean_case):
+    budget_reads(clean_case, "step_retry", 0, definition={"schema_version": 999, "steps": []})
+    with pytest.raises(ValueError):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "step_retry", "validate_request"))
+    clean_case.session.scalar.assert_called_once()
+    assert_no_writes(clean_case)
+
+
+def test_budget_rejects_malformed_block_without_counting(clean_case):
+    clean_case.ticket.execution_block = {}
+    clean_case.block_read.one_or_none.return_value = (clean_case.ticket, True)
+    budget_reads(clean_case, "claim_retry", 0)
+    with pytest.raises(ValueError):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "claim_retry"))
+    clean_case.session.scalar.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+@pytest.mark.parametrize("used", [-1, True, 1.5])
+def test_invalid_count_fails_closed(clean_case, used):
+    budget_reads(clean_case, "claim_retry", used)
+    with pytest.raises(RuntimeError, match="Invalid authorised recovery action count"):
+        clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "claim_retry"))
+    assert_no_writes(clean_case)
+
+
+@pytest.mark.parametrize("phase", ["ticket", "workflow", "count"])
+def test_budget_database_error_propagates(clean_case, phase):
+    case = clean_case
+    error = OperationalError("SELECT", {}, RuntimeError("database unavailable"))
+    if phase == "ticket":
+        case.session.execute.side_effect = error
+    elif phase == "workflow":
+        case.session.execute.side_effect = [case.block_read]
+        case.session.scalar.side_effect = [error]
+    else:
+        budget_reads(case, "step_retry", error)
+    with pytest.raises(OperationalError):
+        case.service.assess_recovery_budget(**budget_arguments(case, "step_retry", "validate_request"))
+    assert_no_writes(case)
+
+
+def test_service_rejects_invalid_budget_config(clean_case):
+    with pytest.raises(TypeError, match="budget_config must be RecoveryBudgetConfig"):
+        JobRecoveryService(clean_case.session, clean_case.route, budget_config={})
+    assert_no_writes(clean_case)

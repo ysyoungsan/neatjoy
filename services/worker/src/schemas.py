@@ -7,7 +7,7 @@ from pydantic import Field, model_validator
 
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
-from backend_core.schemas.recovery import RecoveryConfig
+from backend_core.schemas.recovery import RecoveryActionKind, RecoveryConfig
 from backend_core.schemas.statuses import StepResultStatus
 from backend_core.schemas.workflow import Contract
 from backend_core.schemas.state import (
@@ -104,3 +104,31 @@ class RecoveryAssessment:
     recovery_config: RecoveryConfig | None = None
     block: ExecutionBlock | None = None
     error: ErrorData | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryBudgetAssessment:
+    """Worker-only snapshot of one recovery budget, not an authorisation.
+
+    Counts include durably authorised actions, even when their execution
+    later fails. A positive remaining count proves only numerical capacity;
+    policy, block identity, ownership, due time and business-effect safety
+    must still be checked in the authorisation transaction.
+    """
+
+    ticket_id: UUID
+    job_id: UUID
+    kind: RecoveryActionKind
+    step_key: str | None  # None for the Job-wide claim retry budget.
+    max_actions: int
+    authorised_actions: int
+    delay_seconds: int
+
+    @property
+    def remaining_actions(self) -> int:
+        # Configuration may have been reduced below historical consumption.
+        return max(0, self.max_actions - self.authorised_actions)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining_actions == 0

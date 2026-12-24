@@ -46,6 +46,19 @@ class RecoveryRepository:
             select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
         ).all())
 
+    def load_job_workflow(self, ticket_id: UUID, job_id: UUID) -> dict | None:
+        """Read the immutable pinned definition for a Job in this Ticket.
+
+        The caller already holds the Ticket lock. Unlike load_plan, this
+        budget lookup needs neither State nor the other Jobs' definitions.
+        A missing or cross-Ticket Job cannot supply a recovery policy.
+        """
+        return self._session.scalar(
+            select(Workflow.definition)
+            .join(Job, Job.workflow_id == Workflow.id)
+            .where(Job.ticket_id == ticket_id, Job.id == job_id)
+        )
+
     def load_history(
         self, job_ids: set[UUID], selected_run_ids: set[UUID],
     ) -> tuple[list[JobAttempt], list[StepRun], datetime]:
