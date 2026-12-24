@@ -1,6 +1,13 @@
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
+from uuid import UUID
+
 from pydantic import Field, model_validator
 
+from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.statuses import StepResultStatus
 from backend_core.schemas.workflow import Contract
 from backend_core.schemas.state import (
@@ -67,3 +74,33 @@ class StepExecutionContext(Contract):
             for job in self.state_data.jobs
             if job.id == self.job_id
         )
+
+
+# Worker-only recovery assessment vocabulary, not persistent lifecycle status.
+RecoveryDisposition = Literal[
+    "not_initialised",
+    "recovery_not_required",
+    "active_lease",
+    "execution_blocked",
+    "expired_attempt_without_running_step",
+    "expired_attempt_with_running_step",
+    "expired_attempt_pending_finalisation",
+    "quarantine_required",
+]
+
+
+@dataclass(frozen=True)
+class RecoveryAssessment:
+    """An observation, not a claim, resolution or persisted lifecycle status."""
+
+    disposition: RecoveryDisposition
+    ticket_id: UUID
+    state_version: int | None = None
+    job_id: UUID | None = None
+    job_attempt_id: UUID | None = None
+    step_key: str | None = None
+    source_step_run_id: UUID | None = None
+    lease_expires_at: datetime | None = None
+    recovery_config: RecoveryConfig | None = None
+    block: ExecutionBlock | None = None
+    error: ErrorData | None = None
