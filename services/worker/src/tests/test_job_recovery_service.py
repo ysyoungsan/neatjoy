@@ -8,7 +8,7 @@ supply explicit routing decisions to isolate assessment from CrewAI.
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -216,11 +216,11 @@ def test_missing_ticket_is_not_quarantine(case):
     assert_no_writes(case)
 
 
-@pytest.mark.parametrize("policy", ["manual", "reconcile"])
+@pytest.mark.parametrize("policy", ["manual", "reconcile", "retry"])
 def test_existing_block_precedes_state_and_history(case, policy):
     fields = {} if policy == "manual" else dict(job_id=case.job_id,
                 step_key="validate_request", source_step_run_id=uuid4())
-    block = ExecutionBlock(policy=policy, created_at=case.now,
+    block = ExecutionBlock(id=uuid4(), policy=policy, created_at=case.now,
                            error=ErrorData(code="external_result_unknown", message="Fixture block."),
                            **fields)
     case.ticket.execution_block = block.model_dump(mode="json")
@@ -753,11 +753,11 @@ def test_recover_finalisation_does_not_abandon_unresolved_job(clean_case, phase)
     reject_finalisation(case, finalisation_arguments(case, attempt), ValueError, expected)
 
 
-@pytest.mark.parametrize("policy", ["manual", "reconcile"])
+@pytest.mark.parametrize("policy", ["manual", "reconcile", "retry"])
 def test_recover_finalisation_respects_block(clean_case, policy):
     case = clean_case
     attempt, run = prepare_stopping(case, "completed")
-    block = ExecutionBlock(policy=policy, created_at=case.now, job_id=case.job_id,
+    block = ExecutionBlock(id=uuid4(), policy=policy, created_at=case.now, job_id=case.job_id,
                            step_key=run.step_key, source_step_run_id=run.id,
                            error=ErrorData(code="external_result_unknown", message="Fixture block."))
     case.ticket.execution_block = block.model_dump(mode="json")
@@ -887,8 +887,9 @@ def finalise_blocked_and_verify(case, attempt, index, *, source_run=None, policy
     expected_runs = snapshot(case.runs)
     expected_attempts = snapshot(case.attempts)
     expected_error = {"code": "lease_expired", "message": "Execution lease has expired."}
+    block_id = uuid4()
     expected_block = ExecutionBlock(
-        job_id=attempt.job_id, step_key=case.workflow.steps[index].key,
+        id=block_id, job_id=attempt.job_id, step_key=case.workflow.steps[index].key,
         source_step_run_id=source_run.id if source_run is not None else None,
         error=ErrorData.model_validate(expected_error), policy=policy, created_at=case.now,
     ).model_dump(mode="json")
@@ -910,7 +911,9 @@ def finalise_blocked_and_verify(case, attempt, index, *, source_run=None, policy
         assert vars(case.state) == before_state
 
     case.session.flush.side_effect = verify_staged
-    result = operation(**finalisation_arguments(case, attempt))
+    with patch("services.job_recovery.uuid4", return_value=block_id) as allocate_id:
+        result = operation(**finalisation_arguments(case, attempt))
+    allocate_id.assert_called_once_with()
     assert result == FinalisedJobAttempt(attempt.id, attempt.job_id, "failed", case.now)
     verify_staged()
     case.session.flush.assert_called_once_with()
@@ -1103,7 +1106,7 @@ def test_boundary_flush_failure_propagates_and_requires_rollback(clean_case):
 def test_boundary_repository_requires_matching_manual_block(clean_case, change):
     case = clean_case
     attempt = prepare_running(case)
-    block = ExecutionBlock(job_id=case.job_id, step_key=case.workflow.steps[0].key,
+    block = ExecutionBlock(id=uuid4(), job_id=case.job_id, step_key=case.workflow.steps[0].key,
                            created_at=case.now, error=ErrorData(code="lease_expired", message="Expired."))
     invalid = {"job_id": uuid4(), "step_key": None, "source_step_run_id": uuid4(),
                "policy": "reconcile", "created_at": case.now - timedelta(seconds=1),
@@ -1127,7 +1130,7 @@ def test_boundary_repository_requires_completed_history(clean_case, status):
     run = case.runs[0]
     run.status = status
     run.ended_at = None if status == "running" else run.ended_at
-    block = ExecutionBlock(job_id=case.job_id, step_key=case.workflow.steps[1].key,
+    block = ExecutionBlock(id=uuid4(), job_id=case.job_id, step_key=case.workflow.steps[1].key,
                            created_at=case.now, error=ErrorData(code="lease_expired", message="Expired."))
     original = snapshot(case.attempts)
     with pytest.raises(ValueError, match="unfinished StepRun history|completed StepRun history"):
@@ -1372,7 +1375,7 @@ def test_running_step_repository_rejects_invalid_block_or_history(clean_case, pr
     case = clean_case
     attempt = prepare_running(case, phase="during_second_step")
     prior, source = case.runs
-    block = ExecutionBlock(job_id=case.job_id, step_key=source.step_key,
+    block = ExecutionBlock(id=uuid4(), job_id=case.job_id, step_key=source.step_key,
                            source_step_run_id=source.id, policy="reconcile", created_at=case.now,
                            error=ErrorData(code="lease_expired", message="Expired."))
     changes = {
@@ -1414,3 +1417,34 @@ def test_running_step_repository_rejects_invalid_block_or_history(clean_case, pr
     assert case.ticket.execution_block is None
     case.session.execute.assert_not_called()
     assert_no_writes(case)
+
+
+@pytest.mark.parametrize("policy", ["manual", "reconcile"])
+def test_legacy_block_is_still_a_read_only_hold(case, policy):
+    fields = {} if policy == "manual" else dict(job_id=case.job_id,
+                step_key="generate_quote", source_step_run_id=uuid4())
+    legacy = ExecutionBlock(policy=policy, created_at=case.now,
+                            error=ErrorData(code="lease_expired", message="Expired."), **fields)
+    payload = legacy.model_dump(mode="json")
+    del payload["id"]
+    case.ticket.execution_block = payload
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    with patch("services.job_recovery.uuid4") as allocate_id:
+        finding = assess(case, "execution_blocked")
+    assert finding.block == legacy and finding.block.id is None
+    allocate_id.assert_not_called()
+    assert "id" not in case.ticket.execution_block
+
+
+@pytest.mark.parametrize("phase", ["before_step", "during_step"])
+def test_recovery_allocates_new_identity_without_changing_policy(clean_case, phase):
+    case = clean_case
+    attempt = prepare_running(case, phase=phase)
+    operation = boundary_operation(case) if phase == "before_step" else running_operation(case)
+    allow_block_write(case)
+    operation(**finalisation_arguments(case, attempt))
+    block = ExecutionBlock.model_validate(case.ticket.execution_block)
+    assert block.id is not None
+    assert block.policy == "manual"
+    assert block.created_at == case.now
+    case.session.flush.assert_called_once_with()

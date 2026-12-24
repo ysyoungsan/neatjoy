@@ -68,7 +68,9 @@ class ExecutionBlockRepository:
         for_update=True in the final recovery transaction to retain the
         Ticket lock while verifying resolution and staging related changes.
         Invalid persisted JSON raises a validation error, never an unblocked
-        result. Explicit repair of corrupt data is outside this repository.
+        result. Legacy blocks retain a missing ID on read. A legacy block
+        cannot identify an automatic recovery action. Explicit repair of
+        corrupt data is outside this repository.
         """
         self._require_transaction()
         ticket, has_block = self._load_ticket(ticket_id, for_update=for_update)
@@ -84,7 +86,8 @@ class ExecutionBlockRepository:
         Reject all existing blocks, including identical or invalid ones.
         The caller must verify the authority to block the Ticket in this
         transaction and must stage any required execution history/audit in
-        the same transaction. The supplied created_at is retained.
+        the same transaction. The caller supplies a fresh block UUID and
+        created_at; both are retained.
         """
         validated = self.stage_execution_block(ticket_id, block)
         self._session.flush()
@@ -100,9 +103,13 @@ class ExecutionBlockRepository:
         history can be flushed together. Caller must commit or roll back
         the entire transition; this method grants no recovery authority.
         Stage the block before other writes (ORM queries may autoflush).
+        The caller must supply a fresh UUID for this generation; the
+        repository never assigns one implicitly or reuses a legacy block ID.
         """
         self._require_transaction()
         validated = self._validate_block(block)
+        if validated.id is None:
+            raise ValueError("New execution block requires an explicit id")
         ticket, has_block = self._load_ticket(ticket_id, for_update=True)
         if has_block:
             raise ValueError("Ticket already has an execution block")
@@ -115,10 +122,11 @@ class ExecutionBlockRepository:
     ) -> None:
         """Clear only the expected persisted block under the Ticket lock.
 
-        Compare the complete canonical JSON snapshot, including created_at.
-        Noncanonical or corrupt blocks cannot be silently cleared. Equality
-        is not proof of recovery authority or of a unique block generation:
-        the schema has no independent generation ID. The recovery caller
+        Compare the complete canonical JSON snapshot, including id and
+        created_at. Legacy blocks without an id are compared in their old
+        JSON shape; they remain suitable only for explicitly verified manual
+        resolution. Noncanonical or corrupt blocks cannot be silently cleared.
+        Equality is not proof of recovery authority. The recovery caller
         MUST verify the current block, ownership, evidence, and applicable
         resolution under the same Ticket lock/transaction before clearing.
         Never use a previously assessed snapshot alone to authorise clearing.
@@ -130,6 +138,13 @@ class ExecutionBlockRepository:
         ticket, has_block = self._load_ticket(ticket_id, for_update=True)
         if not has_block:
             raise ValueError("Ticket has no execution block")
+        # A pre-identity block was persisted with every old field but no id.
+        # Allow only that exact legacy shape (or an explicit null id), not a
+        # general comparison of re-normalised persisted data. In particular,
+        # a missing ID cannot match a block with a real generation ID.
+        if (expected["id"] is None and isinstance(ticket.execution_block, dict)
+                and "id" not in ticket.execution_block):
+            expected.pop("id")
         if ticket.execution_block != expected:
             raise ValueError("Ticket execution block has changed")
 

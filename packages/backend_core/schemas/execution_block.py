@@ -15,14 +15,18 @@ class ExecutionBlock(Contract):
 
     Persist the JSON representation on Ticket.execution_block (or SQL NULL
     when unblocked). A Ticket-level quarantine needs no valid State or
-    Job/Step references. References are optional only for manual resolution;
-    reconciliation requires the source Job and StepRun identity.
+    Job/Step references. Retry requires a Job and Step; reconciliation also
+    requires a source StepRun. A claim retry has no source StepRun.
+
+    id identifies one block generation. Legacy manual/reconcile blocks may
+    lack an ID; reading them must not generate an identity or grant recovery
+    authority. New writes require an explicit, freshly allocated UUID.
 
     policy describes the required resolution route, not permission to
-    execute or the original pinned RecoveryConfig. A blocked retry policy
-    (for example, an exhausted budget) requires manual resolution. A block
-    never authorises a retry, reconciliation claim, or business effect.
-    Those decisions belong to the ownership-checked recovery service.
+    execute or the original pinned RecoveryConfig. Retry holds normal
+    execution while awaiting authorised recovery; exhausted budgets require
+    manual resolution. A block never authorises a retry, reconciliation claim,
+    or business effect. Those decisions belong to the recovery service.
 
     This validates shape only, not database existence, reference ownership,
     lease validity or evidence. Revalidate before persisting or resolving;
@@ -34,6 +38,7 @@ class ExecutionBlock(Contract):
         revalidate_instances="always",
     )
 
+    id: RecordId | None = None
     job_id: RecordId | None = None
     step_key: Key | None = None
     source_step_run_id: RecordId | None = None
@@ -81,7 +86,10 @@ class ExecutionBlock(Contract):
             raise ValueError("source_step_run_id requires job_id and step_key")
 
         if self.policy == "retry":
-            raise ValueError("An execution block requires manual or reconcile policy")
+            if self.id is None:
+                raise ValueError("Retry policy requires an execution block id")
+            if self.job_id is None or self.step_key is None:
+                raise ValueError("Retry policy requires job_id and step_key")
 
         if self.policy == "reconcile" and (
             self.job_id is None

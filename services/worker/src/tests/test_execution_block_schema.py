@@ -14,6 +14,7 @@ from backend_core.schemas.recovery import RecoveryConfig
 @pytest.fixture
 def block_data():
     return {
+        "id": str(uuid4()),
         "job_id": str(uuid4()),
         "step_key": "charge_customer",
         "source_step_run_id": str(uuid4()),
@@ -28,6 +29,7 @@ def block_data():
 
 def test_reconciliation_block_round_trip(block_data):
     block = ExecutionBlock.model_validate(block_data)
+    assert isinstance(block.id, UUID)
     assert isinstance(block.job_id, UUID)
     assert isinstance(block.source_step_run_id, UUID)
     assert isinstance(block.error, ErrorData)
@@ -67,6 +69,7 @@ def test_default_manual_ticket_quarantine():
         created_at=datetime(2026, 12, 23, 2, tzinfo=timezone.utc),
     )
     assert block.policy == "manual"
+    assert block.id is None
     assert block.job_id is block.step_key is block.source_step_run_id is None
 
 
@@ -104,10 +107,9 @@ def test_exhausted_retry_budget_requires_manual_block(block_data):
     # The pinned Workflow policy remains retry; the block's required
     # resolution policy is manual and does not grant a new execution budget.
     pinned = RecoveryConfig(policy="retry", max_retries=3)
-    block_data["policy"] = pinned.policy
     block_data["error"] = {"code": "retry_budget_exhausted", "message": "No retries remain."}
-    with pytest.raises(ValidationError, match="requires manual or reconcile"):
-        ExecutionBlock.model_validate(block_data)
+    # The service chooses manual once the budget is exhausted. The block
+    # contract validates shape, not a current budget or effect safety.
     block_data["policy"] = "manual"
     assert ExecutionBlock.model_validate(block_data).policy == "manual"
     assert pinned.policy == "retry" and pinned.max_retries == 3
@@ -120,7 +122,7 @@ def test_invalid_block_policy(block_data, policy):
         ExecutionBlock.model_validate(block_data)
 
 
-@pytest.mark.parametrize("field", ["job_id", "source_step_run_id"])
+@pytest.mark.parametrize("field", ["id", "job_id", "source_step_run_id"])
 @pytest.mark.parametrize("value", ["invalid", "", 123, True])
 def test_invalid_reference_ids(block_data, field, value):
     block_data[field] = value
@@ -193,8 +195,8 @@ def test_block_cannot_be_reassigned(block_data):
 
 def test_invalid_copied_block_is_revalidated(block_data):
     block = ExecutionBlock.model_validate(block_data)
-    invalid = block.model_copy(update={"policy": "retry"})
-    with pytest.raises(ValidationError, match="requires manual or reconcile"):
+    invalid = block.model_copy(update={"policy": "retry", "id": None})
+    with pytest.raises(ValidationError, match="Retry policy requires an execution block id"):
         ExecutionBlock.model_validate(invalid)
 
 
@@ -217,3 +219,48 @@ def test_mutated_nested_error_rejected_before_persistence(block_data):
     block.error.message = " "
     with pytest.raises(ValidationError, match="message"):
         ExecutionBlock.model_validate(block)
+
+
+@pytest.mark.parametrize("policy", ["manual", "reconcile"])
+@pytest.mark.parametrize("id_present", [False, True], ids=["legacy_missing", "explicit_null"])
+def test_legacy_block_has_no_generated_identity(block_data, policy, id_present):
+    block_data["policy"] = policy
+    block_data.pop("id")
+    if id_present:
+        block_data["id"] = None
+    block = ExecutionBlock.model_validate(block_data)
+    assert block.id is None
+    assert ExecutionBlock.model_validate(block_data) == block
+    assert ExecutionBlock.model_validate(block.model_dump(mode="json")) == block
+
+
+@pytest.mark.parametrize("source_present", [False, True], ids=["claim_retry", "step_retry"])
+def test_retry_block_round_trip(block_data, source_present):
+    block_data["policy"] = "retry"
+    if not source_present:
+        block_data["source_step_run_id"] = None
+    block = ExecutionBlock.model_validate(block_data)
+    assert block.policy == "retry"
+    assert block.id == UUID(block_data["id"])
+    assert (block.source_step_run_id is not None) == source_present
+    assert block.model_dump(mode="json") == block_data
+
+
+@pytest.mark.parametrize("id_present", [False, True])
+def test_retry_requires_identity(block_data, id_present):
+    block_data["policy"] = "retry"
+    block_data.pop("id")
+    if id_present:
+        block_data["id"] = None
+    with pytest.raises(ValidationError, match="Retry policy requires an execution block id"):
+        ExecutionBlock.model_validate(block_data)
+
+
+@pytest.mark.parametrize("missing", [("job_id", "step_key"), ("step_key",)])
+def test_retry_requires_job_and_step(block_data, missing):
+    block_data["policy"] = "retry"
+    block_data["source_step_run_id"] = None
+    for field in missing:
+        block_data[field] = None
+    with pytest.raises(ValidationError, match="Retry policy requires job_id and step_key"):
+        ExecutionBlock.model_validate(block_data)

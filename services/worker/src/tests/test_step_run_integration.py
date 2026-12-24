@@ -888,6 +888,7 @@ def test_previous_declined_job_guard_postgresql(db_session, seeded_job, phase):
 
 def _manual_block(session):
     return ExecutionBlock(
+        id=uuid4(),
         error=ErrorData(code="invalid_state", message="Synthetic quarantine test."),
         policy="manual",
         created_at=session.scalar(select(func.clock_timestamp())),
@@ -945,6 +946,7 @@ def test_execution_block_reconcile_round_trip_postgresql(db_session, seeded_job)
         started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1))
         before = _read_non_ticket_execution_rows(db_session, case.ticket_id)
         block = ExecutionBlock(
+            id=uuid4(),
             job_id=case.job_id,
             step_key=case.workflow.steps[0].key,
             source_step_run_id=started.step_run_id,

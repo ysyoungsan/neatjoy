@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, get_args
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -200,7 +200,7 @@ class JobRecoveryService:
             raise RuntimeError("Unsupported recovery finalisation disposition")
 
         block = ExecutionBlock(
-            job_id=finding.job_id, step_key=finding.step_key,
+            id=uuid4(), job_id=finding.job_id, step_key=finding.step_key,
             source_step_run_id=finding.source_step_run_id,
             error=finding.error, policy=policy, created_at=now,
         )

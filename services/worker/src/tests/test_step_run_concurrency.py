@@ -544,6 +544,7 @@ def test_state_lock_released_postgresql(postgres_engine, committed_jobs, release
 
 def _test_block(session: Session, message="Synthetic concurrency test block."):
     return ExecutionBlock(
+        id=uuid4(),
         error=ErrorData(code="invalid_state", message=message),
         policy="manual",
         created_at=session.scalar(select(func.clock_timestamp())),
@@ -616,6 +617,7 @@ def test_execution_block_conflicting_set_postgresql(postgres_engine, committed_j
             _configure_transaction(worker_a)
             block = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
             contender = block.model_copy(update={
+                "id": uuid4(),
                 "error": ErrorData(code="lease_expired", message="Different block."),
             })
             with pytest.raises(DBAPIError) as blocked:
@@ -690,7 +692,8 @@ def test_execution_block_stale_clear_postgresql(postgres_engine, committed_jobs)
             old = a_repo.set_execution_block(case.ticket_id, _test_block(worker_a))
 
         # Keep an actual stale Ticket instance in B's identity map while A
-        # commits a different block. READ COMMITTED permits a fresh locked read.
+        # commits a different block generation with otherwise identical data.
+        # READ COMMITTED permits a fresh locked read.
         with pytest.raises(ValueError, match="Ticket execution block has changed"):
             with worker_b.begin():
                 _configure_transaction(worker_b)
@@ -702,7 +705,7 @@ def test_execution_block_stale_clear_postgresql(postgres_engine, committed_jobs)
                     _configure_transaction(worker_a)
                     a_repo.clear_execution_block(case.ticket_id, old)
                     replacement = a_repo.set_execution_block(case.ticket_id, old.model_copy(
-                        update={"created_at": old.created_at + timedelta(microseconds=1)},
+                        update={"id": uuid4()},
                     ))
                 assert cached.execution_block == old.model_dump(mode="json")
                 b_repo.clear_execution_block(case.ticket_id, expected)
