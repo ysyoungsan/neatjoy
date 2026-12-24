@@ -566,3 +566,294 @@ def test_interrupted_later_attempt_preserves_completed_prefix(case):
     assert result.job_attempt_id == current.id
     assert job(case)["steps"][0]["step_run_id"] == str(completed_run.id)
     assert job(case)["steps"][0]["status"] == "completed"
+
+
+# Recovery finalisation of an expired Attempt whose Job already stopped.
+# Keep all assessment tests above intact. The caller owns the transaction;
+# these tests exercise ORM attributes and compiled SQL, not real commits.
+
+
+@pytest.fixture
+def clean_case(case):
+    case.session.new = set()
+    case.session.dirty = set()
+    case.session.deleted = set()
+    return case
+
+
+def finalisation_arguments(case, attempt):
+    return dict(ticket_id=case.ticket_id, job_attempt_id=attempt.id,
+                expected_state_version=case.state.version)
+
+
+def reset_inspection(case):
+    """Model a subsequent inspection reading the current persisted rows."""
+    case.session.reset_mock()
+    case.session.execute.side_effect = [case.block_read, case.plan, case.definitions]
+    case.session.scalar.side_effect = [case.state, case.now]
+    attempt_read, run_read = Mock(), Mock()
+    attempt_read.all.return_value = case.attempts
+    run_read.all.return_value = case.runs
+    case.session.scalars.side_effect = [attempt_read, run_read]
+    case.route.reset_mock()
+
+
+def finalise_and_verify(case, attempt):
+    before_state = deepcopy(vars(case.state))
+    before_block = deepcopy(case.ticket.execution_block)
+    before_runs = snapshot(case.runs)
+    before_attempts = snapshot(case.attempts)
+    from backend_core.repositories.job_attempt import FinalisedJobAttempt
+
+    result = case.service.finalise_pending_attempt(**finalisation_arguments(case, attempt))
+    assert result == FinalisedJobAttempt(attempt.id, attempt.job_id, "failed", case.now)
+    expected = deepcopy(before_attempts)
+    saved = next(row for row in expected if row["id"] == attempt.id)
+    saved.update(status="failed", ended_at=case.now,
+                 error_json={"code": "lease_expired", "message": "Execution lease has expired."})
+    assert snapshot(case.attempts) == expected
+    assert snapshot(case.runs) == before_runs
+    assert vars(case.state) == before_state
+    assert case.ticket.execution_block == before_block
+    case.session.flush.assert_called_once_with()
+    for method in ("add", "add_all", "delete", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()
+    # No redundant re-read of already locked history, and DB time was
+    # sampled only after the final StepRun lock.
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("execute", "scalar", "scalars")]
+    assert [method for method, _ in reads] == [
+        "execute", "scalar", "execute", "execute", "scalars", "scalars", "scalar",
+    ]
+    assert "FOR UPDATE" in sql(reads[0][1])
+    assert "FOR UPDATE" in sql(reads[1][1])
+    assert "FOR UPDATE OF JOB_ATTEMPTS" in sql(reads[4][1]).replace("NEATJOY.", "")
+    assert "FOR UPDATE OF STEP_RUNS" in sql(reads[5][1]).replace("NEATJOY.", "")
+    assert "CLOCK_TIMESTAMP()" in sql(reads[6][1])
+    return result
+
+
+def reject_finalisation(case, args, error_type, message):
+    before_state = deepcopy(vars(case.state))
+    before_block = deepcopy(case.ticket.execution_block)
+    before_attempts, before_runs = snapshot(case.attempts), snapshot(case.runs)
+    with pytest.raises(error_type, match=message):
+        case.service.finalise_pending_attempt(**args)
+    assert vars(case.state) == before_state
+    assert case.ticket.execution_block == before_block
+    assert snapshot(case.attempts) == before_attempts
+    assert snapshot(case.runs) == before_runs
+    assert_no_writes(case)
+
+
+@pytest.mark.parametrize("status", ["completed", "declined", "waiting", "failed"])
+@pytest.mark.parametrize("remaining", [-1, 0], ids=["expired", "exact_expiry"])
+def test_recover_pending_finalisation(clean_case, status, remaining):
+    case = clean_case
+    attempt, run = prepare_stopping(case, status, remaining=remaining)
+    # Preserve prior business diagnostics and published output selections.
+    if status == "failed":
+        run.error_json = {"code": "handler_error", "message": "Definitive failure."}
+    else:
+        case.state.data["outputs"]["existing_output"] = str(uuid4())
+    finalise_and_verify(case, attempt)
+    assert job(case)["status"] == ("completed" if status == "declined" else status)
+
+
+@pytest.mark.parametrize("status", ["completed", "waiting", "failed"])
+def test_recover_pending_finalisation_on_closed_ticket(clean_case, status):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, status)
+    case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    finalise_and_verify(case, attempt)
+    assert case.state.data["ticket"]["status"] == "closed"
+    assert case.state.data["ticket"]["closure_reason"] == "cancelled"
+
+
+def test_recover_expired_predecessor_preserves_idle_successor(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    successor = add_successor(case)
+    finalise_and_verify(case, attempt)
+    assert case.state.data["jobs"][1]["id"] == str(successor)
+    assert case.state.data["jobs"][1]["status"] == "idle"
+    reset_inspection(case)
+    assess(case, "recovery_not_required")
+
+
+def test_recover_later_attempt_preserves_prior_completed_history(clean_case):
+    case = clean_case
+    job(case)["status"] = "completed"
+    prior = add_attempt(case, status="failed", attempt_no=1)
+    add_run(case, prior, status="completed", outcome="valid")
+    current = add_attempt(case, attempt_no=2)
+    add_run(case, current, index=1, status="completed")
+    route(case, "completed")
+    finalise_and_verify(case, current)
+
+
+@pytest.mark.parametrize("invalid", ["ticket_id", "job_attempt_id"])
+def test_recover_finalisation_requires_uuid(clean_case, invalid):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    args = finalisation_arguments(case, attempt)
+    args[invalid] = str(args[invalid])
+    reject_finalisation(case, args, TypeError, invalid)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("version", [None, True, 0, -1, 1.5, "5"])
+def test_recover_finalisation_requires_valid_version(clean_case, version):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    args = finalisation_arguments(case, attempt)
+    args["expected_state_version"] = version
+    reject_finalisation(case, args, ValueError, "expected_state_version")
+    case.session.execute.assert_not_called()
+
+
+def test_recover_finalisation_requires_transaction(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    case.session.in_transaction.return_value = False
+    reject_finalisation(case, finalisation_arguments(case, attempt), RuntimeError, "active transaction")
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("pending", ["new", "dirty", "deleted"])
+def test_recover_finalisation_requires_clean_session(clean_case, pending):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    setattr(case.session, pending, {object()})
+    reject_finalisation(case, finalisation_arguments(case, attempt), RuntimeError, "clean Session")
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("field,message", [
+    ("job_attempt_id", "Recovery JobAttempt mismatch"),
+    ("expected_state_version", "State version mismatch"),
+])
+def test_recover_finalisation_rejects_changed_snapshot(clean_case, field, message):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    args = finalisation_arguments(case, attempt)
+    args[field] = uuid4() if field == "job_attempt_id" else case.state.version - 1
+    reject_finalisation(case, args, ValueError, message)
+
+
+@pytest.mark.parametrize("phase", ["before_step", "between_steps", "during_step", "during_second_step"])
+def test_recover_finalisation_does_not_abandon_unresolved_job(clean_case, phase):
+    case = clean_case
+    attempt = prepare_running(case, phase=phase)
+    expected = ("expired_attempt_without_running_step" if phase in ("before_step", "between_steps")
+                else "expired_attempt_with_running_step")
+    reject_finalisation(case, finalisation_arguments(case, attempt), ValueError, expected)
+
+
+@pytest.mark.parametrize("policy", ["manual", "reconcile"])
+def test_recover_finalisation_respects_block(clean_case, policy):
+    case = clean_case
+    attempt, run = prepare_stopping(case, "completed")
+    block = ExecutionBlock(policy=policy, created_at=case.now, job_id=case.job_id,
+                           step_key=run.step_key, source_step_run_id=run.id,
+                           error=ErrorData(code="external_result_unknown", message="Fixture block."))
+    case.ticket.execution_block = block.model_dump(mode="json")
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    reject_finalisation(case, finalisation_arguments(case, attempt), ValueError, "execution_blocked")
+    case.session.scalar.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["invalid_block", "invalid_state", "invalid_lineage",
+                                     "running_run", "reconciliation", "multiple_attempts"])
+def test_recover_finalisation_rejects_quarantine(clean_case, problem):
+    case = clean_case
+    attempt, run = prepare_stopping(case, "completed")
+    if problem == "invalid_block":
+        case.ticket.execution_block = {}
+        case.block_read.one_or_none.return_value = (case.ticket, True)
+    elif problem == "invalid_state":
+        case.state.data = {}
+    elif problem == "invalid_lineage":
+        run.operation_key = "unrelated"
+    elif problem == "running_run":
+        run.status, run.ended_at = "running", None
+    elif problem == "reconciliation":
+        attempt.purpose = "reconciliation"
+    else:
+        add_attempt(case, attempt_no=2)
+    reject_finalisation(case, finalisation_arguments(case, attempt), ValueError, "quarantine_required")
+
+
+def test_recover_finalisation_rejects_missing_ticket(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    case.block_read.one_or_none.return_value = None
+    reject_finalisation(case, finalisation_arguments(case, attempt), LookupError, "Ticket not found")
+
+
+def test_recover_finalisation_rejects_uninitialised_ticket(clean_case):
+    case = clean_case
+    case.session.scalar.side_effect = [None]
+    case.plan.all.return_value = []
+    reject_finalisation(case, dict(ticket_id=case.ticket_id, job_attempt_id=uuid4(),
+                                   expected_state_version=5), ValueError, "not_initialised")
+
+
+def test_recover_finalisation_rejects_active_lease_after_fresh_inspection(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    stale = assess(case, "expired_attempt_pending_finalisation")
+    # Model an earlier observation becoming stale: the new locked read is
+    # authoritative, regardless of how the fixture's lease was changed.
+    reset_inspection(case)
+    attempt.lease_expires_at = case.now + timedelta(seconds=60)
+    reject_finalisation(case, dict(ticket_id=stale.ticket_id, job_attempt_id=stale.job_attempt_id,
+                                   expected_state_version=stale.state_version), ValueError, "active_lease")
+
+
+def test_duplicate_recovery_finalisation_does_not_overwrite_history(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "waiting")
+    finalise_and_verify(case, attempt)
+    reset_inspection(case)
+    reject_finalisation(case, finalisation_arguments(case, attempt), ValueError, "recovery_not_required")
+
+
+@pytest.mark.parametrize("problem", ["attempt_in_future", "run_before_attempt", "run_end_before_start",
+                                     "run_end_in_future"])
+def test_recover_finalisation_rejects_inconsistent_times(clean_case, problem):
+    case = clean_case
+    attempt, run = prepare_stopping(case, "waiting")
+    if problem == "attempt_in_future":
+        attempt.started_at = case.now + timedelta(seconds=1)
+    elif problem == "run_before_attempt":
+        run.started_at = attempt.started_at - timedelta(seconds=1)
+    elif problem == "run_end_before_start":
+        run.ended_at = run.started_at - timedelta(seconds=1)
+    else:
+        run.ended_at = case.now + timedelta(seconds=1)
+    reject_finalisation(case, finalisation_arguments(case, attempt), ValueError,
+                        "end time conflicts with execution history")
+
+
+def test_recover_finalisation_database_failure_propagates(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    case.session.scalar.side_effect = [case.state, OperationalError("SELECT", {}, RuntimeError("clock failure"))]
+    reject_finalisation(case, finalisation_arguments(case, attempt), OperationalError, "clock failure")
+
+
+def test_recover_finalisation_flush_failure_propagates(clean_case):
+    case = clean_case
+    attempt, _ = prepare_stopping(case, "completed")
+    before_state = deepcopy(vars(case.state))
+    before_runs = snapshot(case.runs)
+    case.session.flush.side_effect = RuntimeError("injected recovery flush failure")
+    with pytest.raises(RuntimeError, match="injected recovery flush failure"):
+        case.service.finalise_pending_attempt(**finalisation_arguments(case, attempt))
+    # The mock cannot roll back the staged Attempt. The real caller must
+    # roll back its transaction; the service must not report success.
+    assert vars(case.state) == before_state
+    assert snapshot(case.runs) == before_runs
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()

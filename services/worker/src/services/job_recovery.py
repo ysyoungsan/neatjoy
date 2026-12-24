@@ -1,8 +1,9 @@
-"""Read-only recovery assessment; never authorises a replay or changes State."""
+"""Recovery assessment and cleanup of expired attempts at saved stopping points."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, get_args
 from uuid import UUID
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.execution_block import ExecutionBlockRepository
+from backend_core.repositories.job_attempt import FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
@@ -22,6 +24,16 @@ from schemas import RecoveryAssessment
 
 if TYPE_CHECKING:
     from flows.job_flow import RoutingDecision
+
+
+@dataclass(frozen=True)
+class _RecoveryInspection:
+    """Private inspection snapshot; ORM records are locked in this transaction."""
+
+    assessment: RecoveryAssessment
+    attempt: JobAttempt | None = None
+    runs: tuple[StepRun, ...] = ()
+    now: datetime | None = None
 
 
 class _InconsistentExecution(ValueError):
@@ -44,10 +56,12 @@ class JobRecoveryService:
     handler here. Findings are snapshots: recheck ownership, lineage,
     policy, evidence, budgets and due time in any later mutation transaction.
 
-    This first stage does not set/clear blocks or recover reconciliation
-    attempts. An existing block takes precedence, including a malformed
-    one. Full output/effect verification and historical auditing are later
-    recovery stages. Database/connection errors propagate, not quarantine.
+    Pending-finalisation recovery closes only the abandoned Attempt after
+    its logical Job has reached a saved stopping point. It cannot retry,
+    reset a Step, set/clear a block or recover reconciliation attempts.
+    An existing block takes precedence, including a malformed one. Full
+    output/effect verification and historical auditing are later recovery
+    stages. Database/connection errors propagate, not quarantine.
     """
 
     def __init__(
@@ -61,6 +75,54 @@ class JobRecoveryService:
         self._determine_eligible_step = determine_eligible_step
 
     def assess(self, ticket_id: UUID) -> RecoveryAssessment:
+        """Read-only classification; the caller owns the transaction."""
+        return self._inspect(ticket_id).assessment
+
+    def finalise_pending_attempt(
+        self,
+        *,
+        ticket_id: UUID,
+        job_attempt_id: UUID,
+        expected_state_version: int,
+    ) -> FinalisedJobAttempt:
+        """Close an expired Attempt with a saved completed/waiting/failed Job.
+
+        Reinspect persistent records under the Ticket lock in this transaction;
+        a previous assessment does not establish authority. Require the same
+        Attempt and State version. The abandoned Attempt ends as failed with
+        lease_expired diagnostics, even if its business result was completed
+        or waiting. Preserve all StepRuns, outputs and logical progress.
+
+        Use a dedicated clean transaction. The caller must commit on success
+        and roll back on error. No handler, retry, lease transfer, block
+        clearance or Ticket reopening is performed here.
+        """
+        if not isinstance(job_attempt_id, UUID):
+            raise TypeError("job_attempt_id must be a UUID")
+        if type(expected_state_version) is not int or expected_state_version < 1:
+            raise ValueError("expected_state_version must be a positive integer")
+        session = self._session
+        if session.new or session.dirty or session.deleted:
+            raise RuntimeError("A clean Session is required for recovery finalisation")
+
+        inspection = self._inspect(ticket_id)
+        finding = inspection.assessment
+        if finding.disposition != "expired_attempt_pending_finalisation":
+            raise ValueError(f"Recovery finalisation is not permitted: {finding.disposition}")
+        if finding.job_attempt_id != job_attempt_id:
+            raise ValueError("Recovery JobAttempt mismatch")
+        if finding.state_version != expected_state_version:
+            raise ValueError("State version mismatch")
+        # The private inspection retains the exact ORM rows and DB time from
+        # the assessment. Locks remain held; no second history query is needed.
+        attempt, now = inspection.attempt, inspection.now
+        if attempt is None or now is None or finding.error is None:
+            raise RuntimeError("Incomplete locked recovery inspection")
+        return self._repository.stage_expired_attempt_finalisation(
+            attempt, runs=inspection.runs, ended_at=now, error=finding.error,
+        )
+
+    def _inspect(self, ticket_id: UUID) -> _RecoveryInspection:
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
         if not isinstance(ticket_id, UUID):
@@ -69,40 +131,40 @@ class JobRecoveryService:
         with self._session.no_autoflush:
             return self._assess_locked(ticket_id)
 
-    def _assess_locked(self, ticket_id: UUID) -> RecoveryAssessment:
+    def _assess_locked(self, ticket_id: UUID) -> _RecoveryInspection:
         try:
             block = self._blocks.get_execution_block(ticket_id, for_update=True)
         except ValidationError:
-            return self._quarantine(ticket_id, None, "invalid_execution_block",
-                                    "Persisted execution block cannot be validated.")
+            return _RecoveryInspection(self._quarantine(ticket_id, None, "invalid_execution_block",
+                                    "Persisted execution block cannot be validated."))
         if block is not None:
-            return RecoveryAssessment(
+            return _RecoveryInspection(RecoveryAssessment(
                 "execution_blocked", ticket_id, job_id=block.job_id,
                 step_key=block.step_key, source_step_run_id=block.source_step_run_id,
                 block=block,
-            )
+            ))
 
         state, jobs = self._repository.load_plan(ticket_id)
         if state is None:
             if jobs:
-                return self._quarantine(ticket_id, None, "missing_state",
-                                        "Persisted Jobs exist without State.")
+                return _RecoveryInspection(self._quarantine(ticket_id, None, "missing_state",
+                                        "Persisted Jobs exist without State."))
             # TicketFlowManager must still validate the pinned initialisation
             # plan. A missing State alone is not corruption on a new Ticket.
-            return RecoveryAssessment("not_initialised", ticket_id)
+            return _RecoveryInspection(RecoveryAssessment("not_initialised", ticket_id))
 
         version = state.version
         try:
             progress = StateData.model_validate(state.data)
         except ValidationError:
-            return self._quarantine(ticket_id, version, "invalid_state",
-                                    "Persisted State cannot be validated.")
+            return _RecoveryInspection(self._quarantine(ticket_id, version, "invalid_state",
+                                    "Persisted State cannot be validated."))
         if type(version) is not int or version < 1 or progress.ticket.id != ticket_id:
-            return self._quarantine(ticket_id, version, "invalid_state",
-                                    "State identity or version is inconsistent.")
+            return _RecoveryInspection(self._quarantine(ticket_id, version, "invalid_state",
+                                    "State identity or version is inconsistent."))
         if jobs != {job.id: job.workflow_id for job in progress.jobs}:
-            return self._quarantine(ticket_id, version, "inconsistent_job_plan",
-                                    "Persisted Jobs do not match State.")
+            return _RecoveryInspection(self._quarantine(ticket_id, version, "inconsistent_job_plan",
+                                    "Persisted Jobs do not match State."))
 
         workflow_ids = set(jobs.values())
         raw_workflows = self._repository.load_workflows(workflow_ids)
@@ -112,16 +174,19 @@ class JobRecoveryService:
                 for record_id in workflow_ids
             }
         except (KeyError, ValidationError):
-            return self._quarantine(ticket_id, version, "invalid_workflow",
-                                    "A pinned Workflow is missing or cannot be validated.")
+            return _RecoveryInspection(self._quarantine(ticket_id, version, "invalid_workflow",
+                                    "A pinned Workflow is missing or cannot be validated."))
 
         try:
             selected, decisions = self._validate_progress(progress, workflows)
             attempts, runs, now = self._repository.load_history(set(jobs), set(selected))
             attempt = self._validate_history(progress, selected, attempts, runs)
-            return self._classify(ticket_id, version, progress, decisions, attempt, now)
+            return _RecoveryInspection(
+                self._classify(ticket_id, version, progress, decisions, attempt, now),
+                attempt=attempt, runs=tuple(runs), now=now,
+            )
         except _InconsistentExecution as exc:
-            return self._quarantine(ticket_id, version, "inconsistent_execution", str(exc))
+            return _RecoveryInspection(self._quarantine(ticket_id, version, "inconsistent_execution", str(exc)))
 
     def _validate_progress(
         self, progress: StateData, workflows: dict[UUID, WorkflowDefinition],

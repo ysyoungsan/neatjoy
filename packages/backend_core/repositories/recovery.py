@@ -1,4 +1,4 @@
-"""Read-only, Ticket-scoped recovery queries in the caller's transaction."""
+"""Ticket-scoped recovery persistence in the caller's transaction."""
 
 from datetime import datetime
 from uuid import UUID
@@ -11,6 +11,9 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
+from backend_core.schemas.errors import ErrorData
+
+from .job_attempt import FinalisedJobAttempt
 
 
 class RecoveryRepository:
@@ -18,7 +21,9 @@ class RecoveryRepository:
 
     The caller must already hold the Ticket lock in a clean transaction.
     Jobs and published Workflow definitions are immutable. Lock State, then
-    Attempts, then relevant StepRuns in stable order. No writes or commits.
+    Attempts, then relevant StepRuns in stable order. Queries do not write.
+    Only a validated recovery transition may stage an execution-history
+    update. The caller owns commit and rollback.
     """
 
     def __init__(self, session: Session):
@@ -72,3 +77,59 @@ class RecoveryRepository:
         # Use the database clock only after the relevant locks are obtained.
         now = self._session.scalar(select(func.clock_timestamp()))
         return attempts, runs, now
+
+    def stage_expired_attempt_finalisation(
+        self,
+        attempt: JobAttempt,
+        *,
+        runs: tuple[StepRun, ...],
+        ended_at: datetime,
+        error: ErrorData,
+    ) -> FinalisedJobAttempt:
+        """Persist cleanup authorised by a fresh, locked recovery inspection.
+
+        The caller MUST hold the Ticket, State, Attempt and relevant StepRun
+        locks, verify the block is absent, and establish that the Job's saved
+        stopping result belongs to this expired normal Attempt. The supplied
+        rows and ended_at must come from load_history in this transaction.
+        This write boundary does not establish recovery authority by itself.
+        """
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        # Local write preconditions protect against accidental use with a live,
+        # already-ended or reconciliation Attempt. Assessment owns the full
+        # cross-record validation; do not query or replay the Workflow again.
+        if (
+            attempt.status != "running" or attempt.ended_at is not None
+            or attempt.purpose != "execution"
+            or attempt.lease_expires_at is None
+            or attempt.lease_expires_at > ended_at
+        ):
+            raise ValueError("JobAttempt is not an expired normal execution")
+        current_runs = [run for run in runs if run.job_attempt_id == attempt.id]
+        if not current_runs or any(
+            run.status not in ("completed", "yielded", "failed") or run.ended_at is None
+            for run in current_runs
+        ):
+            raise ValueError("JobAttempt has missing or unfinished StepRun history")
+        if ended_at < attempt.started_at or any(
+            run.started_at < attempt.started_at
+            or run.ended_at < run.started_at
+            or run.ended_at > ended_at
+            for run in current_runs
+        ):
+            raise ValueError("JobAttempt end time conflicts with execution history")
+        error_json = ErrorData.model_validate(error.model_dump(mode="python")).model_dump(mode="json")
+        if error_json["code"] != "lease_expired":
+            raise ValueError("Expired attempt finalisation requires lease_expired diagnostics")
+
+        # Abandoned execution is failed; do not reinterpret the business
+        # result or change the selected StepRuns, outputs or State version.
+        attempt.status = "failed"
+        attempt.ended_at = ended_at
+        attempt.error_json = error_json
+        self._session.flush()
+        return FinalisedJobAttempt(
+            job_attempt_id=attempt.id, job_id=attempt.job_id,
+            status="failed", ended_at=ended_at,
+        )
