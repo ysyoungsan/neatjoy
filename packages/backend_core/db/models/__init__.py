@@ -19,6 +19,7 @@ from .payment import Payment
 from .payment_method import PaymentMethod
 from .property import Property
 from .quote import Quote
+from .recovery_action import RecoveryAction
 from .recurring_service import RecurringService
 from .recurring_service_revision import RecurringServiceRevision
 from .session import Session
@@ -50,6 +51,7 @@ __all__ = [
     "PaymentMethod",
     "Property",
     "Quote",
+    "RecoveryAction",
     "RecurringService",
     "RecurringServiceRevision",
     "Session",
