@@ -72,16 +72,16 @@ class RecoveryAction(UUIDMixin, CreatedAtMixin, Base):
             name="ck_recovery_actions_lifecycle",
         ),
         CheckConstraint(
-            "(kind = 'claim_retry' AND source_step_run_id IS NULL) OR "
-            "(kind <> 'claim_retry' AND source_step_run_id IS NOT NULL)",
+            "(kind = 'job_reclaim' AND source_step_run_id IS NULL) OR "
+            "(kind <> 'job_reclaim' AND source_step_run_id IS NOT NULL)",
             name="ck_recovery_actions_source_scope",
         ),
         CheckConstraint(
             "(authorised_at IS NULL AND target_job_attempt_id IS NULL "
             "AND target_step_run_id IS NULL) OR "
             "(authorised_at IS NOT NULL AND target_job_attempt_id IS NOT NULL AND "
-            "((kind = 'claim_retry' AND target_step_run_id IS NULL) OR "
-            "(kind <> 'claim_retry' AND target_step_run_id IS NOT NULL)))",
+            "((kind = 'job_reclaim' AND target_step_run_id IS NULL) OR "
+            "(kind <> 'job_reclaim' AND target_step_run_id IS NOT NULL)))",
             name="ck_recovery_actions_target_scope",
         ),
         CheckConstraint(

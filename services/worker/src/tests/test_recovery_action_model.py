@@ -139,7 +139,7 @@ def test_postgresql_ddl():
         "cancellation_time", "lifecycle", "source_scope", "target_scope",
         "distinct_attempts", "distinct_runs",
     )}
-    assert "CHECK (kind IN ('claim_retry', 'step_retry', 'reconciliation'))" in ddl
+    assert "CHECK (kind IN ('job_reclaim', 'step_retry', 'reconciliation'))" in ddl
     assert "CHECK (step_key ~ '^[A-Za-z_][A-Za-z0-9_]*$')" in ddl
     for name in CHECKS:
         assert f"CONSTRAINT {name} CHECK (" in ddl
@@ -166,7 +166,7 @@ def rejected_checks(row):
     return {name for name, result in zip(checks, results) if result == 0}
 
 
-@pytest.mark.parametrize("kind", ["claim_retry", "step_retry", "reconciliation"])
+@pytest.mark.parametrize("kind", ["job_reclaim", "step_retry", "reconciliation"])
 @pytest.mark.parametrize("lifecycle", ["scheduled", "authorised", "cancelled", "both"])
 @pytest.mark.parametrize("has_source_run", [False, True])
 @pytest.mark.parametrize("has_target_attempt", [False, True])
@@ -183,7 +183,7 @@ def test_lifecycle_reference_matrix(row, kind, lifecycle, has_source_run, has_ta
         authorised_at=row["not_before"] if authorised else None,
         cancelled_at=NOW if cancelled else None,
     )
-    needs_run = kind != "claim_retry"
+    needs_run = kind != "job_reclaim"
     valid = (
         not (authorised and cancelled)
         and has_source_run == needs_run

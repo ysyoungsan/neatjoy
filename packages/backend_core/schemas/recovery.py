@@ -11,7 +11,7 @@ RecoveryPolicy = Literal["retry", "reconcile", "manual"]
 
 # Independent categories of durably scheduled and authorised recovery.
 RecoveryActionKind = Literal[
-    "claim_retry",
+    "job_reclaim",
     "step_retry",
     "reconciliation",
 ]

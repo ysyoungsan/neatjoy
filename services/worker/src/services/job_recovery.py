@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, get_args
 from uuid import UUID, uuid4
 
@@ -20,6 +20,7 @@ from backend_core.repositories.recovery_action import RecoveryActionRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery import RecoveryActionKind
+from backend_core.schemas.recovery_action import RecoveryActionData
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.statuses import ExecutionPurpose, ExecutionStatus
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
@@ -62,7 +63,8 @@ class JobRecoveryService:
 
     Pending-finalisation recovery closes only the abandoned Attempt after
     its logical Job has reached a saved stopping point. At a Step boundary,
-    close the abandoned Attempt and establish a manual block atomically.
+    close the abandoned Attempt and establish a block atomically; schedule
+    a Job reclaim only when its independent budget has capacity.
     For an unfinished Step, close its expired execution records and establish
     a manual/reconcile block atomically. None of these paths can retry, reset
     a Step, clear a block or recover a reconciliation attempt.
@@ -102,7 +104,7 @@ class JobRecoveryService:
         """Inspect numerical budget capacity in the caller's transaction.
 
         Lock Ticket first and obtain the pinned definition from persistence,
-        never from a caller-supplied configuration. Claim retries are Job-wide;
+        never from a caller-supplied configuration. Job reclaims are Job-wide;
         Step retries and reconciliation require an existing pinned Step.
         A manual or reconciliation hold does not become executable merely
         because this method reports capacity. This is a budget observation,
@@ -121,9 +123,9 @@ class JobRecoveryService:
             raise TypeError("ticket_id and job_id must be UUIDs")
         if kind not in get_args(RecoveryActionKind):
             raise ValueError("Invalid RecoveryAction kind")
-        if kind == "claim_retry":
+        if kind == "job_reclaim":
             if step_key is not None:
-                raise ValueError("Claim retry budget is Job-wide; omit step_key")
+                raise ValueError("Job reclaim budget is Job-wide; omit step_key")
         elif not isinstance(step_key, str) or not 1 <= len(step_key) <= 100:
             raise ValueError("Step recovery budget requires a valid step_key")
         if session.new or session.dirty or session.deleted:
@@ -134,7 +136,7 @@ class JobRecoveryService:
             # closed, but valid blocks are not changed or used as authority.
             self._blocks.get_execution_block(ticket_id, for_update=True)
             step = None
-            if kind != "claim_retry":
+            if kind != "job_reclaim":
                 raw = self._repository.load_job_workflow(ticket_id, job_id)
                 if raw is None:
                     raise LookupError("Pinned Workflow not found for Ticket and Job")
@@ -161,7 +163,7 @@ class JobRecoveryService:
         an untrusted Step. The caller must have flushed prior action writes.
         """
         settings = self._budget_config
-        if kind == "claim_retry" and step is None:
+        if kind == "job_reclaim" and step is None:
             limit, delay = settings.claim_max_retries, settings.claim_retry_delay_seconds
         elif kind == "step_retry" and step is not None:
             config = step.get_recovery_config()
@@ -220,10 +222,12 @@ class JobRecoveryService:
         """Close an expired Attempt before the first Step or between Steps.
 
         Reinspect under the Ticket lock; preserve all logical progress and
-        existing StepRuns/outputs. Establish a manual ExecutionBlock in the
-        same transaction, until durable recovery budgets and authorised
-        continuation exist. No new Attempt or StepRun is created. The caller
-        must commit on success and roll back the entire transition on error.
+        existing StepRuns/outputs. If the Job reclaim budget has capacity,
+        establish a retry block and a pending job_reclaim RecoveryAction;
+        otherwise establish a manual block. Both outcomes close only the
+        expired Attempt. No budget is consumed and no new execution is
+        created. The caller must commit all writes together on success and
+        roll back the entire transition on error, including a failed schedule.
         """
         return self._finalise_expired_attempt(
             ticket_id=ticket_id, job_attempt_id=job_attempt_id,
@@ -289,10 +293,18 @@ class JobRecoveryService:
 
         if finding.job_id is None or finding.step_key is None:
             raise RuntimeError("Incomplete locked recovery inspection")
+        budget = None
         if disposition == "expired_attempt_without_running_step":
             if finding.source_step_run_id is not None:
                 raise RuntimeError("Incomplete locked Step-boundary inspection")
-            policy = "manual"
+            # The inspection already holds the Ticket, State and history
+            # locks. This is Job-wide capacity, not the next Step's retry
+            # policy or budget. Do not repeat assessment or Workflow reads.
+            budget = self._assess_locked_budget(
+                ticket_id=ticket_id, job_id=finding.job_id,
+                kind="job_reclaim", step=None,
+            )
+            policy = "manual" if budget.exhausted else "retry"
             stage = self._repository.stage_expired_attempt_without_running_step
         elif disposition == "expired_attempt_with_running_step":
             if finding.source_step_run_id is None or finding.recovery_config is None:
@@ -307,10 +319,26 @@ class JobRecoveryService:
             source_step_run_id=finding.source_step_run_id,
             error=finding.error, policy=policy, created_at=now,
         )
-        return stage(
+        action = None
+        if budget is not None and not budget.exhausted:
+            # Validate the entire schedule before staging any writes. Use
+            # the DB time from the locked inspection, not the Worker clock.
+            action = RecoveryActionData(
+                id=uuid4(), job_id=finding.job_id, kind="job_reclaim",
+                step_key=finding.step_key, execution_block_id=block.id,
+                source_job_attempt_id=attempt.id, created_at=now,
+                not_before=now + timedelta(seconds=budget.delay_seconds),
+            )
+        result = stage(
             attempt, ticket_id=ticket_id, runs=inspection.runs,
             ended_at=now, block=block,
         )
+        if action is not None:
+            # The previous flush makes the block and source history visible
+            # to create_action's scoped validation. Its second flush is in
+            # the SAME transaction; no commit or handler execution here.
+            self._actions.create_action(ticket_id=ticket_id, action=action)
+        return result
 
     def _inspect(self, ticket_id: UUID) -> _RecoveryInspection:
         if not self._session.in_transaction():
@@ -540,7 +568,7 @@ class JobRecoveryService:
             return RecoveryAssessment("expired_attempt_with_running_step", ticket_id, **details,
                                       step_key=step.key, source_step_run_id=step.step_run_id,
                                       recovery_config=decision.step.get_recovery_config())
-        # No active StepRun: use a separate claim/start budget later, not
+        # No active StepRun: use the independent Job reclaim budget, not
         # the next Step's crash replay budget. Do not reset or start it here.
         return RecoveryAssessment("expired_attempt_without_running_step", ticket_id, **details,
                                   step_key=decision.step.key)

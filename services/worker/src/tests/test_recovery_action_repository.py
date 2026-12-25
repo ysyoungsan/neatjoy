@@ -23,7 +23,7 @@ from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery_action import RecoveryActionData
 
 
-KINDS = ["claim_retry", "step_retry", "reconciliation"]
+KINDS = ["job_reclaim", "step_retry", "reconciliation"]
 
 
 @pytest.fixture(params=KINDS)
@@ -34,8 +34,8 @@ def case(request):
 def make_case(kind="step_retry"):
     now = datetime(2026, 12, 24, tzinfo=timezone.utc)
     ticket_id, job_id, action_id, block_id, source_attempt = [uuid4() for _ in range(5)]
-    source_run = None if kind == "claim_retry" else uuid4()
-    target_run = None if kind == "claim_retry" else uuid4()
+    source_run = None if kind == "job_reclaim" else uuid4()
+    target_run = None if kind == "job_reclaim" else uuid4()
     action = RecoveryActionData(
         id=action_id, job_id=job_id, kind=kind, step_key="generate_quote",
         execution_block_id=block_id, source_job_attempt_id=source_attempt,
@@ -292,7 +292,7 @@ def test_create_duplicate_primary_key_or_global_block_constraint_propagates():
 
 @pytest.mark.parametrize("count", [0, 2])
 def test_count_only_authorised_actions(case, count):
-    key = None if case.action.kind == "claim_retry" else case.action.step_key
+    key = None if case.action.kind == "job_reclaim" else case.action.step_key
     case.session.scalar.return_value = count
     assert case.repo.count_authorised_actions(ticket_id=case.ticket_id, job_id=case.action.job_id,
                                              kind=case.action.kind, step_key=key) == count
@@ -316,10 +316,10 @@ def test_count_wrong_ticket_or_missing_job_does_not_return_zero():
     case = make_case()
     case.session.scalar.return_value = None
     assert_rejected(case, lambda: case.repo.count_authorised_actions(
-        ticket_id=case.ticket_id, job_id=case.action.job_id, kind="claim_retry"), LookupError, "Job not found for Ticket")
+        ticket_id=case.ticket_id, job_id=case.action.job_id, kind="job_reclaim"), LookupError, "Job not found for Ticket")
 
 
-@pytest.mark.parametrize("kind,key", [("claim_retry", "step"), ("step_retry", None), ("reconciliation", None),
+@pytest.mark.parametrize("kind,key", [("job_reclaim", "step"), ("step_retry", None), ("reconciliation", None),
                                       ("step_retry", "bad-key"), ("reconciliation", "a" * 101),
                                       ("step_retry", 123), ("unknown", "step")])
 def test_count_rejects_invalid_scope(kind, key):
@@ -435,8 +435,8 @@ def test_authorise_rejects_invalid_transition(problem, message):
     assert_rejected(case, lambda: authorise(case, **args), error, message)
 
 
-def test_claim_retry_cannot_link_target_step_run():
-    case = make_case("claim_retry")
+def test_job_reclaim_cannot_link_target_step_run():
+    case = make_case("job_reclaim")
     case.session.scalar.side_effect = [case.row, case.target_attempt, case.now]
     assert_rejected(case, lambda: authorise(case, target_step_run_id=uuid4()), ValidationError,
                     "target_step_run_id must match")
@@ -506,7 +506,7 @@ def calls(case):
         "get_action": lambda: case.repo.get_action(ticket_id=case.ticket_id, action_id=case.action.id),
         "get_action_by_block": lambda: case.repo.get_action_by_block(ticket_id=case.ticket_id, execution_block_id=case.action.execution_block_id),
         "create_action": lambda: create(case),
-        "count_authorised_actions": lambda: case.repo.count_authorised_actions(ticket_id=case.ticket_id, job_id=case.action.job_id, kind="claim_retry"),
+        "count_authorised_actions": lambda: case.repo.count_authorised_actions(ticket_id=case.ticket_id, job_id=case.action.job_id, kind="job_reclaim"),
         "find_due_actions": lambda: case.repo.find_due_actions(),
         "authorise_action": lambda: authorise(case),
         "cancel_action": lambda: cancel(case),

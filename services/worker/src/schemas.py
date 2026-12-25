@@ -119,7 +119,7 @@ class RecoveryBudgetAssessment:
     ticket_id: UUID
     job_id: UUID
     kind: RecoveryActionKind
-    step_key: str | None  # None for the Job-wide claim retry budget.
+    step_key: str | None  # None for the Job-wide job reclaim budget.
     max_actions: int
     authorised_actions: int
     delay_seconds: int

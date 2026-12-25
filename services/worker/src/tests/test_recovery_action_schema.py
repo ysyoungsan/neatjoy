@@ -23,13 +23,13 @@ def payload(kind="step_retry", phase="scheduled"):
     data = dict(
         id=uuid4(), job_id=uuid4(), kind=kind, step_key="generate_quote",
         execution_block_id=uuid4(), source_job_attempt_id=uuid4(),
-        source_step_run_id=None if kind == "claim_retry" else uuid4(),
+        source_step_run_id=None if kind == "job_reclaim" else uuid4(),
         created_at=NOW, not_before=NOW + timedelta(seconds=15),
     )
     if phase == "authorised":
         data.update(
             authorised_at=data["not_before"], target_job_attempt_id=uuid4(),
-            target_step_run_id=None if kind == "claim_retry" else uuid4(),
+            target_step_run_id=None if kind == "job_reclaim" else uuid4(),
         )
     elif phase == "cancelled":
         # Cancellation can occur before the scheduled due time.
@@ -38,7 +38,7 @@ def payload(kind="step_retry", phase="scheduled"):
 
 
 def test_action_vocabulary_and_fields():
-    assert set(KINDS) == {"claim_retry", "step_retry", "reconciliation"}
+    assert set(KINDS) == {"job_reclaim", "step_retry", "reconciliation"}
     assert set(RecoveryActionData.model_fields) == {
         "id", "job_id", "kind", "step_key", "execution_block_id",
         "source_job_attempt_id", "source_step_run_id", "target_job_attempt_id",
@@ -147,7 +147,7 @@ def test_unauthorised_actions_cannot_have_targets(kind, phase, target):
 @pytest.mark.parametrize("kind", KINDS)
 def test_source_step_run_must_match_kind(kind):
     data = payload(kind)
-    data["source_step_run_id"] = uuid4() if kind == "claim_retry" else None
+    data["source_step_run_id"] = uuid4() if kind == "job_reclaim" else None
     with pytest.raises(ValidationError, match="source_step_run_id"):
         RecoveryActionData.model_validate(data)
 
@@ -155,7 +155,7 @@ def test_source_step_run_must_match_kind(kind):
 @pytest.mark.parametrize("kind", KINDS)
 def test_target_step_run_must_match_kind(kind):
     data = payload(kind, "authorised")
-    data["target_step_run_id"] = uuid4() if kind == "claim_retry" else None
+    data["target_step_run_id"] = uuid4() if kind == "job_reclaim" else None
     with pytest.raises(ValidationError, match="target_step_run_id"):
         RecoveryActionData.model_validate(data)
 

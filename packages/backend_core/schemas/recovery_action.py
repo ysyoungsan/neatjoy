@@ -14,7 +14,7 @@ class RecoveryActionData(Contract):
 
     Authorisation, not scheduling, consumes a budget. An authorised action
     links to the new execution records created in the same transaction.
-    A claim retry starts a JobAttempt without a StepRun; a Step retry or
+    A job reclaim starts a JobAttempt without a StepRun; a Step retry or
     reconciliation starts both. The source identifies the interrupted work.
 
     The block ID identifies a particular execution-block generation, not
@@ -70,7 +70,7 @@ class RecoveryActionData(Contract):
             if self.cancelled_at < self.created_at:
                 raise ValueError("cancelled_at cannot precede created_at")
 
-        needs_step_run = self.kind != "claim_retry"
+        needs_step_run = self.kind != "job_reclaim"
         if (self.source_step_run_id is not None) != needs_step_run:
             raise ValueError("source_step_run_id must match the recovery kind")
 

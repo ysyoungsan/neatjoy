@@ -128,14 +128,16 @@ class RecoveryRepository:
 
         Caller MUST hold the Ticket, State, Attempt and relevant StepRun
         locks, and verify the Job is running with an idle next Step and no
-        unfinished StepRun. The block is a conservative manual hold, not a
-        retry authorisation. Its step_key is the next idle Step; there is no
-        source StepRun. Validate before staging either write. Flush both
-        together, leaving commit and rollback to the caller.
+        unfinished StepRun. The block is manual or retry, never authority to
+        execute. For a retry block the coordinator MUST persist its matching
+        pending job_reclaim RecoveryAction in this same transaction before
+        commit. Its step_key identifies the next idle Step; there is no source
+        StepRun. Flush the block and expired Attempt together; roll back the
+        whole transaction on any later scheduling error.
         """
         if not isinstance(block, ExecutionBlock):
             raise TypeError("block must be ExecutionBlock")
-        if (block.policy != "manual" or block.job_id != attempt.job_id
+        if (block.policy not in ("manual", "retry") or block.job_id != attempt.job_id
                 or block.step_key is None or block.source_step_run_id is not None
                 or block.created_at != ended_at):
             raise ValueError("Invalid execution block for expired attempt without running Step")

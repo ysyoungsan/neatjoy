@@ -185,7 +185,7 @@ class RecoveryActionRepository:
     ) -> int:
         """Count only authorised actions; never normal Attempts or probes of due work.
 
-        Claim retry is Job-wide, so step_key must be omitted. The other two
+        Job reclaim is Job-wide, so step_key must be omitted. The other two
         kinds require a Step key. For a budget decision, the caller must hold
         the Ticket lock continuously through the later authorisation commit.
         Missing/wrong-Ticket Jobs raise instead of producing a fresh budget.
@@ -197,9 +197,9 @@ class RecoveryActionRepository:
             raise ValueError("Invalid RecoveryAction kind")
         conditions = [RecoveryAction.job_id == Job.id, RecoveryAction.kind == kind,
                       RecoveryAction.authorised_at.is_not(None)]
-        if kind == "claim_retry":
+        if kind == "job_reclaim":
             if step_key is not None:
-                raise ValueError("Claim retry budget is Job-wide; omit step_key")
+                raise ValueError("Job reclaim budget is Job-wide; omit step_key")
         else:
             key = _STEP_KEY.validate_python(step_key)
             conditions.append(RecoveryAction.step_key == key)
