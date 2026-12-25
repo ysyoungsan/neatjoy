@@ -1,6 +1,7 @@
 """Test real heartbeat threads with injected database transaction doubles."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.repositories.job_attempt import ClaimedJobAttempt
 from backend_core.schemas.state import StateData
+from handlers.registry import HandlerRegistry
 from services import lease_renewal as module
 from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
 
@@ -71,7 +73,7 @@ def renewal_case(monkeypatch):
     case.factory = Mock(side_effect=new_session)
 
     def create(**kwargs):
-        service = LeaseRenewalService(case.factory, claim, **kwargs)
+        service = LeaseRenewalService(case.factory, case.claim, **kwargs)
         case.services.append(service)
         return service
 
@@ -421,3 +423,168 @@ def test_missing_expiry_is_not_confirmation(renewal_case):
     assert service.wait_for_failure(0)
     assert service.last_confirmed_expiry is None
     service.stop()
+
+
+# Stage 9A: same heartbeat lifecycle, but reconciliation is routed exclusively
+# to the service's full locked ownership verification and renewal operation.
+
+
+@pytest.fixture
+def reconciliation_heartbeat_case(renewal_case, monkeypatch):
+    case = renewal_case
+    data = case.claim.state_data.model_dump(mode="json")
+    source_run_id = uuid4()
+    data["jobs"][0]["steps"][0].update(status="running", step_run_id=str(source_run_id))
+    case.claim = replace(case.claim, purpose="reconciliation", attempt_no=2,
+                         state_data=StateData.model_validate(data))
+    case.registry = HandlerRegistry()
+    case.route = Mock(side_effect=AssertionError("The test service must not invoke routing"))
+    case.probe_renew = Mock(return_value=case.now + timedelta(seconds=60))
+    case.recovery_service = Mock(return_value=SimpleNamespace(renew_reconciliation_lease=case.probe_renew))
+    monkeypatch.setattr(module, "JobRecoveryService", case.recovery_service)
+    case.reconciliation_kwargs = dict(action_id=uuid4(), execution_block_id=uuid4(), step_run_id=uuid4(),
+                                      determine_eligible_step=case.route, handler_registry=case.registry)
+
+    def create_probe(**kwargs):
+        return case.create(**{**case.reconciliation_kwargs, **kwargs})
+
+    case.create_probe = create_probe
+    return case
+
+
+def test_probe_heartbeat_dispatches_with_exact_target_scope(reconciliation_heartbeat_case):
+    case = reconciliation_heartbeat_case
+    service = case.create_probe()
+    old_state = case.claim.state_data.model_dump(mode="json")
+
+    def check_not_yet_confirmed():
+        assert service.last_confirmed_expiry is None
+        with pytest.raises(LeaseRenewalError, match="not active and confirmed"):
+            service.assert_healthy()
+
+    case.commit_hook.side_effect = check_not_yet_confirmed
+    case.close_hook.side_effect = check_not_yet_confirmed
+    service.start()
+    service.assert_healthy()
+    assert service.failure is None
+    assert service.last_confirmed_expiry == case.probe_renew.return_value
+    assert case.events == ["session_open", "begin", "commit", "session_close"]
+    assert case.threads[0] != get_ident()
+    case.recovery_service.assert_called_once_with(case.sessions[0], case.route, handler_registry=case.registry)
+    case.probe_renew.assert_called_once_with(
+        ticket_id=case.claim.state_data.ticket.id, job_id=case.claim.job_id,
+        job_attempt_id=case.claim.job_attempt_id, lease_token=case.claim.lease_token,
+        action_id=case.reconciliation_kwargs["action_id"],
+        execution_block_id=case.reconciliation_kwargs["execution_block_id"],
+        step_run_id=case.reconciliation_kwargs["step_run_id"],
+        expected_state_version=case.claim.state_version, lease_duration_seconds=60,
+    )
+    assert case.probe_renew.call_args.kwargs["step_run_id"] != case.claim.state_data.jobs[0].steps[0].step_run_id
+    assert case.claim.state_data.model_dump(mode="json") == old_state
+    case.repository.assert_not_called()
+    case.renew.assert_not_called()
+    case.route.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["action_id", "execution_block_id", "step_run_id"])
+@pytest.mark.parametrize("value", [None, "not-a-uuid"])
+def test_probe_heartbeat_requires_explicit_uuid_scope(reconciliation_heartbeat_case, field, value):
+    case = reconciliation_heartbeat_case
+    with pytest.raises(TypeError, match=field):
+        case.create_probe(**{field: value})
+    case.factory.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("determine_eligible_step", None, "determine_eligible_step"),
+    ("determine_eligible_step", "not callable", "determine_eligible_step"),
+    ("handler_registry", None, "HandlerRegistry"),
+    ("handler_registry", {}, "HandlerRegistry"),
+])
+def test_probe_heartbeat_requires_routing_and_registry(reconciliation_heartbeat_case, field, value, message):
+    case = reconciliation_heartbeat_case
+    with pytest.raises(TypeError, match=message):
+        case.create_probe(**{field: value})
+    case.factory.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["action_id", "execution_block_id", "step_run_id", "determine_eligible_step", "handler_registry"])
+def test_normal_heartbeat_cannot_accept_probe_scope(renewal_case, field):
+    case = renewal_case
+    values = {"action_id": uuid4(), "execution_block_id": uuid4(), "step_run_id": uuid4(),
+              "determine_eligible_step": Mock(), "handler_registry": HandlerRegistry()}
+    with pytest.raises(ValueError, match="not allowed for normal execution"):
+        case.create(**{field: values[field]})
+    case.factory.assert_not_called()
+
+
+def test_heartbeat_rejects_unknown_purpose(renewal_case):
+    case = renewal_case
+    case.claim = replace(case.claim, purpose="unknown")
+    with pytest.raises(ValueError, match="Unsupported JobAttempt purpose"):
+        case.create()
+    case.factory.assert_not_called()
+
+
+def test_probe_periodic_renewal_reuses_scope_but_not_session(reconciliation_heartbeat_case):
+    case = reconciliation_heartbeat_case
+    second_committed = Event()
+
+    def committed():
+        if case.commit_hook.call_count >= 2:
+            second_committed.set()
+
+    case.commit_hook.side_effect = committed
+    service = case.create_probe(lease_duration_seconds=10, renewal_interval_seconds=1,
+                                database_timeout_seconds=1)
+    service.start()
+    assert second_committed.wait(4), "Periodic probe renewal did not run"
+    service.stop()
+    assert service.failure is None
+    assert len(case.sessions) >= 2
+    assert len(set(map(id, case.sessions))) == len(case.sessions)
+    assert set(case.threads) == {case.threads[0]}
+    assert case.probe_renew.call_count == len(case.sessions) == case.recovery_service.call_count
+    assert case.events == ["session_open", "begin", "commit", "session_close"] * len(case.sessions)
+    for call, session in zip(case.recovery_service.call_args_list, case.sessions):
+        assert call.args == (session, case.route)
+        assert call.kwargs == {"handler_registry": case.registry}
+    assert all(call.kwargs == case.probe_renew.call_args_list[0].kwargs for call in case.probe_renew.call_args_list)
+    assert case.probe_renew.call_args.kwargs["lease_duration_seconds"] == 10
+    case.repository.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["ownership", "commit", "close"])
+def test_probe_heartbeat_fails_closed_on_unconfirmed_renewal(reconciliation_heartbeat_case, stage):
+    case = reconciliation_heartbeat_case
+    target = {"ownership": case.probe_renew, "commit": case.commit_hook, "close": case.close_hook}[stage]
+    target.side_effect = ValueError("Sensitive operation details")
+    service = case.create_probe()
+    with pytest.raises(LeaseRenewalError, match="could not be confirmed"):
+        service.start()
+    assert service.wait_for_failure(0)
+    assert service.last_confirmed_expiry is None
+    assert "ValueError" in service.failure and "Sensitive" not in service.failure
+    with pytest.raises(LeaseRenewalError):
+        service.assert_healthy()
+    service.stop()
+    assert case.events == (["session_open", "begin", "commit", "session_close"] if stage == "close" else
+                           ["session_open", "begin", "rollback", "session_close"])
+    case.probe_renew.assert_called_once()
+    case.repository.assert_not_called()
+
+
+def test_probe_heartbeat_stops_on_later_block_or_ownership_change(reconciliation_heartbeat_case):
+    case = reconciliation_heartbeat_case
+    case.probe_renew.side_effect = [case.probe_renew.return_value, ValueError("Execution block has changed")]
+    service = case.create_probe(lease_duration_seconds=10, renewal_interval_seconds=1,
+                                database_timeout_seconds=1)
+    service.start()
+    previous = service.last_confirmed_expiry
+    assert service.wait_for_failure(4)
+    with pytest.raises(LeaseRenewalError):
+        service.assert_healthy()
+    service.stop()
+    assert service.last_confirmed_expiry == previous
+    assert case.probe_renew.call_count == 2
+    case.repository.assert_not_called()

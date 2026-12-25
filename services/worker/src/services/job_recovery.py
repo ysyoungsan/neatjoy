@@ -30,7 +30,9 @@ from backend_core.schemas.statuses import ExecutionPurpose, ExecutionStatus
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 from config import RecoveryBudgetConfig
 from handlers.registry import HandlerRegistry
-from schemas import RecoveryAssessment, RecoveryBudgetAssessment, RecoveryDisposition
+from schemas import (
+    ReconciliationOwnership, RecoveryAssessment, RecoveryBudgetAssessment, RecoveryDisposition,
+)
 
 if TYPE_CHECKING:
     from flows.job_flow import RoutingDecision
@@ -93,7 +95,8 @@ class JobRecoveryService:
     and clear only their matched retry block atomically. A Step retry also
     replaces the selected StepRun and advances State exactly once. Reconciliation
     authorisation establishes probe-only ownership and retains the block,
-    original selected StepRun and State version.
+    original selected StepRun and State version. Verification and renewal
+    re-read that exact authorised probe ownership under the Ticket lock.
     An existing block takes precedence in ordinary assessment, including a
     malformed one. Full output/effect verification and historical auditing
     are later recovery stages. Database/connection errors propagate.
@@ -357,37 +360,10 @@ class JobRecoveryService:
                 raise ValueError(f"RecoveryAction is not a {label}")
             if action.authorised_at is not None or action.cancelled_at is not None:
                 raise ValueError("RecoveryAction is not pending")
-            if (action.execution_block_id != block.id or action.job_id != block.job_id
-                    or action.step_key != block.step_key
-                    or action.source_step_run_id != block.source_step_run_id
-                    or action.created_at < block.created_at):
-                raise ValueError("RecoveryAction does not match execution block")
+            self._validate_action_block_scope(block, action)
 
-            plan = self._load_locked_plan(ticket_id)
-            if isinstance(plan, RecoveryAssessment):
-                raise ValueError(f"{label} is not permitted: {plan.disposition}")
-            if plan.version != expected_state_version:
-                raise ValueError("State version mismatch")
+            plan, step = self._load_action_plan(ticket_id, action, expected_state_version)
             progress = plan.progress
-            if progress.ticket.status != "in_progress":
-                raise ValueError("Ticket is not in_progress")
-            decision = plan.decisions.get(action.job_id)
-            if (decision is None or decision.status != ("recovery_required" if step_recovery else "ready")
-                    or decision.step is None or decision.step.key != action.step_key):
-                raise ValueError(f"{label} does not match the eligible {'interrupted' if step_recovery else 'idle'} Step")
-            step = decision.step
-            if step_recovery:
-                selected = plan.selected.get(action.source_step_run_id)
-                if (selected is None or selected[0] != action.job_id
-                        or selected[1].key != step.key or selected[1].status != "running"):
-                    raise ValueError(f"{label} source does not match the selected running Step")
-                if step.get_recovery_config().policy != policy:
-                    raise ValueError(f"Pinned recovery policy does not permit {label}")
-                if reconciliation:
-                    if self._handlers is None or not self._handlers.supports_reconciliation(step.handler):
-                        raise ValueError("Reconciliation requires a registered reconciliation handler")
-                elif self._handlers is None or not self._handlers.supports_retry(step.handler):
-                    raise ValueError("Step retry requires a registered retry-safe handler")
             attempts, runs, now = self._repository.load_history(
                 {job.id for job in progress.jobs}, set(plan.selected),
                 full_history_job_id=action.job_id,
@@ -451,6 +427,188 @@ class JobRecoveryService:
         else:
             self._blocks.clear_execution_block(ticket_id, block)
         return claim
+
+    def _load_action_plan(
+        self, ticket_id: UUID, action: RecoveryActionData, expected_state_version: int,
+    ) -> tuple[_LockedRecoveryPlan, StepDefinition]:
+        """Shared fresh routing/policy/capability checks for a matched action."""
+        step_recovery = action.kind != "job_reclaim"
+        reconciliation = action.kind == "reconciliation"
+        label = {"job_reclaim": "Job reclaim", "step_retry": "Step retry",
+                 "reconciliation": "Reconciliation"}[action.kind]
+        policy = "reconcile" if reconciliation else "retry"
+        plan = self._load_locked_plan(ticket_id)
+        if isinstance(plan, RecoveryAssessment):
+            raise ValueError(f"{label} is not permitted: {plan.disposition}")
+        if plan.version != expected_state_version:
+            raise ValueError("State version mismatch")
+        progress = plan.progress
+        if progress.ticket.status != "in_progress":
+            raise ValueError("Ticket is not in_progress")
+        decision = plan.decisions.get(action.job_id)
+        if (decision is None or decision.status != ("recovery_required" if step_recovery else "ready")
+                or decision.step is None or decision.step.key != action.step_key):
+            raise ValueError(f"{label} does not match the eligible {'interrupted' if step_recovery else 'idle'} Step")
+        step = decision.step
+        if step_recovery:
+            selected = plan.selected.get(action.source_step_run_id)
+            if (selected is None or selected[0] != action.job_id
+                    or selected[1].key != step.key or selected[1].status != "running"):
+                raise ValueError(f"{label} source does not match the selected running Step")
+            if step.get_recovery_config().policy != policy:
+                raise ValueError(f"Pinned recovery policy does not permit {label}")
+            if reconciliation:
+                if self._handlers is None or not self._handlers.supports_reconciliation(step.handler):
+                    raise ValueError("Reconciliation requires a registered reconciliation handler")
+            elif self._handlers is None or not self._handlers.supports_retry(step.handler):
+                raise ValueError("Step retry requires a registered retry-safe handler")
+        return plan, step
+
+    @staticmethod
+    def _validate_action_block_scope(block: ExecutionBlock, action: RecoveryActionData) -> None:
+        if (action.execution_block_id != block.id or action.job_id != block.job_id
+                or action.step_key != block.step_key
+                or action.source_step_run_id != block.source_step_run_id
+                or action.created_at < block.created_at):
+            raise ValueError("RecoveryAction does not match execution block")
+
+    def verify_reconciliation_ownership(
+        self, *, ticket_id: UUID, job_id: UUID, action_id: UUID,
+        execution_block_id: UUID, job_attempt_id: UUID, step_run_id: UUID,
+        lease_token: UUID, expected_state_version: int,
+    ) -> ReconciliationOwnership:
+        """Verify the exact committed probe in a fresh caller-owned transaction.
+
+        This is a read-only observation. Use only after claim commit (or to
+        investigate an ambiguous commit using retained IDs and token). The
+        block, authorised action, pinned policy/handler and full execution
+        lineage must still agree, and the lease must be live. It is not proof
+        of a business effect, nor permission to start a normal Step. Never
+        invoke a handler while holding these locks. Later guarded operations
+        must repeat verification in their own transaction.
+        """
+        ownership, _, _ = self._inspect_reconciliation_ownership(
+            ticket_id=ticket_id, job_id=job_id, action_id=action_id,
+            execution_block_id=execution_block_id, job_attempt_id=job_attempt_id,
+            step_run_id=step_run_id, lease_token=lease_token,
+            expected_state_version=expected_state_version,
+        )
+        return ownership
+
+    def renew_reconciliation_lease(
+        self, *, ticket_id: UUID, job_id: UUID, action_id: UUID,
+        execution_block_id: UUID, job_attempt_id: UUID, step_run_id: UUID,
+        lease_token: UUID, expected_state_version: int, lease_duration_seconds: int,
+    ) -> datetime:
+        """Renew the already authorised probe, never normal execution ownership.
+
+        Repeat the same locked inspection as verification. Authorisation
+        already consumed the budget; a heartbeat neither counts nor spends
+        another action, even if budget configuration has changed. Only the
+        target Attempt expiry may change. Caller owns the short transaction;
+        commit before relying on the returned expiry, roll back on any error.
+        """
+        if type(lease_duration_seconds) is not int or lease_duration_seconds < 1:
+            raise ValueError("lease_duration_seconds must be a positive integer")
+        duration = timedelta(seconds=lease_duration_seconds)
+        _, attempt, now = self._inspect_reconciliation_ownership(
+            ticket_id=ticket_id, job_id=job_id, action_id=action_id,
+            execution_block_id=execution_block_id, job_attempt_id=job_attempt_id,
+            step_run_id=step_run_id, lease_token=lease_token,
+            expected_state_version=expected_state_version,
+        )
+        return self._attempts.stage_reconciliation_lease_renewal(
+            attempt=attempt, lease_token=lease_token, inspected_at=now, duration=duration,
+        )
+
+    def _inspect_reconciliation_ownership(
+        self, *, ticket_id: UUID, job_id: UUID, action_id: UUID,
+        execution_block_id: UUID, job_attempt_id: UUID, step_run_id: UUID,
+        lease_token: UUID, expected_state_version: int,
+    ) -> tuple[ReconciliationOwnership, JobAttempt, datetime]:
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        for name, value in (
+            ("ticket_id", ticket_id), ("job_id", job_id), ("action_id", action_id),
+            ("execution_block_id", execution_block_id), ("job_attempt_id", job_attempt_id),
+            ("step_run_id", step_run_id), ("lease_token", lease_token),
+        ):
+            if not isinstance(value, UUID):
+                raise TypeError(f"{name} must be a UUID")
+        if type(expected_state_version) is not int or expected_state_version < 1:
+            raise ValueError("expected_state_version must be a positive integer")
+        if session.new or session.dirty or session.deleted:
+            raise RuntimeError("A clean Session is required for reconciliation ownership")
+
+        with session.no_autoflush:
+            block = self._blocks.get_execution_block(ticket_id, for_update=True)
+            if (block is None or block.id != execution_block_id or block.job_id != job_id
+                    or block.policy != "reconcile" or block.error.code != "lease_expired"):
+                raise ValueError("Execution block does not permit reconciliation ownership")
+            # Refuse noncanonical persisted blocks, as at authorisation. This
+            # second read retains the same Ticket lock, before State/history.
+            self._blocks.verify_execution_block(ticket_id, block)
+            action = self._actions.get_action(ticket_id=ticket_id, action_id=action_id)
+            if action is None:
+                raise LookupError("RecoveryAction not found for Ticket")
+            if (action.id != action_id or action.kind != "reconciliation"
+                    or action.authorised_at is None or action.cancelled_at is not None):
+                raise ValueError("RecoveryAction is not an authorised reconciliation")
+            self._validate_action_block_scope(block, action)
+            if (action.target_job_attempt_id != job_attempt_id
+                    or action.target_step_run_id != step_run_id):
+                raise ValueError("Reconciliation target execution IDs do not match RecoveryAction")
+
+            plan, step = self._load_action_plan(ticket_id, action, expected_state_version)
+            attempts, runs, now = self._repository.load_history(
+                {job.id for job in plan.progress.jobs}, set(plan.selected),
+                full_history_job_id=action.job_id,
+            )
+            targets = [attempt for attempt in attempts if attempt.id == job_attempt_id]
+            if len(targets) != 1 or targets[0].job_id != action.job_id:
+                raise ValueError("Reconciliation JobAttempt ownership mismatch")
+            attempt = targets[0]
+            self._attempts.validate_lease_owner(attempt, lease_token=lease_token, purpose="reconciliation")
+            expiry = self._attempts.require_live_lease(attempt, now)
+            if (attempt.error_json is not None or type(attempt.attempt_no) is not int
+                    or not action.not_before <= attempt.started_at <= action.authorised_at <= now):
+                raise ValueError("Invalid reconciliation JobAttempt lifecycle")
+            target_runs = [run for run in runs if run.job_attempt_id == attempt.id]
+            if len(target_runs) != 1:
+                raise ValueError("Reconciliation JobAttempt requires exactly one probe StepRun")
+            probe = target_runs[0]
+            if (probe.id != step_run_id or probe.id in plan.selected
+                    or probe.step_key != step.key or probe.operation_key != f"{job_id}:{step.key}"
+                    or probe.status != "running" or probe.ended_at is not None
+                    or probe.outcome is not None or probe.error_json is not None
+                    or probe.started_at != attempt.started_at):
+                raise ValueError("Invalid reconciliation StepRun ownership or lifecycle")
+
+            # The exact verified pair is the only exception to the ordinary
+            # blocked-history rule. Validate the remaining history just as at
+            # initial authorisation; all other unfinished executions still
+            # fail closed. Do not discard any unrelated run/attempt.
+            prior_attempts = [item for item in attempts if item is not attempt]
+            prior_runs = [item for item in runs if item is not probe]
+            self._validate_history(
+                plan.progress, plan.selected, prior_attempts, prior_runs,
+                blocked_job_id=action.job_id, interrupted_run_id=action.source_step_run_id,
+            )
+            source, source_run = self._validate_recovery_source(
+                plan.progress, block, action, prior_attempts, prior_runs, now,
+                job_attempt_id=job_attempt_id, lease_token=lease_token, step_run_id=step_run_id,
+            )
+            if (source_run is None or probe.operation_key != source_run.operation_key
+                    or attempt.attempt_no != source.attempt_no + 1
+                    or attempt.started_at < source.ended_at):
+                raise ValueError("Reconciliation target does not follow its source execution")
+
+            ownership = ReconciliationOwnership(
+                action=action, block=block, step=step, operation_key=probe.operation_key,
+                state_version=plan.version, state_data=plan.progress, lease_expires_at=expiry,
+            )
+            return ownership, attempt, now
 
     @staticmethod
     def _validate_recovery_source(

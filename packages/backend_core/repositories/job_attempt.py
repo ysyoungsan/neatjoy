@@ -47,8 +47,8 @@ class JobAttemptRepository:
     has persisted logical Job progress. The guarded reclaim staging method
     is used only by the recovery coordinator under its retained locks.
     Step retry and reconciliation staging share recovery claim creation;
-    waiting resumption remains separate. Reconciliation ownership cannot
-    renew or finalise through normal execution methods;
+    waiting resumption remains separate. Reconciliation renewal uses a
+    separate guarded staging boundary, never normal renewal or finalisation;
     none of these methods repairs or resets history. Renewal and normal
     finalisation do not advance State.
 
@@ -427,28 +427,70 @@ class JobAttemptRepository:
         )
         if attempt is None:
             raise LookupError("JobAttempt not found for Ticket and Job")
+        self.validate_lease_owner(attempt, lease_token=lease_token, purpose="execution")
+
+        # Recheck expiry with database time after the locks, including equality.
+        now = session.scalar(select(func.clock_timestamp()))
+        return self._extend_locked_lease(attempt, now=now, duration=duration)
+
+    @staticmethod
+    def validate_lease_owner(
+        attempt: JobAttempt, *, lease_token: UUID, purpose: ExecutionPurpose,
+    ) -> None:
+        """Validate ownership of an already locked and scoped attempt."""
         if attempt.status != "running" or attempt.ended_at is not None:
             raise ValueError("JobAttempt is not running")
         if attempt.lease_token != lease_token:
             raise ValueError("Invalid lease token")
-        if attempt.purpose != "execution":
-            raise ValueError("JobAttempt purpose is not execution")
+        if attempt.purpose != purpose:
+            raise ValueError(f"JobAttempt purpose is not {purpose}")
 
-        # 3. Recheck expiry with database time, including equality. A lease
-        # that expired while waiting for either lock must not be revived.
-        now = session.scalar(select(func.clock_timestamp()))
+    @staticmethod
+    def require_live_lease(attempt: JobAttempt, now: datetime) -> datetime:
+        """Return the persisted expiry only if it is strictly after DB time."""
         if attempt.lease_expires_at is None or attempt.lease_expires_at <= now:
             raise ValueError("Execution lease has expired")
+        return attempt.lease_expires_at
 
-        # 4. A shorter request or an early heartbeat is a valid no-op, not
-        # a reason to reduce the current lease or accumulate extra duration.
+    def _extend_locked_lease(
+        self, attempt: JobAttempt, *, now: datetime, duration: timedelta,
+    ) -> datetime:
+        """Shared non-shortening lease update after purpose-specific checks."""
+        current = self.require_live_lease(attempt, now)
         expires_at = now + duration
-        if expires_at <= attempt.lease_expires_at:
-            return attempt.lease_expires_at
-
+        if expires_at <= current:
+            return current
         attempt.lease_expires_at = expires_at
-        session.flush()
+        self._session.flush()
         return expires_at
+
+    def stage_reconciliation_lease_renewal(
+        self, *, attempt: JobAttempt, lease_token: UUID,
+        inspected_at: datetime, duration: timedelta,
+    ) -> datetime:
+        """Extend a probe lease after the coordinator's full locked inspection.
+
+        Internal write boundary only. The caller must retain the Ticket,
+        State, execution history locks and validated authorised action and
+        block, recheck policy/capability, and use the exact inspected row
+        and DB timestamp. This does not establish reconciliation authority
+        on its own. Re-sample DB time at the write boundary; never revive an
+        expired lease. No State, block, action or source record is changed.
+        The caller owns commit and must roll back on any error.
+        """
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        if not isinstance(lease_token, UUID):
+            raise TypeError("lease_token must be a UUID")
+        if not isinstance(duration, timedelta) or duration <= timedelta(0):
+            raise ValueError("Reconciliation requires a positive lease duration")
+        self.validate_lease_owner(attempt, lease_token=lease_token, purpose="reconciliation")
+        if attempt.error_json is not None:
+            raise ValueError("Running reconciliation JobAttempt has error diagnostics")
+        now = self._session.scalar(select(func.clock_timestamp()))
+        if now < inspected_at or now < attempt.started_at:
+            raise ValueError("Database clock precedes reconciliation inspection")
+        return self._extend_locked_lease(attempt, now=now, duration=duration)
 
     def finalise_attempt(
         self,

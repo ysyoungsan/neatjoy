@@ -1092,3 +1092,83 @@ def test_stage_interrupted_attempt_local_write_guards(retry_attempt_case, proble
     assert attempt_snapshot(case.attempt) == old
     for method in ("add", "flush", "commit", "rollback"):
         getattr(case.session, method).assert_not_called()
+
+
+# Stage 9A: local repository write guards after service-validated probe ownership.
+
+
+@pytest.fixture
+def probe_lease_case(renewal_case):
+    case = renewal_case
+    case.attempt.purpose = "reconciliation"
+    case.session.scalar.side_effect = [case.now]
+    case.probe_args = dict(attempt=case.attempt, lease_token=case.attempt.lease_token,
+                           inspected_at=case.now, duration=timedelta(seconds=60))
+    return case
+
+
+@pytest.mark.parametrize("remaining", [1, 60, 120])
+def test_stage_reconciliation_lease_renewal(probe_lease_case, remaining):
+    case = probe_lease_case
+    case.attempt.lease_expires_at = case.now + timedelta(seconds=remaining)
+    original = attempt_snapshot(case.attempt)
+    state = deepcopy(vars(case.state))
+    expiry = case.now + timedelta(seconds=max(60, remaining))
+    assert case.repository.stage_reconciliation_lease_renewal(**case.probe_args) == expiry
+    original["lease_expires_at"] = expiry
+    assert attempt_snapshot(case.attempt) == original
+    assert vars(case.state) == state
+    assert case.session.flush.call_count == int(remaining < 60)
+    assert "CLOCK_TIMESTAMP()" in sql(case.session.scalar.call_args.args[0])
+    case.session.scalar.assert_called_once()
+    assert_renewal_no_other_operations(case)
+
+
+@pytest.mark.parametrize("problem,error,message", [
+    ("no_transaction", RuntimeError, "active transaction"),
+    ("bad_token", TypeError, "lease_token must be a UUID"),
+    ("wrong_token", ValueError, "Invalid lease token"),
+    ("zero_duration", ValueError, "positive lease duration"),
+    ("bad_duration", ValueError, "positive lease duration"),
+    ("normal_purpose", ValueError, "purpose is not reconciliation"),
+    ("ended", ValueError, "JobAttempt is not running"),
+    ("not_running", ValueError, "JobAttempt is not running"),
+    ("error", ValueError, "error diagnostics"),
+    ("expired", ValueError, "lease has expired"),
+    ("exact_expiry", ValueError, "lease has expired"),
+    ("missing_expiry", ValueError, "lease has expired"),
+    ("regressed_clock", ValueError, "clock precedes"),
+    ("future_start", ValueError, "clock precedes"),
+])
+def test_stage_reconciliation_renewal_local_guards(probe_lease_case, problem, error, message):
+    case = probe_lease_case
+    if problem == "no_transaction":
+        case.session.in_transaction.return_value = False
+    elif problem == "bad_token":
+        case.probe_args["lease_token"] = str(case.attempt.lease_token)
+    elif problem == "wrong_token":
+        case.probe_args["lease_token"] = uuid4()
+    elif problem == "zero_duration":
+        case.probe_args["duration"] = timedelta(0)
+    elif problem == "bad_duration":
+        case.probe_args["duration"] = 60
+    elif problem == "normal_purpose":
+        case.attempt.purpose = "execution"
+    elif problem == "ended":
+        case.attempt.ended_at = case.now
+    elif problem == "not_running":
+        case.attempt.status = "failed"
+    elif problem == "error":
+        case.attempt.error_json = {"code": "handler_error", "message": "Unexpected."}
+    elif problem in ("expired", "exact_expiry", "missing_expiry"):
+        case.attempt.lease_expires_at = None if problem == "missing_expiry" else case.now - timedelta(seconds=int(problem == "expired"))
+    elif problem == "regressed_clock":
+        case.session.scalar.side_effect = [case.now - timedelta(microseconds=1)]
+    else:
+        case.attempt.started_at = case.now + timedelta(seconds=1)
+    before = attempt_snapshot(case.attempt)
+    with pytest.raises(error, match=message):
+        case.repository.stage_reconciliation_lease_renewal(**case.probe_args)
+    assert attempt_snapshot(case.attempt) == before
+    case.session.flush.assert_not_called()
+    assert_renewal_no_other_operations(case)

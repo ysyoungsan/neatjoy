@@ -3938,3 +3938,414 @@ def test_authorised_probe_remains_blocked_to_ordinary_assessment(clean_case):
     reset_inspection(case)
     quarantine(case, message="Reconciliation attempt has no execution block")
     assert_no_probe_calls(case)
+
+
+# Stage 9A: a committed probe retains its exact block and source selection.
+# Use real scheduling + authorisation code to create the mocked saved records.
+
+
+def probe_ownership_reads(case, *, renew_at=None):
+    reset_inspection(case)
+    case.session.execute.side_effect = [case.block_read, case.block_read, case.plan, case.definitions]
+    case.session.scalar.side_effect = [case.action, case.state, case.now]
+    if renew_at is not None:
+        case.session.scalar.side_effect = [case.action, case.state, case.now, renew_at]
+
+
+def prepare_probe_ownership(case, *, index=1, later=False, elapsed=5):
+    case = prepare_authorised_reconciliation(case, index=index, later=later)
+    case.claim = case.service.authorise_reconciliation(**case.args)
+    case.target_attempt = case.session.add.call_args_list[0].args[0]
+    case.target_run = case.session.add.call_args_list[1].args[0]
+    case.attempts.append(case.target_attempt)
+    case.runs.append(case.target_run)
+    case.now = case.lease_start + timedelta(seconds=elapsed)
+    case.ownership_args = {key: value for key, value in case.args.items()
+                           if key not in ("worker_id", "lease_duration_seconds")}
+    case.ownership_args["job_id"] = case.job_id
+    probe_ownership_reads(case)
+    return case
+
+
+def verify_probe(case):
+    return case.service.verify_reconciliation_ownership(**case.ownership_args)
+
+
+def renew_probe(case, duration=60):
+    return case.service.renew_reconciliation_lease(
+        **case.ownership_args, lease_duration_seconds=duration,
+    )
+
+
+def probe_snapshot(case):
+    return (deepcopy(vars(case.state)), deepcopy(case.ticket.execution_block),
+            snapshot(case.attempts), snapshot(case.runs), snapshot([case.action]))
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("later", [False, True])
+def test_verify_committed_probe_ownership(clean_case, index, later):
+    case = prepare_probe_ownership(clean_case, index=index, later=later)
+    successor = add_successor(case)
+    before = probe_snapshot(case)
+    result = verify_probe(case)
+    from schemas import ReconciliationOwnership
+    assert isinstance(result, ReconciliationOwnership)
+    assert result.action == RecoveryActionData.model_validate(case.action, from_attributes=True)
+    assert result.action.target_step_run_id == case.target_run.id
+    assert result.action.target_job_attempt_id == case.target_attempt.id
+    assert result.action.source_step_run_id == case.source_run.id
+    assert result.block == case.block
+    assert result.step == case.workflow.steps[index]
+    assert result.operation_key == case.source_run.operation_key == case.target_run.operation_key
+    assert result.state_version == case.state.version
+    assert result.state_data == StateData.model_validate(case.state.data)
+    assert result.state_data.jobs[0].steps[index].step_run_id == case.source_run.id
+    assert result.state_data.jobs[-1].id == successor
+    assert result.lease_expires_at == case.claim.lease_expires_at
+    assert probe_snapshot(case) == before
+    assert_no_writes(case)
+    assert_no_probe_calls(case)
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("execute", "scalar", "scalars")]
+    assert [name for name, _ in reads] == [
+        "execute", "execute", "scalar", "scalar", "execute", "execute", "scalars", "scalars", "scalar",
+    ]
+    assert all("FOR UPDATE" in sql(reads[i][1]) for i in (0, 1, 3, 6, 7))
+    assert "RECOVERY_ACTIONS" in sql(reads[2][1]) and "JOBS.TICKET_ID" in sql(reads[2][1])
+    assert "CLOCK_TIMESTAMP()" in sql(reads[-1][1])
+    assert all("COUNT(" not in sql(query) for _, query in reads)
+    # Both the failed source and probe's owning attempts are included in
+    # the complete-history query. No selected-run-only shortcut is used.
+    params = reads[7][1].compile(dialect=postgresql.dialect()).params.values()
+    assert any(isinstance(value, (list, set)) and {case.source.id, case.target_attempt.id} <= set(value)
+               for value in params)
+
+
+@pytest.mark.parametrize("remaining", [1, 30, 60, 120])
+def test_reconciliation_heartbeat_only_extends_target_lease(clean_case, remaining):
+    case = prepare_probe_ownership(clean_case)
+    case.target_attempt.lease_expires_at = case.now + timedelta(seconds=remaining)
+    # Budget is already consumed. A reduced limit cannot retroactively
+    # count or cancel an already authorised heartbeat.
+    case.service = JobRecoveryService(case.session, case.route,
+        handler_registry=case.service._handlers,
+        budget_config=RecoveryBudgetConfig(reconciliation_max_attempts=0))
+    probe_ownership_reads(case, renew_at=case.now)
+    expected = probe_snapshot(case)
+    expiry = case.now + timedelta(seconds=max(60, remaining))
+    next(row for row in expected[2] if row["id"] == case.target_attempt.id)["lease_expires_at"] = expiry
+    assert renew_probe(case) == expiry
+    assert probe_snapshot(case) == expected
+    assert case.session.flush.call_count == int(remaining < 60)
+    for method in ("add", "add_all", "delete", "begin", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()
+    assert "CLOCK_TIMESTAMP()" in sql(case.session.scalar.call_args_list[-1].args[0])
+    assert all("COUNT(" not in sql(call.args[0]) for call in case.session.scalar.call_args_list)
+    assert_no_probe_calls(case)
+    # A subsequent read sees the extended expiry, not the original claim.
+    probe_ownership_reads(case)
+    assert verify_probe(case).lease_expires_at == expiry
+    assert_no_writes(case)
+
+
+def test_repeated_reconciliation_renewal_uses_persisted_expiry(clean_case):
+    case = prepare_probe_ownership(clean_case)
+    for _ in range(3):
+        before = case.target_attempt.lease_expires_at
+        case.now += timedelta(seconds=10)
+        probe_ownership_reads(case, renew_at=case.now + timedelta(microseconds=100))
+        expiry = renew_probe(case)
+        assert expiry > before
+        assert case.target_attempt.lease_expires_at == expiry
+        assert case.ticket.execution_block == case.block.model_dump(mode="json")
+        assert case.state.version == case.claim.state_version
+        assert case.action.authorised_at == case.authorised_at
+        assert case.session.flush.call_count == 1
+    assert_no_probe_calls(case)
+
+
+def reject_probe_ownership(case, operation, exception, message):
+    before = probe_snapshot(case)
+    with pytest.raises(exception, match=message):
+        (verify_probe if operation == "verify" else renew_probe)(case)
+    assert probe_snapshot(case) == before
+    assert_no_writes(case)
+    assert_no_probe_calls(case)
+
+
+@pytest.mark.parametrize("operation", ["verify", "renew"])
+@pytest.mark.parametrize("field", ["ticket_id", "job_id", "action_id", "execution_block_id",
+                                   "job_attempt_id", "step_run_id", "lease_token"])
+def test_probe_ownership_requires_uuid_scope(clean_case, operation, field):
+    case = prepare_probe_ownership(clean_case)
+    case.ownership_args[field] = str(case.ownership_args[field])
+    reject_probe_ownership(case, operation, TypeError, field)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, 0, True, -1, "5"])
+def test_probe_ownership_requires_version(clean_case, value):
+    case = prepare_probe_ownership(clean_case)
+    case.ownership_args["expected_state_version"] = value
+    reject_probe_ownership(case, "verify", ValueError, "expected_state_version")
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("duration", [0, -1, True, 1.5, "60", None])
+def test_probe_renewal_requires_positive_integer_duration(clean_case, duration):
+    case = prepare_probe_ownership(clean_case)
+    before = probe_snapshot(case)
+    with pytest.raises(ValueError, match="lease_duration_seconds"):
+        renew_probe(case, duration)
+    assert probe_snapshot(case) == before
+    case.session.execute.assert_not_called()
+    assert_no_writes(case)
+
+
+@pytest.mark.parametrize("problem", ["no_transaction", "new", "dirty", "deleted"])
+def test_probe_renewal_requires_clean_transaction(clean_case, problem):
+    case = prepare_probe_ownership(clean_case)
+    if problem == "no_transaction":
+        case.session.in_transaction.return_value = False
+        message = "active transaction"
+    else:
+        setattr(case.session, problem, {object()})
+        message = "clean Session"
+    reject_probe_ownership(case, "renew", RuntimeError, message)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,error,message", [
+    ("missing_ticket", LookupError, "Ticket not found"),
+    ("unblocked", ValueError, "does not permit reconciliation ownership"),
+    ("legacy", ValueError, "does not permit reconciliation ownership"),
+    ("manual", ValueError, "does not permit reconciliation ownership"),
+    ("retry", ValueError, "does not permit reconciliation ownership"),
+    ("stale_generation", ValueError, "does not permit reconciliation ownership"),
+    ("wrong_job", ValueError, "does not permit reconciliation ownership"),
+    ("wrong_error", ValueError, "does not permit reconciliation ownership"),
+    ("malformed", ValueError, "Field required"),
+    ("noncanonical", ValueError, "execution block has changed"),
+    ("missing_action", LookupError, "RecoveryAction not found"),
+    ("wrong_action_id", ValueError, "not an authorised reconciliation"),
+    ("pending", ValueError, "not an authorised reconciliation"),
+    ("cancelled", ValueError, "not an authorised reconciliation"),
+    ("wrong_kind", ValueError, "not an authorised reconciliation"),
+    ("wrong_action_job", ValueError, "does not match execution block"),
+    ("wrong_action_source", ValueError, "does not match execution block"),
+    ("wrong_action_step", ValueError, "does not match execution block"),
+    ("wrong_action_block", ValueError, "does not match execution block"),
+    ("action_before_block", ValueError, "does not match execution block"),
+    ("wrong_target_attempt", ValueError, "target execution IDs"),
+    ("wrong_target_run", ValueError, "target execution IDs"),
+])
+@pytest.mark.parametrize("operation", ["verify", "renew"])
+def test_probe_ownership_requires_exact_authorised_action_and_block(clean_case, problem, error, message, operation):
+    case = prepare_probe_ownership(clean_case)
+    if problem == "missing_ticket":
+        case.block_read.one_or_none.return_value = None
+    elif problem == "unblocked":
+        case.ticket.execution_block = None
+        case.block_read.one_or_none.return_value = (case.ticket, False)
+    elif problem == "legacy":
+        del case.ticket.execution_block["id"]
+    elif problem in ("manual", "retry"):
+        case.ticket.execution_block["policy"] = problem
+    elif problem == "stale_generation":
+        case.ownership_args["execution_block_id"] = uuid4()
+    elif problem == "wrong_job":
+        case.ownership_args["job_id"] = uuid4()
+    elif problem == "wrong_error":
+        case.ticket.execution_block["error"]["code"] = "external_result_unknown"
+    elif problem == "malformed":
+        case.ticket.execution_block = {}
+    elif problem == "noncanonical":
+        case.ticket.execution_block["created_at"] = case.block.created_at.isoformat()
+    elif problem == "missing_action":
+        case.session.scalar.side_effect = [None]
+    elif problem == "wrong_action_id":
+        case.action.id = uuid4()
+    elif problem in ("pending", "cancelled"):
+        case.action.authorised_at = case.action.target_job_attempt_id = case.action.target_step_run_id = None
+        if problem == "cancelled":
+            case.action.cancelled_at = case.now
+    elif problem == "wrong_kind":
+        case.action.kind = "step_retry"
+    elif problem in ("wrong_action_job", "wrong_action_source", "wrong_action_block"):
+        setattr(case.action, {"wrong_action_job": "job_id", "wrong_action_source": "source_step_run_id",
+                              "wrong_action_block": "execution_block_id"}[problem], uuid4())
+    elif problem == "wrong_action_step":
+        case.action.step_key = "another_step"
+    elif problem == "action_before_block":
+        case.action.created_at = case.block.created_at - timedelta(seconds=1)
+    else:
+        case.ownership_args["job_attempt_id" if problem == "wrong_target_attempt" else "step_run_id"] = uuid4()
+    reject_probe_ownership(case, operation, error, message)
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("stale_state", "State version mismatch"), ("closed", "Ticket is not in_progress"),
+    ("wrong_plan", "quarantine_required"), ("invalid_workflow", "quarantine_required"),
+    ("changed_selection", "selected running Step"), ("idle_step", "eligible interrupted Step"),
+    ("wrong_policy", "Pinned recovery policy"), ("missing_registry", "registered reconciliation handler"),
+    ("normal_only", "registered reconciliation handler"), ("step_key_only", "registered reconciliation handler"),
+])
+def test_probe_renewal_rechecks_state_routing_and_capability(clean_case, problem, message):
+    case = prepare_probe_ownership(clean_case, index=0)
+    if problem == "stale_state":
+        case.state.version += 1
+    elif problem == "closed":
+        case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    elif problem == "wrong_plan":
+        case.plan.all.return_value = [(case.job_id, uuid4())]
+    elif problem == "invalid_workflow":
+        case.definitions.all.return_value = []
+    elif problem == "changed_selection":
+        job(case)["steps"][0]["step_run_id"] = str(case.target_run.id)
+    elif problem == "idle_step":
+        job(case)["steps"][0].update(status="idle", step_run_id=None)
+        route(case, "ready", 0)
+    elif problem == "wrong_policy":
+        configure_recovery(case, 0, "manual")
+        route(case, "recovery_required", 0)
+    else:
+        registry = None if problem == "missing_registry" else HandlerRegistry()
+        if registry is not None:
+            registry.register(case.workflow.steps[0].handler if problem == "normal_only" else case.workflow.steps[0].key,
+                              case.handler, retry_safe=True,
+                              reconciliation_handler=case.probe if problem == "step_key_only" else None)
+        case.service = JobRecoveryService(case.session, case.route, handler_registry=registry)
+    reject_probe_ownership(case, "renew", ValueError, message)
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("missing_target", "JobAttempt ownership mismatch"), ("wrong_target_job", "JobAttempt ownership mismatch"),
+    ("wrong_token", "Invalid lease token"), ("wrong_purpose", "purpose is not reconciliation"),
+    ("ended_target", "JobAttempt is not running"), ("target_error", "JobAttempt lifecycle"),
+    ("expired", "lease has expired"), ("exact_expiry", "lease has expired"), ("missing_expiry", "lease has expired"),
+    ("authorisation_future", "JobAttempt lifecycle"), ("start_before_due", "JobAttempt lifecycle"),
+    ("start_after_auth", "JobAttempt lifecycle"), ("wrong_attempt_no", "does not follow"),
+    ("missing_probe", "exactly one probe StepRun"), ("extra_probe", "exactly one probe StepRun"),
+    ("wrong_run_id", "StepRun ownership or lifecycle"), ("wrong_key", "StepRun ownership or lifecycle"),
+    ("wrong_operation_key", "StepRun ownership or lifecycle"), ("probe_ended", "StepRun ownership or lifecycle"),
+    ("probe_completed", "StepRun ownership or lifecycle"), ("probe_error", "StepRun ownership or lifecycle"),
+    ("probe_outcome", "StepRun ownership or lifecycle"), ("probe_start", "StepRun ownership or lifecycle"),
+    ("competing_attempt", "unfinished JobAttempt"), ("orphan_run", "no running owner"),
+    ("source_missing", "Selected StepRun lineage"), ("source_error", "expired Step block"),
+    ("source_attempt_error", "expired Step block"), ("source_lease", "expired Step block"),
+    ("source_completed", "Selected StepRun lineage"), ("source_operation", "Selected StepRun lineage"),
+    ("later_ended_attempt", "latest source JobAttempt"), ("prefix_overlap", "prefix overlaps"),
+])
+@pytest.mark.parametrize("operation", ["verify", "renew"])
+def test_probe_ownership_rejects_invalid_execution_history(clean_case, problem, message, operation):
+    case = prepare_probe_ownership(clean_case)
+    attempt, probe = case.target_attempt, case.target_run
+    if problem == "missing_target":
+        case.attempts.remove(attempt)
+    elif problem == "wrong_target_job":
+        attempt.job_id = uuid4()
+    elif problem == "wrong_token":
+        case.ownership_args["lease_token"] = uuid4()
+    elif problem == "wrong_purpose":
+        attempt.purpose = "execution"
+    elif problem == "ended_target":
+        attempt.status, attempt.ended_at = "failed", case.now
+    elif problem == "target_error":
+        attempt.error_json = {"code": "handler_error", "message": "Unexpected."}
+    elif problem in ("expired", "exact_expiry", "missing_expiry"):
+        attempt.lease_expires_at = None if problem == "missing_expiry" else case.now - timedelta(seconds=int(problem == "expired"))
+    elif problem == "authorisation_future":
+        case.action.authorised_at = case.now + timedelta(seconds=1)
+    elif problem == "start_before_due":
+        attempt.started_at = case.action.not_before - timedelta(seconds=1)
+    elif problem == "start_after_auth":
+        attempt.started_at = case.action.authorised_at + timedelta(microseconds=1)
+    elif problem == "wrong_attempt_no":
+        attempt.attempt_no += 1
+    elif problem == "missing_probe":
+        case.runs.remove(probe)
+    elif problem == "extra_probe":
+        add_run(case, attempt, index=1, status="failed", select_run=False)
+    elif problem == "wrong_run_id":
+        probe.id = uuid4()
+    elif problem == "wrong_key":
+        probe.step_key = "validate_request"
+    elif problem == "wrong_operation_key":
+        probe.operation_key = "unrelated"
+    elif problem == "probe_ended":
+        probe.ended_at = case.now
+    elif problem == "probe_completed":
+        probe.status = "completed"
+    elif problem == "probe_error":
+        probe.error_json = {"code": "handler_error", "message": "Unexpected."}
+    elif problem == "probe_outcome":
+        probe.outcome = "valid"
+    elif problem == "probe_start":
+        probe.started_at += timedelta(microseconds=1)
+    elif problem == "competing_attempt":
+        add_attempt(case, attempt_no=attempt.attempt_no + 1)
+    elif problem == "orphan_run":
+        add_run(case, case.source, index=0, select_run=False)
+    elif problem == "source_missing":
+        case.runs.remove(case.source_run)
+    elif problem == "source_error":
+        case.source_run.error_json = None
+    elif problem == "source_attempt_error":
+        case.source.error_json = None
+    elif problem == "source_lease":
+        case.source.lease_expires_at = case.now
+    elif problem == "source_completed":
+        case.source_run.status = "completed"
+    elif problem == "source_operation":
+        case.source_run.operation_key = "unrelated"
+    elif problem == "later_ended_attempt":
+        add_attempt(case, status="failed", attempt_no=attempt.attempt_no + 1)
+    else:
+        case.runs[0].ended_at = case.source_run.started_at + timedelta(seconds=1)
+    reject_probe_ownership(case, operation, ValueError, message)
+
+
+@pytest.mark.parametrize("problem,message", [("expires", "lease has expired"), ("regresses", "clock precedes")])
+def test_probe_renewal_rechecks_clock_at_write_boundary(clean_case, problem, message):
+    case = prepare_probe_ownership(clean_case)
+    probe_ownership_reads(case, renew_at=(case.target_attempt.lease_expires_at if problem == "expires"
+                                        else case.now - timedelta(microseconds=1)))
+    reject_probe_ownership(case, "renew", ValueError, message)
+
+
+@pytest.mark.parametrize("phase", ["ticket", "action", "state", "history", "clock", "renew_clock"])
+def test_probe_renewal_database_errors_propagate(clean_case, phase):
+    case = prepare_probe_ownership(clean_case)
+    error = OperationalError("SELECT", {}, RuntimeError("injected connection failure"))
+    if phase == "ticket":
+        case.session.execute.side_effect = error
+    elif phase == "action":
+        case.session.scalar.side_effect = [error]
+    elif phase == "state":
+        case.session.scalar.side_effect = [case.action, error]
+    elif phase == "history":
+        case.session.scalars.side_effect = error
+    elif phase == "clock":
+        case.session.scalar.side_effect = [case.action, case.state, error]
+    else:
+        case.session.scalar.side_effect = [case.action, case.state, case.now, error]
+    reject_probe_ownership(case, "renew", OperationalError, "injected connection failure")
+
+
+def test_probe_renewal_flush_failure_propagates_without_resolving_block(clean_case):
+    case = prepare_probe_ownership(clean_case)
+    probe_ownership_reads(case, renew_at=case.now)
+    before = probe_snapshot(case)
+    case.session.flush.side_effect = RuntimeError("injected renewal flush failure")
+    with pytest.raises(RuntimeError, match="injected renewal flush failure"):
+        renew_probe(case)
+    # Only the target lease is staged; a real caller must roll it back.
+    next(row for row in before[2] if row["id"] == case.target_attempt.id)["lease_expires_at"] = case.now + timedelta(seconds=60)
+    assert probe_snapshot(case) == before
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    assert_no_probe_calls(case)
