@@ -14,7 +14,9 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.execution_block import ExecutionBlockRepository
-from backend_core.repositories.job_attempt import FinalisedJobAttempt
+from backend_core.repositories.job_attempt import (
+    ClaimedJobAttempt, FinalisedJobAttempt, JobAttemptRepository,
+)
 from backend_core.repositories.recovery import RecoveryRepository
 from backend_core.repositories.recovery_action import RecoveryActionRepository
 from backend_core.schemas.errors import ErrorData
@@ -41,6 +43,16 @@ class _RecoveryInspection:
     runs: tuple[StepRun, ...] = ()
     now: datetime | None = None
     step: StepDefinition | None = None
+
+
+@dataclass(frozen=True)
+class _LockedRecoveryPlan:
+    """Validated persistent State and routing under the Ticket/State locks."""
+
+    version: int
+    progress: StateData
+    selected: dict[UUID, tuple[UUID, StepProgress]]
+    decisions: dict[UUID, RoutingDecision]
 
 
 class _InconsistentExecution(ValueError):
@@ -73,11 +85,12 @@ class JobRecoveryService:
     registry, unknown or unsafe handlers stay on manual hold. A reconcile
     policy requires a registered reconciliation handler and independent
     reconciliation budget; otherwise establish a manual block. None of these
-    paths executes a retry or probe, resets a Step, clears a block or recovers
-    a reconciliation attempt.
-    An existing block takes precedence, including a malformed one. Full
-    output/effect verification and historical auditing are later recovery
-    stages. Database/connection errors propagate, not quarantine.
+    scheduling paths executes a retry or probe, resets a Step or clears a
+    block. The separate Job reclaim authorisation establishes new normal
+    ownership and clears only its matched retry block atomically.
+    An existing block takes precedence in ordinary assessment, including a
+    malformed one. Full output/effect verification and historical auditing
+    are later recovery stages. Database/connection errors propagate.
     """
 
     def __init__(
@@ -98,6 +111,7 @@ class JobRecoveryService:
         self._blocks = ExecutionBlockRepository(session)
         self._repository = RecoveryRepository(session)
         self._actions = RecoveryActionRepository(session)
+        self._attempts = JobAttemptRepository(session)
         self._determine_eligible_step = determine_eligible_step
 
     def assess(self, ticket_id: UUID) -> RecoveryAssessment:
@@ -197,6 +211,177 @@ class JobRecoveryService:
             ticket_id=ticket_id, job_id=job_id, kind=kind, step_key=step_key,
             max_actions=limit, authorised_actions=authorised, delay_seconds=delay,
         )
+
+    def authorise_job_reclaim(
+        self,
+        *,
+        ticket_id: UUID,
+        action_id: UUID,
+        execution_block_id: UUID,
+        job_attempt_id: UUID,
+        lease_token: UUID,
+        worker_id: str,
+        expected_state_version: int,
+        lease_duration_seconds: int,
+    ) -> ClaimedJobAttempt:
+        """Authorise one due Job reclaim without running a Step or changing State.
+
+        Re-read all authority under the Ticket lock. IDs and the lease token
+        for the new attempt are caller-allocated and must remain available to
+        investigate ambiguous commits. This operation accepts only a pending
+        job_reclaim action matching the current block generation. It never
+        turns an arbitrary/manual hold into an execution claim.
+
+        The caller MUST use a fresh transaction, roll back on ANY exception
+        (including after a flush), and commit all writes before execution.
+        Reconfirm live ownership after commit; the returned snapshot is not
+        proof of commit or permission to use an expired lease. Rejections
+        leave the existing schedule/block unchanged; cancellation/manual
+        resolution of obsolete actions is a separate operation.
+        """
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        for name, value in (("action_id", action_id), ("execution_block_id", execution_block_id)):
+            if not isinstance(value, UUID):
+                raise TypeError(f"{name} must be a UUID")
+        duration = self._attempts.validate_claim_request(
+            ticket_id=ticket_id, job_attempt_id=job_attempt_id, lease_token=lease_token,
+            worker_id=worker_id, expected_state_version=expected_state_version,
+            lease_duration_seconds=lease_duration_seconds,
+        )
+        if session.new or session.dirty or session.deleted:
+            raise RuntimeError("A clean Session is required for recovery authorisation")
+
+        with session.no_autoflush:
+            block = self._blocks.get_execution_block(ticket_id, for_update=True)
+            if (block is None or block.id != execution_block_id or block.policy != "retry"
+                    or block.source_step_run_id is not None or block.error.code != "lease_expired"):
+                raise ValueError("Execution block does not permit Job reclaim")
+            # All cooperating writers lock the Ticket first. This snapshot is
+            # stable under that lock; authorise_action later locks/rechecks
+            # the action row, after State and execution-history locks.
+            action = self._actions.get_action(ticket_id=ticket_id, action_id=action_id)
+            if action is None:
+                raise LookupError("RecoveryAction not found for Ticket")
+            if action.kind != "job_reclaim":
+                raise ValueError("RecoveryAction is not a Job reclaim")
+            if action.authorised_at is not None or action.cancelled_at is not None:
+                raise ValueError("RecoveryAction is not pending")
+            if (action.execution_block_id != block.id or action.job_id != block.job_id
+                    or action.step_key != block.step_key or action.source_step_run_id is not None
+                    or action.created_at < block.created_at):
+                raise ValueError("RecoveryAction does not match execution block")
+
+            plan = self._load_locked_plan(ticket_id)
+            if isinstance(plan, RecoveryAssessment):
+                raise ValueError(f"Job reclaim is not permitted: {plan.disposition}")
+            if plan.version != expected_state_version:
+                raise ValueError("State version mismatch")
+            progress = plan.progress
+            if progress.ticket.status != "in_progress":
+                raise ValueError("Ticket is not in_progress")
+            decision = plan.decisions.get(action.job_id)
+            if (decision is None or decision.status != "ready" or decision.step is None
+                    or decision.step.key != action.step_key):
+                raise ValueError("Job reclaim does not match the eligible idle Step")
+            attempts, runs, now = self._repository.load_history(
+                {job.id for job in progress.jobs}, set(plan.selected),
+                full_history_job_id=action.job_id,
+            )
+            self._validate_history(
+                progress, plan.selected, attempts, runs, reclaim_job_id=action.job_id,
+            )
+            source = self._validate_reclaim_source(
+                progress, block, action, attempts, runs, now,
+                job_attempt_id=job_attempt_id, lease_token=lease_token,
+            )
+            # Honour the persisted schedule even if the configured delay
+            # changed; current limits are rechecked below.
+            if now < action.not_before:
+                raise ValueError("RecoveryAction is not due")
+            budget = self._assess_locked_budget(
+                ticket_id=ticket_id, job_id=action.job_id, kind="job_reclaim", step=None,
+            )
+            if budget.exhausted:
+                raise ValueError("Job reclaim budget is exhausted")
+
+        # All decision checks passed. These repositories flush in dependency
+        # order but never commit. Keep the block until target ownership and
+        # durable authorisation exist in the SAME transaction.
+        claim = self._attempts.stage_reclaimed_attempt(
+            source=source, progress=progress, state_version=plan.version,
+            job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
+            duration=duration, not_before=action.not_before,
+        )
+        authorised = self._actions.authorise_action(
+            ticket_id=ticket_id, action_id=action_id, execution_block_id=execution_block_id,
+            target_job_attempt_id=claim.job_attempt_id,
+        )
+        if authorised != action.model_copy(update={
+            "authorised_at": authorised.authorised_at, "target_job_attempt_id": claim.job_attempt_id,
+        }):
+            raise ValueError("RecoveryAction changed during Job reclaim")
+        # Detect an already-expired (or clock-regressed) new lease before
+        # removing the guard. The caller must still recheck after commit.
+        if (authorised.authorised_at is None
+                or not claim.lease_expires_at - duration <= authorised.authorised_at < claim.lease_expires_at):
+            raise ValueError("New Job reclaim lease is not valid at authorisation")
+        self._blocks.clear_execution_block(ticket_id, block)
+        return claim
+
+    @staticmethod
+    def _validate_reclaim_source(
+        progress: StateData, block: ExecutionBlock, action: RecoveryActionData,
+        attempts: list[JobAttempt], runs: list[StepRun], now: datetime,
+        *, job_attempt_id: UUID, lease_token: UUID,
+    ) -> JobAttempt:
+        """Validate ended boundary history, rather than replay an old Step."""
+        if any(attempt.id == job_attempt_id or attempt.lease_token == lease_token
+               for attempt in attempts):
+            raise ValueError("Job reclaim requires a fresh attempt ID and lease token")
+        history = [attempt for attempt in attempts if attempt.job_id == action.job_id]
+        source = next((attempt for attempt in history if attempt.id == action.source_job_attempt_id), None)
+        if source is None:
+            raise ValueError("Source JobAttempt does not belong to the Job")
+        numbers = [attempt.attempt_no for attempt in history]
+        if (any(type(number) is not int or number < 1 for number in numbers)
+                or len(numbers) != len(set(numbers)) or source.attempt_no != max(numbers)
+                or source.attempt_no >= 2_147_483_647):
+            raise ValueError("Job reclaim requires a valid latest source JobAttempt")
+        if (source.purpose != "execution" or source.status != "failed"
+                or source.ended_at != block.created_at or source.lease_expires_at is None
+                or not source.started_at <= source.lease_expires_at <= source.ended_at <= now
+                or source.error_json != block.error.model_dump(mode="json")):
+            raise ValueError("Source JobAttempt does not match the expired boundary block")
+
+        # Attempts are serial ownership generations. The old business effect
+        # might outlive a lease, but persisted execution times must agree.
+        ordered = sorted(history, key=lambda attempt: attempt.attempt_no)
+        if any(attempt.ended_at is None or not attempt.started_at <= attempt.ended_at <= now
+               for attempt in ordered) or any(
+                   before.ended_at > after.started_at for before, after in zip(ordered, ordered[1:])
+               ):
+            raise ValueError("Job reclaim attempt history times are inconsistent")
+        owners = {attempt.id: attempt for attempt in history}
+        job = next(item for item in progress.jobs if item.id == action.job_id)
+        steps = {step.key: step for step in job.steps}
+        for run in runs:
+            owner = owners.get(run.job_attempt_id)
+            if owner is None:
+                continue
+            step = steps.get(run.step_key)
+            # A reclaim can resume an untouched Step only. Full history of
+            # this Job catches an earlier unselected run of an idle/skipped
+            # Step; do not interpret that history as a safe first execution.
+            if (step is None or step.status != "completed" or run.ended_at is None
+                    or not owner.started_at <= run.started_at <= run.ended_at <= owner.ended_at
+                    or run.operation_key != f"{action.job_id}:{run.step_key}"):
+                raise ValueError("Job reclaim has inconsistent historical StepRun lineage")
+            if owner.id == source.id:
+                if run.status != "completed" or run.id != step.step_run_id or run.error_json is not None:
+                    raise ValueError("Source JobAttempt has non-completed or unselected StepRun history")
+        return source
 
     def finalise_pending_attempt(
         self,
@@ -400,27 +585,49 @@ class JobRecoveryService:
                 block=block,
             ))
 
+        plan = self._load_locked_plan(ticket_id)
+        if isinstance(plan, RecoveryAssessment):
+            return _RecoveryInspection(plan)
+        try:
+            attempts, runs, now = self._repository.load_history(
+                {job.id for job in plan.progress.jobs}, set(plan.selected),
+            )
+            attempt = self._validate_history(plan.progress, plan.selected, attempts, runs)
+            finding = self._classify(ticket_id, plan.version, plan.progress, plan.decisions, attempt, now)
+            # Reuse the pinned Step matched by routing, without another query.
+            step = (plan.decisions[attempt.job_id].step if attempt is not None
+                    and finding.disposition == "expired_attempt_with_running_step" else None)
+            return _RecoveryInspection(
+                finding, attempt=attempt, runs=tuple(runs), now=now, step=step,
+            )
+        except _InconsistentExecution as exc:
+            return _RecoveryInspection(self._quarantine(
+                ticket_id, plan.version, "inconsistent_execution", str(exc),
+            ))
+
+    def _load_locked_plan(self, ticket_id: UUID) -> _LockedRecoveryPlan | RecoveryAssessment:
+        """Shared State/Workflow validation after the caller locks Ticket."""
         state, jobs = self._repository.load_plan(ticket_id)
         if state is None:
             if jobs:
-                return _RecoveryInspection(self._quarantine(ticket_id, None, "missing_state",
-                                        "Persisted Jobs exist without State."))
+                return self._quarantine(ticket_id, None, "missing_state",
+                                        "Persisted Jobs exist without State.")
             # TicketFlowManager must still validate the pinned initialisation
             # plan. A missing State alone is not corruption on a new Ticket.
-            return _RecoveryInspection(RecoveryAssessment("not_initialised", ticket_id))
+            return RecoveryAssessment("not_initialised", ticket_id)
 
         version = state.version
         try:
             progress = StateData.model_validate(state.data)
         except ValidationError:
-            return _RecoveryInspection(self._quarantine(ticket_id, version, "invalid_state",
-                                    "Persisted State cannot be validated."))
+            return self._quarantine(ticket_id, version, "invalid_state",
+                                    "Persisted State cannot be validated.")
         if type(version) is not int or version < 1 or progress.ticket.id != ticket_id:
-            return _RecoveryInspection(self._quarantine(ticket_id, version, "invalid_state",
-                                    "State identity or version is inconsistent."))
+            return self._quarantine(ticket_id, version, "invalid_state",
+                                    "State identity or version is inconsistent.")
         if jobs != {job.id: job.workflow_id for job in progress.jobs}:
-            return _RecoveryInspection(self._quarantine(ticket_id, version, "inconsistent_job_plan",
-                                    "Persisted Jobs do not match State."))
+            return self._quarantine(ticket_id, version, "inconsistent_job_plan",
+                                    "Persisted Jobs do not match State.")
 
         workflow_ids = set(jobs.values())
         raw_workflows = self._repository.load_workflows(workflow_ids)
@@ -430,24 +637,14 @@ class JobRecoveryService:
                 for record_id in workflow_ids
             }
         except (KeyError, ValidationError):
-            return _RecoveryInspection(self._quarantine(ticket_id, version, "invalid_workflow",
-                                    "A pinned Workflow is missing or cannot be validated."))
+            return self._quarantine(ticket_id, version, "invalid_workflow",
+                                    "A pinned Workflow is missing or cannot be validated.")
 
         try:
             selected, decisions = self._validate_progress(progress, workflows)
-            attempts, runs, now = self._repository.load_history(set(jobs), set(selected))
-            attempt = self._validate_history(progress, selected, attempts, runs)
-            finding = self._classify(ticket_id, version, progress, decisions, attempt, now)
-            # _validate_progress has matched the router's Step to the pinned
-            # definition. Retain it for the budget and handler capability
-            # checks rather than re-reading the Workflow or re-routing.
-            step = (decisions[attempt.job_id].step if attempt is not None
-                    and finding.disposition == "expired_attempt_with_running_step" else None)
-            return _RecoveryInspection(
-                finding, attempt=attempt, runs=tuple(runs), now=now, step=step,
-            )
         except _InconsistentExecution as exc:
-            return _RecoveryInspection(self._quarantine(ticket_id, version, "inconsistent_execution", str(exc)))
+            return self._quarantine(ticket_id, version, "inconsistent_execution", str(exc))
+        return _LockedRecoveryPlan(version, progress, selected, decisions)
 
     def _validate_progress(
         self, progress: StateData, workflows: dict[UUID, WorkflowDefinition],
@@ -521,6 +718,7 @@ class JobRecoveryService:
     def _validate_history(
         progress: StateData, selected: dict[UUID, tuple[UUID, StepProgress]],
         attempts: list[JobAttempt], runs: list[StepRun],
+        *, reclaim_job_id: UUID | None = None,
     ) -> JobAttempt | None:
         jobs = {job.id: job for job in progress.jobs}
         attempts_by_id = {attempt.id: attempt for attempt in attempts}
@@ -537,6 +735,8 @@ class JobRecoveryService:
         if len(live) > 1:
             raise _InconsistentExecution("Ticket has multiple unfinished JobAttempts.")
         attempt = live[0] if live else None
+        if reclaim_job_id is not None and attempt is not None:
+            raise _InconsistentExecution("Job reclaim cannot compete with an unfinished JobAttempt.")
         if attempt is not None:
             if attempt.purpose != "execution":
                 raise _InconsistentExecution("Reconciliation attempt has no execution block.")
@@ -563,6 +763,13 @@ class JobRecoveryService:
 
         running_jobs = [job for job in progress.jobs if job.status == "running"]
         if attempt is None:
+            if reclaim_job_id is not None:
+                if [job.id for job in running_jobs] != [reclaim_job_id]:
+                    raise _InconsistentExecution("Job reclaim requires exactly its blocked running Job.")
+                # The matched block and pending action explain this otherwise
+                # invalid missing owner. Source and full Job history checks
+                # remain mandatory in the separate authorisation path.
+                return None
             if running_jobs:
                 raise _InconsistentExecution("Running Job has no unfinished JobAttempt.")
             return None

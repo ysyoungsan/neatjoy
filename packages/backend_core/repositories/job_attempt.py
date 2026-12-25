@@ -43,9 +43,10 @@ class JobAttemptRepository:
 
     Supports first execution claims on an initialised, in-progress Ticket,
     normal lease renewal, and normal finalisation after StepRunRepository
-    has persisted logical Job progress. Waiting resumption, interrupted
-    claims, retries and reconciliation require separate operations; these
-    methods must never repair or reset their history. Renewal and normal
+    has persisted logical Job progress. The guarded reclaim staging method
+    is used only by the recovery coordinator under its retained locks.
+    Waiting resumption, Step retries and reconciliation remain separate;
+    none of these methods repairs or resets history. Renewal and normal
     finalisation do not advance State.
 
     All cooperating writers must acquire the Ticket row lock first. The
@@ -80,19 +81,13 @@ class JobAttemptRepository:
         if not session.in_transaction():
             raise RuntimeError("An active transaction is required")
 
-        for field, value in (
-            ("ticket_id", ticket_id), ("job_id", job_id),
-            ("job_attempt_id", job_attempt_id), ("lease_token", lease_token),
-        ):
-            if not isinstance(value, UUID):
-                raise TypeError(f"{field} must be a UUID")
-        if not isinstance(worker_id, str) or not worker_id.strip() or len(worker_id) > 150:
-            raise ValueError("worker_id must contain 1 to 150 characters")
-        if type(expected_state_version) is not int or expected_state_version < 1:
-            raise ValueError("expected_state_version must be a positive integer")
-        if type(lease_duration_seconds) is not int or lease_duration_seconds < 1:
-            raise ValueError("lease_duration_seconds must be a positive integer")
-        duration = timedelta(seconds=lease_duration_seconds)
+        if not isinstance(job_id, UUID):
+            raise TypeError("job_id must be a UUID")
+        duration = self.validate_claim_request(
+            ticket_id=ticket_id, job_attempt_id=job_attempt_id, lease_token=lease_token,
+            worker_id=worker_id, expected_state_version=expected_state_version,
+            lease_duration_seconds=lease_duration_seconds,
+        )
 
         # 1. Ticket first. A SQL predicate distinguishes absent row, SQL NULL
         # and any non-null block without depending on JSON or State parsing.
@@ -194,29 +189,108 @@ class JobAttemptRepository:
         # 4. Use database time after all checks. Only the first claim is
         # supported here, so attempt_no is 1, not an inferred retry count.
         now = session.scalar(select(func.clock_timestamp()))
-        expires_at = now + duration
         data = progress.model_dump(mode="json")
         data["jobs"][index]["status"] = "running"
         updated = StateData.model_validate(data)
         updated_data = updated.model_dump(mode="json")
         version = state.version + 1
 
-        attempt = JobAttempt(
-            id=job_attempt_id, job_id=job_id, attempt_no=1,
-            purpose="execution", status="running", started_at=now, ended_at=None,
-            worker_id=worker_id, lease_token=lease_token,
-            lease_expires_at=expires_at, error_json=None,
+        claim = self._stage_execution_attempt(
+            job_id=job_id, job_attempt_id=job_attempt_id, attempt_no=1,
+            lease_token=lease_token, worker_id=worker_id, now=now, duration=duration,
+            state_version=version, progress=updated,
         )
-        session.add(attempt)
         state.data = updated_data
         state.version = version
         session.flush()
+        return claim
 
+    @staticmethod
+    def validate_claim_request(
+        *, ticket_id: UUID, job_attempt_id: UUID, lease_token: UUID,
+        worker_id: str, expected_state_version: int, lease_duration_seconds: int,
+    ) -> timedelta:
+        """Shared request validation for first claims and recovery claims."""
+        for field, value in (
+            ("ticket_id", ticket_id), ("job_attempt_id", job_attempt_id),
+            ("lease_token", lease_token),
+        ):
+            if not isinstance(value, UUID):
+                raise TypeError(f"{field} must be a UUID")
+        if not isinstance(worker_id, str) or not worker_id.strip() or len(worker_id) > 150:
+            raise ValueError("worker_id must contain 1 to 150 characters")
+        if type(expected_state_version) is not int or expected_state_version < 1:
+            raise ValueError("expected_state_version must be a positive integer")
+        if type(lease_duration_seconds) is not int or lease_duration_seconds < 1:
+            raise ValueError("lease_duration_seconds must be a positive integer")
+        return timedelta(seconds=lease_duration_seconds)
+
+    def _stage_execution_attempt(
+        self, *, job_id: UUID, job_attempt_id: UUID, attempt_no: int,
+        lease_token: UUID, worker_id: str, now: datetime, duration: timedelta,
+        state_version: int, progress: StateData,
+    ) -> ClaimedJobAttempt:
+        """Construct and add ownership after the operation-specific checks."""
+        expires_at = now + duration
+        self._session.add(JobAttempt(
+            id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
+            purpose="execution", status="running", started_at=now, ended_at=None,
+            worker_id=worker_id, lease_token=lease_token,
+            lease_expires_at=expires_at, error_json=None,
+        ))
         return ClaimedJobAttempt(
-            job_attempt_id=job_attempt_id, job_id=job_id, attempt_no=1,
+            job_attempt_id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
             lease_token=lease_token, lease_expires_at=expires_at,
-            state_version=version, state_data=updated,
+            state_version=state_version, state_data=progress,
         )
+
+    def stage_reclaimed_attempt(
+        self, *, source: JobAttempt, progress: StateData, state_version: int,
+        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
+        duration: timedelta, not_before: datetime,
+    ) -> ClaimedJobAttempt:
+        """Insert a normal execution attempt for an already validated Job reclaim.
+
+        Internal write boundary, NOT a standalone recovery or claim API. The
+        coordinator must hold the Ticket, State and history locks, verify the
+        current block and pending action, latest source attempt, routing,
+        absence of unfinished work, fresh IDs/token, due time and budget. All
+        arguments must be from that locked inspection or a validated claim
+        request. The coordinator MUST authorise the action and clear the exact
+        block before committing the same transaction. On any error roll back
+        the entire transition. Do not start work or change State here.
+        """
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        if (source.status != "failed" or source.purpose != "execution"
+                or source.ended_at is None or source.lease_expires_at is None
+                or not source.started_at <= source.lease_expires_at <= source.ended_at
+                or type(source.attempt_no) is not int
+                or not 1 <= source.attempt_no < 2_147_483_647):
+            raise ValueError("Invalid source JobAttempt for Job reclaim")
+        if not isinstance(duration, timedelta) or duration <= timedelta(0):
+            raise ValueError("Job reclaim requires a positive lease duration")
+        if job_attempt_id == source.id or lease_token == source.lease_token:
+            raise ValueError("Job reclaim requires a fresh attempt ID and lease token")
+        job = next((item for item in progress.jobs if item.id == source.job_id), None)
+        if (progress.ticket.status != "in_progress" or job is None or job.status != "running"
+                or any(step.status not in ("completed", "skipped", "idle") for step in job.steps)
+                or not any(step.status == "idle" for step in job.steps)):
+            raise ValueError("Job reclaim requires an in-progress Ticket at a Step boundary")
+        # Allocate a full lease as late as possible, after the coordinator's
+        # checks. Do not use the earlier inspection time as its start time.
+        now = session.scalar(select(func.clock_timestamp()))
+        if now < not_before or now < source.ended_at:
+            raise ValueError("Job reclaim is not due")
+        claim = self._stage_execution_attempt(
+            job_id=source.job_id, job_attempt_id=job_attempt_id,
+            attempt_no=source.attempt_no + 1, lease_token=lease_token,
+            worker_id=worker_id, now=now, duration=duration,
+            state_version=state_version, progress=progress,
+        )
+        session.flush()
+        return claim
 
     def renew_lease(
         self,

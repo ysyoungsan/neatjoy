@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.recovery_action import RecoveryAction
 from backend_core.db.models.step_run import StepRun
-from backend_core.repositories.job_attempt import FinalisedJobAttempt
+from backend_core.repositories.job_attempt import ClaimedJobAttempt, FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryRepository
 from config import RecoveryBudgetConfig
 from handlers.registry import HandlerRegistry
@@ -2579,3 +2579,471 @@ def test_reconciliation_scheduling_failure_requires_whole_transaction_rollback(c
         case.session.add.assert_not_called()
     handler.assert_not_called()
     probe.assert_not_called()
+
+
+# Authorised Job reclaim. The same caller transaction keeps the Ticket lock
+# through the attempt insertion, action authorisation and exact block clear.
+# Mocked Sessions verify ordering, not PostgreSQL rollback/serialization.
+
+
+def prepare_authorised_reclaim(case, *, index=1, later=False, used=0, overdue=0):
+    source = prepare_running(case, phase="before_step" if index == 0 else "between_steps")
+    source.status = "failed"
+    source.ended_at = case.now
+    source.error_json = {"code": "lease_expired", "message": "Execution lease has expired."}
+    if later:
+        source.attempt_no = 2
+        prior = add_attempt(case, status="failed", attempt_no=1)
+        prior.started_at = source.started_at - timedelta(minutes=5)
+        prior.ended_at = source.started_at - timedelta(seconds=1)
+        prior.lease_expires_at = prior.ended_at
+        if index:
+            completed = case.runs[0]
+            completed.job_attempt_id = prior.id
+            completed.started_at = prior.started_at + timedelta(seconds=1)
+            completed.ended_at = prior.ended_at
+    block = ExecutionBlock(
+        id=uuid4(), job_id=case.job_id, step_key=case.workflow.steps[index].key,
+        policy="retry", error=ErrorData.model_validate(source.error_json), created_at=case.now,
+    )
+    pending = RecoveryActionData(
+        id=uuid4(), kind="job_reclaim", job_id=case.job_id, step_key=block.step_key,
+        source_job_attempt_id=source.id, execution_block_id=block.id,
+        created_at=case.now, not_before=case.now + timedelta(seconds=15),
+    )
+    case.ticket.execution_block = block.model_dump(mode="json")
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.action = RecoveryAction(**pending.model_dump(mode="python"))
+    case.source = source
+    case.block = block
+    case.pending = pending
+    case.now = pending.not_before + timedelta(seconds=overdue)
+    case.lease_start = case.now + timedelta(seconds=1)
+    case.authorised_at = case.lease_start + timedelta(microseconds=100)
+    case.args = dict(ticket_id=case.ticket_id, action_id=pending.id, execution_block_id=block.id,
+                     job_attempt_id=uuid4(), lease_token=uuid4(), worker_id="recovery-worker",
+                     expected_state_version=case.state.version, lease_duration_seconds=60)
+    authorisation_reads(case, used=used)
+    return case
+
+
+def authorisation_reads(case, *, used=0):
+    reset_inspection(case)
+    case.session.execute.side_effect = [case.block_read, case.plan, case.definitions,
+                                        case.block_read, case.block_read]
+    case.session.scalar.side_effect = [case.action, case.state, case.now, used,
+                                       case.lease_start, case.action,
+                                       case.args["job_attempt_id"], case.authorised_at]
+
+
+def reject_job_reclaim(case, exception, message):
+    before_action = snapshot([case.action])
+    before_block = deepcopy(case.ticket.execution_block)
+    reject_finalisation(case, case.args, exception, message,
+                        operation=case.service.authorise_job_reclaim)
+    assert snapshot([case.action]) == before_action
+    assert case.ticket.execution_block == before_block
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("later", [False, True])
+@pytest.mark.parametrize("overdue", [0, 30])
+def test_authorise_job_reclaim(clean_case, index, later, overdue):
+    case = prepare_authorised_reclaim(clean_case, index=index, later=later, overdue=overdue, used=2)
+    before_state = deepcopy(vars(case.state))
+    before_runs, before_attempts = snapshot(case.runs), snapshot(case.attempts)
+    if index:
+        case.state.data["outputs"]["existing_output"] = str(uuid4())
+        before_state = deepcopy(vars(case.state))
+    before_block = deepcopy(case.ticket.execution_block)
+    expected_action = case.pending.model_copy(update={
+        "authorised_at": case.authorised_at, "target_job_attempt_id": case.args["job_attempt_id"],
+    })
+
+    def verify_flush():
+        case.session.add.assert_called_once()
+        new_attempt = case.session.add.call_args.args[0]
+        assert isinstance(new_attempt, JobAttempt)
+        assert new_attempt.status == "running" and new_attempt.purpose == "execution"
+        assert new_attempt.id == case.args["job_attempt_id"]
+        assert new_attempt.job_id == case.job_id
+        assert new_attempt.attempt_no == case.source.attempt_no + 1
+        assert new_attempt.started_at == case.lease_start
+        assert new_attempt.lease_expires_at == case.lease_start + timedelta(seconds=60)
+        assert new_attempt.lease_token == case.args["lease_token"]
+        assert new_attempt.worker_id == case.args["worker_id"]
+        assert new_attempt.ended_at is None and new_attempt.error_json is None
+        flush_number = case.session.flush.call_count
+        assert case.ticket.execution_block == (None if flush_number == 3 else before_block)
+        saved = RecoveryActionData.model_validate(case.action, from_attributes=True)
+        assert saved == (case.pending if flush_number == 1 else expected_action)
+        assert snapshot(case.runs) == before_runs and snapshot(case.attempts) == before_attempts
+        assert vars(case.state) == before_state
+
+    case.session.flush.side_effect = verify_flush
+    claim = case.service.authorise_job_reclaim(**case.args)
+    assert claim == ClaimedJobAttempt(
+        case.args["job_attempt_id"], case.job_id, case.source.attempt_no + 1,
+        case.args["lease_token"], case.lease_start + timedelta(seconds=60),
+        case.state.version, StateData.model_validate(case.state.data),
+    )
+    assert case.session.flush.call_count == 3
+    verify_flush()
+    for method in ("add_all", "delete", "begin", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("execute", "scalar", "scalars")]
+    assert [name for name, _ in reads] == [
+        "execute", "scalar", "scalar", "execute", "execute", "scalars", "scalars",
+        "scalar", "scalar", "scalar", "execute", "scalar", "scalar", "scalar", "execute",
+    ]
+    assert "FOR UPDATE" in sql(reads[0][1])
+    assert "NEATJOY.RECOVERY_ACTIONS" in sql(reads[1][1])
+    assert "NEATJOY.JOBS.TICKET_ID =" in sql(reads[1][1])
+    assert "FOR UPDATE" in sql(reads[2][1])
+    assert "FOR UPDATE OF JOB_ATTEMPTS" in sql(reads[5][1]).replace("NEATJOY.", "")
+    assert "FOR UPDATE OF STEP_RUNS" in sql(reads[6][1]).replace("NEATJOY.", "")
+    params = reads[6][1].compile(dialect=postgresql.dialect()).params.values()
+    assert any(isinstance(value, (set, list)) and case.source.id in value for value in params)
+    count = reads[8][1]
+    assert "AUTHORISED_AT IS NOT NULL" in sql(count)
+    assert "RECOVERY_ACTIONS.STEP_KEY =" not in sql(count)
+    assert set(count.compile(dialect=postgresql.dialect()).params.values()) == {
+        case.ticket_id, case.job_id, "job_reclaim",
+    }
+    assert all("CLOCK_TIMESTAMP()" in sql(reads[i][1]) for i in (7, 9, 13))
+    assert "FOR UPDATE OF RECOVERY_ACTIONS" in sql(reads[11][1]).replace("NEATJOY.", "")
+    assert "FOR UPDATE" in sql(reads[14][1])
+    assert case.route.call_count == 1
+
+
+@pytest.mark.parametrize("field", ["ticket_id", "action_id", "execution_block_id", "job_attempt_id", "lease_token"])
+def test_reclaim_authorisation_requires_uuid(clean_case, field):
+    case = prepare_authorised_reclaim(clean_case)
+    case.args[field] = str(case.args[field])
+    reject_job_reclaim(case, TypeError, field)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [("lease_duration_seconds", 0), ("lease_duration_seconds", True),
+                                         ("lease_duration_seconds", "60"), ("expected_state_version", 0),
+                                         ("expected_state_version", False), ("worker_id", " "),
+                                         ("worker_id", "x" * 151)])
+def test_reclaim_authorisation_validates_claim_request(clean_case, field, value):
+    case = prepare_authorised_reclaim(clean_case)
+    case.args[field] = value
+    reject_job_reclaim(case, ValueError, field)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["transaction", "new", "dirty", "deleted"])
+def test_reclaim_authorisation_requires_clean_transaction(clean_case, problem):
+    case = prepare_authorised_reclaim(clean_case)
+    if problem == "transaction":
+        case.session.in_transaction.return_value = False
+        message = "active transaction"
+    else:
+        setattr(case.session, problem, {object()})
+        message = "clean Session"
+    reject_job_reclaim(case, RuntimeError, message)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,exception,message", [
+    ("missing_ticket", LookupError, "Ticket not found"),
+    ("unblocked", ValueError, "does not permit Job reclaim"),
+    ("manual", ValueError, "does not permit Job reclaim"),
+    ("stale_block", ValueError, "does not permit Job reclaim"),
+    ("running_source", ValueError, "does not permit Job reclaim"),
+    ("wrong_error", ValueError, "does not permit Job reclaim"),
+    ("malformed", ValueError, "Field required"),
+    ("missing_action", LookupError, "RecoveryAction not found"),
+    ("wrong_kind", ValueError, "not a Job reclaim"),
+    ("cancelled", ValueError, "not pending"),
+    ("authorised", ValueError, "not pending"),
+    ("wrong_generation", ValueError, "does not match execution block"),
+    ("wrong_job", ValueError, "does not match execution block"),
+    ("wrong_step", ValueError, "does not match execution block"),
+    ("before_block", ValueError, "does not match execution block"),
+])
+def test_reclaim_authorisation_requires_matching_pending_action(clean_case, problem, exception, message):
+    case = prepare_authorised_reclaim(clean_case)
+    if problem == "missing_ticket":
+        case.block_read.one_or_none.return_value = None
+    elif problem == "unblocked":
+        case.block_read.one_or_none.return_value = (case.ticket, False)
+    elif problem == "manual":
+        case.ticket.execution_block["policy"] = "manual"
+    elif problem == "stale_block":
+        case.args["execution_block_id"] = uuid4()
+    elif problem == "running_source":
+        case.ticket.execution_block["source_step_run_id"] = str(uuid4())
+    elif problem == "wrong_error":
+        case.ticket.execution_block["error"]["code"] = "invalid_state"
+    elif problem == "malformed":
+        case.ticket.execution_block = {}
+    elif problem == "missing_action":
+        case.session.scalar.side_effect = [None]
+    elif problem == "wrong_kind":
+        case.action.kind = "step_retry"
+        case.action.source_step_run_id = uuid4()
+    elif problem == "cancelled":
+        case.action.cancelled_at = case.now
+    elif problem == "authorised":
+        case.action.authorised_at = case.now
+        case.action.target_job_attempt_id = uuid4()
+    elif problem == "wrong_generation":
+        case.action.execution_block_id = uuid4()
+    elif problem == "wrong_job":
+        case.action.job_id = uuid4()
+    elif problem == "wrong_step":
+        case.action.step_key = "unrelated"
+    else:
+        case.action.created_at = case.block.created_at - timedelta(seconds=1)
+    reject_job_reclaim(case, exception, message)
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("stale_version", "State version mismatch"), ("missing_state", "quarantine_required"),
+    ("invalid_state", "quarantine_required"), ("wrong_plan", "quarantine_required"),
+    ("invalid_workflow", "quarantine_required"), ("closed", "Ticket is not in_progress"),
+    ("running_step", "eligible idle Step"), ("wrong_step", "eligible idle Step"),
+    ("idle_job", "Idle Job has existing attempt history"),
+])
+def test_reclaim_authorisation_revalidates_state_and_pinned_routing(clean_case, problem, message):
+    case = prepare_authorised_reclaim(clean_case)
+    if problem == "stale_version":
+        case.state.version += 1
+    elif problem == "missing_state":
+        case.session.scalar.side_effect = [case.action, None]
+    elif problem == "invalid_state":
+        case.state.data = {}
+    elif problem == "wrong_plan":
+        case.plan.all.return_value = [(case.job_id, uuid4())]
+    elif problem == "invalid_workflow":
+        case.definitions.all.return_value = []
+    elif problem == "closed":
+        case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    elif problem == "running_step":
+        job(case)["steps"][1].update(status="running", step_run_id=str(uuid4()))
+        route(case, "recovery_required", 1)
+    elif problem == "wrong_step":
+        # Keep routing valid for a fresh idle next Step, but change the
+        # schedule/block together to a different Step key.
+        case.action.step_key = "unrelated"
+        case.ticket.execution_block["step_key"] = "unrelated"
+    else:
+        case = prepare_idle_reclaim_state(case)
+    reject_job_reclaim(case, ValueError, message)
+
+
+def prepare_idle_reclaim_state(case):
+    # Make the Job's entire logical progress untouched, while retaining ended
+    # execution history and the stale schedule for the first Step.
+    job(case)["status"] = "idle"
+    for step in job(case)["steps"]:
+        step.update(status="idle", step_run_id=None, outcome=None)
+    case.action.step_key = case.workflow.steps[0].key
+    case.ticket.execution_block["step_key"] = case.action.step_key
+    route(case, "ready", 0)
+    return case
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("missing_source", "Source JobAttempt does not belong"),
+    ("later_attempt", "valid latest source JobAttempt"),
+    ("duplicate_number", "valid latest source JobAttempt"),
+    ("invalid_number", "valid latest source JobAttempt"),
+    ("number_overflow", "valid latest source JobAttempt"),
+    ("wrong_purpose", "does not match the expired boundary block"),
+    ("wrong_status", "does not match the expired boundary block"),
+    ("wrong_end", "does not match the expired boundary block"),
+    ("wrong_error", "does not match the expired boundary block"),
+    ("active_lease", "does not match the expired boundary block"),
+    ("missing_expiry", "does not match the expired boundary block"),
+    ("old_id", "fresh attempt ID and lease token"),
+    ("old_token", "fresh attempt ID and lease token"),
+    ("live_attempt", "unfinished JobAttempt"),
+    ("orphan_run", "no running owner"),
+    ("wrong_operation", "Selected StepRun lineage"),
+    ("missing_run", "Selected StepRun lineage"),
+    ("idle_history", "inconsistent historical StepRun lineage"),
+    ("extra_source_run", "non-completed or unselected"),
+    ("wrong_run_time", "inconsistent historical StepRun lineage"),
+    ("overlapping_attempts", "attempt history times are inconsistent"),
+])
+def test_reclaim_authorisation_rejects_inconsistent_history(clean_case, problem, message):
+    case = prepare_authorised_reclaim(clean_case)
+    source = case.source
+    if problem == "missing_source":
+        case.action.source_job_attempt_id = uuid4()
+    elif problem in ("later_attempt", "duplicate_number"):
+        add_attempt(case, status="failed", attempt_no=2 if problem == "later_attempt" else 1)
+    elif problem in ("invalid_number", "number_overflow"):
+        source.attempt_no = 0 if problem == "invalid_number" else 2_147_483_647
+    elif problem == "wrong_purpose":
+        source.purpose = "reconciliation"
+    elif problem == "wrong_status":
+        source.status = "completed"
+    elif problem == "wrong_end":
+        source.ended_at -= timedelta(seconds=1)
+    elif problem == "wrong_error":
+        source.error_json = {"code": "handler_error", "message": "Different failure."}
+    elif problem in ("active_lease", "missing_expiry"):
+        source.lease_expires_at = case.now if problem == "active_lease" else None
+    elif problem == "old_id":
+        case.args["job_attempt_id"] = source.id
+    elif problem == "old_token":
+        case.args["lease_token"] = source.lease_token
+    elif problem == "live_attempt":
+        add_attempt(case, attempt_no=2)
+    elif problem == "orphan_run":
+        add_run(case, source, index=1, select_run=False)
+    elif problem == "wrong_operation":
+        case.runs[0].operation_key = "unrelated"
+    elif problem == "missing_run":
+        case.runs.clear()
+    elif problem == "idle_history":
+        run = add_run(case, source, index=1, status="failed", select_run=False)
+        run.started_at = source.started_at
+        run.ended_at = source.ended_at
+    elif problem == "extra_source_run":
+        run = add_run(case, source, status="completed", outcome="valid", select_run=False)
+        run.started_at = source.started_at
+        run.ended_at = source.ended_at
+    elif problem == "wrong_run_time":
+        case.runs[0].ended_at = source.ended_at + timedelta(seconds=1)
+    elif problem == "overlapping_attempts":
+        source.attempt_no = 2
+        add_attempt(case, status="failed", attempt_no=1)
+    reject_job_reclaim(case, ValueError, message)
+
+
+@pytest.mark.parametrize("used,exception,message", [(3, ValueError, "budget is exhausted"),
+    (5, ValueError, "budget is exhausted"), (-1, RuntimeError, "Invalid authorised"),
+    (True, RuntimeError, "Invalid authorised"), (None, LookupError, "Job not found")])
+def test_reclaim_authorisation_rechecks_budget(clean_case, used, exception, message):
+    case = prepare_authorised_reclaim(clean_case, used=used)
+    reject_job_reclaim(case, exception, message)
+
+
+def test_reclaim_authorisation_respects_disabled_budget(clean_case):
+    case = prepare_authorised_reclaim(clean_case)
+    case.service = JobRecoveryService(case.session, case.route,
+                                     budget_config=RecoveryBudgetConfig(claim_max_retries=0))
+    reject_job_reclaim(case, ValueError, "budget is exhausted")
+
+
+def test_reclaim_authorisation_rejects_before_due_time(clean_case):
+    case = prepare_authorised_reclaim(clean_case, overdue=-1)
+    reject_job_reclaim(case, ValueError, "not due")
+    assert all("COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" not in sql(call.args[0])
+               for call in case.session.scalar.call_args_list)
+
+
+def test_reclaim_authorisation_rejects_clock_regression_before_claim(clean_case):
+    case = prepare_authorised_reclaim(clean_case)
+    case.lease_start = case.now - timedelta(seconds=1)
+    authorisation_reads(case)
+    reject_job_reclaim(case, ValueError, "not due")
+
+
+@pytest.mark.parametrize("failure", [1, 2, 3])
+def test_reclaim_authorisation_flush_failure_requires_full_rollback(clean_case, failure):
+    case = prepare_authorised_reclaim(clean_case)
+    before_state = deepcopy(vars(case.state))
+    before_attempts, before_runs = snapshot(case.attempts), snapshot(case.runs)
+    case.session.flush.side_effect = [None] * (failure - 1) + [RuntimeError("injected flush failure")]
+    with pytest.raises(RuntimeError, match="injected flush failure"):
+        case.service.authorise_job_reclaim(**case.args)
+    assert case.session.flush.call_count == failure
+    assert vars(case.state) == before_state
+    assert snapshot(case.attempts) == before_attempts and snapshot(case.runs) == before_runs
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    if failure == 1:
+        assert case.action.authorised_at is None
+    if failure < 3:
+        assert case.ticket.execution_block == case.block.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("problem,message", [("expired", "lease is not valid"),
+                                               ("regressed", "lease is not valid"),
+                                               ("target_missing", "target execution reference"),
+                                               ("changed_action", "changed during Job reclaim"),
+                                               ("changed_block", "execution block has changed")])
+def test_reclaim_authorisation_rejects_late_conflicts(clean_case, problem, message):
+    case = prepare_authorised_reclaim(clean_case)
+    if problem == "expired":
+        case.authorised_at = case.lease_start + timedelta(seconds=60)
+        authorisation_reads(case)
+    elif problem == "regressed":
+        case.authorised_at = case.now
+        authorisation_reads(case)
+    elif problem == "target_missing":
+        case.session.scalar.side_effect = [case.action, case.state, case.now, 0,
+                                           case.lease_start, case.action, None]
+    elif problem == "changed_action":
+        changed = RecoveryAction(**case.pending.model_copy(update={"source_job_attempt_id": uuid4()}).model_dump(mode="python"))
+        case.session.scalar.side_effect = [case.action, case.state, case.now, 0,
+                                           case.lease_start, changed, case.args["job_attempt_id"],
+                                           case.authorised_at]
+    else:
+        # Simulate an unexpected changed diagnostic in the last locked read.
+        def mutate_at_second_flush():
+            if case.session.flush.call_count == 2:
+                case.ticket.execution_block["error"]["message"] = "Changed"
+        case.session.flush.side_effect = mutate_at_second_flush
+    with pytest.raises(ValueError, match=message):
+        case.service.authorise_job_reclaim(**case.args)
+    assert case.ticket.execution_block is not None
+    assert case.session.flush.call_count == (1 if problem == "target_missing" else 2)
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+def test_duplicate_reclaim_authorisation_cannot_claim_again(clean_case):
+    case = prepare_authorised_reclaim(clean_case)
+    case.service.authorise_job_reclaim(**case.args)
+    case.block_read.one_or_none.return_value = (case.ticket, False)
+    authorisation_reads(case)
+    reject_job_reclaim(case, ValueError, "does not permit Job reclaim")
+    case.session.scalar.assert_not_called()
+
+
+def test_reclaim_rejects_unselected_idle_step_run_from_earlier_attempt(clean_case):
+    case = prepare_authorised_reclaim(clean_case, later=True)
+    previous = next(attempt for attempt in case.attempts if attempt.id != case.source.id)
+    run = add_run(case, previous, index=1, status="failed", select_run=False)
+    run.started_at = previous.started_at
+    run.ended_at = previous.ended_at
+    reject_job_reclaim(case, ValueError, "inconsistent historical StepRun lineage")
+    query = case.session.scalars.call_args_list[-1].args[0]
+    # The full-history inclusion set includes both ended attempts.
+    assert any(isinstance(value, (set, list)) and {previous.id, case.source.id} <= set(value)
+               for value in query.compile(dialect=postgresql.dialect()).params.values())
+
+
+def test_reclaim_rejects_reused_lease_token_from_previous_attempt(clean_case):
+    case = prepare_authorised_reclaim(clean_case, later=True)
+    previous = next(attempt for attempt in case.attempts if attempt.id != case.source.id)
+    case.args["lease_token"] = previous.lease_token
+    reject_job_reclaim(case, ValueError, "fresh attempt ID and lease token")
+
+
+def test_reclaim_preserves_untouched_successor(clean_case):
+    case = prepare_authorised_reclaim(clean_case)
+    successor_id = add_successor(case)
+    before = deepcopy(vars(case.state))
+    result = case.service.authorise_job_reclaim(**case.args)
+    assert vars(case.state) == before
+    assert result.state_data.jobs[-1].id == successor_id
+    assert result.state_data.jobs[-1].status == "idle"
+
+
+def test_reclaim_budget_query_error_leaves_schedule_pending(clean_case):
+    case = prepare_authorised_reclaim(clean_case, used=OperationalError(
+        "SELECT", {}, RuntimeError("count unavailable"),
+    ))
+    reject_job_reclaim(case, OperationalError, "count unavailable")

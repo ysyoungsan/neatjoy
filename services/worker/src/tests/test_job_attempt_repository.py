@@ -890,3 +890,113 @@ def test_finalisation_first_attempt_requires_its_full_selected_history(finalisat
     # belong to this first Attempt. There can be no legitimate prior prefix.
     case.run_rows.all.return_value.pop(0)
     reject_finalisation(case, ValueError, "First JobAttempt history does not cover State", 3)
+
+
+# The recovery service owns the full locked validation; this repository
+# staging operation only inserts the already validated ownership generation.
+
+
+@pytest.fixture
+def reclaimed_attempt_case(renewal_case):
+    case = renewal_case
+    source = case.attempt
+    source.status = "failed"
+    source.ended_at = case.now - timedelta(seconds=1)
+    source.lease_expires_at = source.ended_at
+    source.error_json = {"code": "lease_expired", "message": "Expired."}
+    source.attempt_no = 3
+    case.session.scalar.side_effect = [case.now]
+    case.args = dict(
+        source=source, progress=StateData.model_validate(case.state.data),
+        state_version=case.state.version, job_attempt_id=uuid4(), lease_token=uuid4(),
+        worker_id="reclaim-worker", duration=timedelta(seconds=60), not_before=case.now,
+    )
+    return case
+
+
+def test_stage_reclaimed_attempt_uses_shared_claim_contract(reclaimed_attempt_case):
+    case = reclaimed_attempt_case
+    original = attempt_snapshot(case.attempt)
+    progress = deepcopy(case.args["progress"].model_dump(mode="json"))
+    result = case.repository.stage_reclaimed_attempt(**case.args)
+    new = case.session.add.call_args.args[0]
+    assert isinstance(result, ClaimedJobAttempt)
+    assert isinstance(new, JobAttempt)
+    assert new.id == result.job_attempt_id == case.args["job_attempt_id"]
+    assert new.job_id == result.job_id == case.attempt.job_id
+    assert new.attempt_no == result.attempt_no == 4
+    assert new.purpose == "execution" and new.status == "running"
+    assert new.started_at == case.now and new.ended_at is None
+    assert new.lease_token == result.lease_token == case.args["lease_token"]
+    assert new.lease_expires_at == result.lease_expires_at == case.now + timedelta(seconds=60)
+    assert result.state_version == case.state.version
+    assert result.state_data.model_dump(mode="json") == progress
+    assert attempt_snapshot(case.attempt) == original
+    assert "CLOCK_TIMESTAMP()" in sql(case.session.scalar.call_args.args[0])
+    case.session.scalar.assert_called_once()
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("source_running", "Invalid source JobAttempt"),
+    ("source_purpose", "Invalid source JobAttempt"),
+    ("unended_source", "Invalid source JobAttempt"),
+    ("source_active_lease", "Invalid source JobAttempt"),
+    ("source_number_overflow", "Invalid source JobAttempt"),
+    ("old_id", "fresh attempt ID and lease token"),
+    ("old_token", "fresh attempt ID and lease token"),
+    ("nonpositive_duration", "positive lease duration"),
+    ("running_step", "at a Step boundary"),
+    ("job_idle", "at a Step boundary"),
+    ("ticket_closed", "at a Step boundary"),
+    ("not_due", "not due"),
+])
+def test_stage_reclaimed_attempt_rejects_invalid_local_write_conditions(reclaimed_attempt_case, problem, message):
+    case = reclaimed_attempt_case
+    source = case.attempt
+    if problem == "source_running":
+        source.status = "running"
+    elif problem == "source_purpose":
+        source.purpose = "reconciliation"
+    elif problem == "unended_source":
+        source.ended_at = None
+    elif problem == "source_active_lease":
+        source.lease_expires_at = case.now
+    elif problem == "source_number_overflow":
+        source.attempt_no = 2_147_483_647
+    elif problem == "old_id":
+        case.args["job_attempt_id"] = source.id
+    elif problem == "old_token":
+        case.args["lease_token"] = source.lease_token
+    elif problem == "nonpositive_duration":
+        case.args["duration"] = timedelta(0)
+    elif problem in ("running_step", "job_idle", "ticket_closed"):
+        data = case.args["progress"].model_dump(mode="json")
+        if problem == "running_step":
+            data["jobs"][1]["steps"][0].update(status="running", step_run_id=str(uuid4()))
+        elif problem == "job_idle":
+            data["jobs"][1]["status"] = "idle"
+        else:
+            data["ticket"].update(status="closed", closure_reason="cancelled")
+        case.args["progress"] = StateData.model_validate(data)
+    else:
+        case.args["not_before"] = case.now + timedelta(seconds=1)
+    before = attempt_snapshot(source)
+    with pytest.raises(ValueError, match=message):
+        case.repository.stage_reclaimed_attempt(**case.args)
+    assert attempt_snapshot(source) == before
+    case.session.add.assert_not_called()
+    case.session.flush.assert_not_called()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+def test_stage_reclaimed_attempt_requires_transaction(reclaimed_attempt_case):
+    case = reclaimed_attempt_case
+    case.session.in_transaction.return_value = False
+    with pytest.raises(RuntimeError, match="active transaction"):
+        case.repository.stage_reclaimed_attempt(**case.args)
+    case.session.scalar.assert_not_called()
+    case.session.add.assert_not_called()

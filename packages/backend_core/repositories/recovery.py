@@ -61,6 +61,7 @@ class RecoveryRepository:
 
     def load_history(
         self, job_ids: set[UUID], selected_run_ids: set[UUID],
+        *, full_history_job_id: UUID | None = None,
     ) -> tuple[list[JobAttempt], list[StepRun], datetime]:
         # Read Attempts across the whole Ticket, including ended ones. The
         # history is needed to validate selected runs and detect idle Jobs
@@ -71,10 +72,17 @@ class RecoveryRepository:
             .execution_options(populate_existing=True)
         ).all())
         attempt_ids = {attempt.id for attempt in attempts}
-        unfinished_ids = {
+        history_attempt_ids = {
             attempt.id for attempt in attempts
             if attempt.status == "running" or attempt.ended_at is None
         }
+        # Blocked Job reclaim also needs ALL historical runs of its Job, not
+        # just selected runs. An ended but unselected run of the next idle
+        # Step would make ordinary continuation unsafe.
+        if full_history_job_id is not None:
+            history_attempt_ids.update(
+                attempt.id for attempt in attempts if attempt.job_id == full_history_job_id
+            )
         # Avoid loading unrelated historical StepRuns: selected lineage,
         # unfinished runs anywhere on the Ticket and the current Attempt's
         # complete history suffice for this assessment stage.
@@ -84,7 +92,7 @@ class RecoveryRepository:
                 or_(
                     StepRun.id.in_(selected_run_ids),
                     StepRun.status == "running", StepRun.ended_at.is_(None),
-                    StepRun.job_attempt_id.in_(unfinished_ids),
+                    StepRun.job_attempt_id.in_(history_attempt_ids),
                 ),
             ).order_by(StepRun.id).with_for_update(of=StepRun)
             .execution_options(populate_existing=True)
