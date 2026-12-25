@@ -22,6 +22,7 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryRepository
 from config import RecoveryBudgetConfig
+from handlers.registry import HandlerRegistry
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery import RecoveryConfig
@@ -885,7 +886,8 @@ def reject_boundary(case, args, error_type, message):
     reject_finalisation(case, args, error_type, message, operation=boundary_operation(case))
 
 
-def finalise_blocked_and_verify(case, attempt, index, *, source_run=None, policy="manual"):
+def finalise_blocked_and_verify(case, attempt, index, *, source_run=None, policy="manual",
+                                step_retry_budget_counted=False):
     before_state = deepcopy(vars(case.state))
     expected_runs = snapshot(case.runs)
     expected_attempts = snapshot(case.attempts)
@@ -925,8 +927,8 @@ def finalise_blocked_and_verify(case, attempt, index, *, source_run=None, policy
     reads = [(call[0], call.args[0]) for call in case.session.mock_calls
              if call[0] in ("execute", "scalar", "scalars")]
     expected_reads = ["execute", "scalar", "execute", "execute", "scalars", "scalars", "scalar"]
-    if source_run is None:
-        expected_reads.append("scalar")  # Job-wide budget count
+    if source_run is None or step_retry_budget_counted:
+        expected_reads.append("scalar")  # Recovery budget count
         assert "COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" in sql(reads[7][1])
     expected_reads.append("execute")
     assert [method for method, _ in reads] == expected_reads
@@ -1387,7 +1389,7 @@ def test_running_step_repository_rejects_invalid_block_or_history(clean_case, pr
     changes = {
         "job_id": {"job_id": uuid4()}, "missing_key": {"step_key": None},
         "wrong_key": {"step_key": prior.step_key}, "missing_source": {"source_step_run_id": None},
-        "wrong_source": {"source_step_run_id": uuid4()}, "wrong_policy": {"policy": "retry"},
+        "wrong_source": {"source_step_run_id": uuid4()}, "wrong_policy": {"policy": "unknown"},
         "created_at": {"created_at": case.now - timedelta(seconds=1)},
         "error": {"error": ErrorData(code="handler_error", message="Wrong diagnostic.")},
     }
@@ -1746,43 +1748,51 @@ def test_service_rejects_invalid_budget_config(clean_case):
 # mocked query results. The caller owns the transaction and its rollback.
 
 
-def reclaim_reads(case, attempt, used):
-    """Supply database results in lock/read order for one reclaim schedule."""
+def schedule_reads(case, attempt, used):
+    """Supply database results in lock/read order for one recovery schedule."""
     stored_block = Mock()
     stored_block.one_or_none.side_effect = lambda: (case.ticket, True)
     case.session.execute.side_effect = [
         case.block_read, case.plan, case.definitions, case.block_read, stored_block,
     ]
-    # State, database clock, Job-wide count, action existence, source owner.
+    # State, database clock, budget count, action existence, source owner.
     case.session.scalar.side_effect = [case.state, case.now, used, None, attempt.id]
     return stored_block
 
 
-def assert_reclaim_schedule(case, attempt, *, index, used, delay):
+def assert_recovery_schedule(case, attempt, *, index, used, delay, source_run=None):
     before_state = deepcopy(vars(case.state))
-    before_runs = snapshot(case.runs)
+    expected_runs = snapshot(case.runs)
     expected_attempts = snapshot(case.attempts)
+    kind = "job_reclaim" if source_run is None else "step_retry"
+    source_id = source_run.id if source_run is not None else None
+    operation = boundary_operation(case) if source_run is None else running_operation(case)
     expected_error = {"code": "lease_expired", "message": "Execution lease has expired."}
     next(row for row in expected_attempts if row["id"] == attempt.id).update(
         status="failed", ended_at=case.now, error_json=expected_error,
     )
+    if source_run is not None:
+        next(row for row in expected_runs if row["id"] == source_id).update(
+            status="failed", ended_at=case.now, error_json=expected_error,
+        )
     block_id, action_id = uuid4(), uuid4()
     expected_block = ExecutionBlock(
         id=block_id, job_id=case.job_id, step_key=case.workflow.steps[index].key,
-        error=ErrorData.model_validate(expected_error), policy="retry", created_at=case.now,
+        source_step_run_id=source_id, error=ErrorData.model_validate(expected_error),
+        policy="retry", created_at=case.now,
     ).model_dump(mode="json")
     expected_action = RecoveryActionData(
-        id=action_id, job_id=case.job_id, kind="job_reclaim",
+        id=action_id, job_id=case.job_id, kind=kind,
         step_key=case.workflow.steps[index].key, execution_block_id=block_id,
-        source_job_attempt_id=attempt.id, created_at=case.now,
+        source_job_attempt_id=attempt.id, source_step_run_id=source_id, created_at=case.now,
         not_before=case.now + timedelta(seconds=delay),
     )
-    reclaim_reads(case, attempt, used)
+    schedule_reads(case, attempt, used)
 
     def verify_flush():
         assert case.ticket.execution_block == expected_block
         assert snapshot(case.attempts) == expected_attempts
-        assert snapshot(case.runs) == before_runs
+        assert snapshot(case.runs) == expected_runs
         assert vars(case.state) == before_state
         if case.session.flush.call_count == 1:
             # The block and source Attempt must be visible to the later
@@ -1796,7 +1806,7 @@ def assert_reclaim_schedule(case, attempt, *, index, used, delay):
 
     case.session.flush.side_effect = verify_flush
     with patch("services.job_recovery.uuid4", side_effect=[block_id, action_id]) as allocate:
-        result = boundary_operation(case)(**finalisation_arguments(case, attempt))
+        result = operation(**finalisation_arguments(case, attempt))
     assert allocate.call_count == 2
     assert result == FinalisedJobAttempt(attempt.id, attempt.job_id, "failed", case.now)
     assert case.session.flush.call_count == 2
@@ -1812,18 +1822,22 @@ def assert_reclaim_schedule(case, attempt, *, index, used, delay):
     count = reads[7][1]
     assert "COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" in sql(count)
     assert "AUTHORISED_AT IS NOT NULL" in sql(count)
-    assert "RECOVERY_ACTIONS.STEP_KEY =" not in sql(count)
-    assert set(count.compile(dialect=postgresql.dialect()).params.values()) == {
-        case.ticket_id, case.job_id, "job_reclaim",
-    }
+    assert ("RECOVERY_ACTIONS.STEP_KEY =" in sql(count)) == (source_run is not None)
+    count_params = {case.ticket_id, case.job_id, kind}
+    if source_run is not None:
+        count_params.add(source_run.step_key)
+    assert set(count.compile(dialect=postgresql.dialect()).params.values()) == count_params
     assert "CLOCK_TIMESTAMP()" in sql(reads[6][1])
     assert "FOR UPDATE" in sql(reads[0][1])
     assert "FOR UPDATE" in sql(reads[8][1]) and "FOR UPDATE" in sql(reads[9][1])
     assert "FOR UPDATE OF RECOVERY_ACTIONS" in sql(reads[10][1]).replace("NEATJOY.", "")
     assert "NEATJOY.JOB_ATTEMPTS.ID" in sql(reads[11][1])
-    assert set(reads[11][1].compile(dialect=postgresql.dialect()).params.values()) == {
-        case.ticket_id, case.job_id, attempt.id,
-    }
+    source_params = {case.ticket_id, case.job_id, attempt.id}
+    if source_run is not None:
+        assert "NEATJOY.STEP_RUNS.JOB_ATTEMPT_ID = NEATJOY.JOB_ATTEMPTS.ID" in sql(reads[11][1])
+        assert "NEATJOY.STEP_RUNS.STEP_KEY =" in sql(reads[11][1])
+        source_params.update((source_id, source_run.step_key))
+    assert set(reads[11][1].compile(dialect=postgresql.dialect()).params.values()) == source_params
     return expected_action
 
 
@@ -1835,7 +1849,7 @@ def test_schedule_job_reclaim(clean_case, phase, index, remaining, used):
     attempt = prepare_running(case, remaining=remaining, phase=phase)
     if index:
         case.state.data["outputs"]["existing_output"] = str(uuid4())
-    action = assert_reclaim_schedule(case, attempt, index=index, used=used, delay=15)
+    action = assert_recovery_schedule(case, attempt, index=index, used=used, delay=15)
     assert action.source_step_run_id is None
     assert action.target_job_attempt_id is action.target_step_run_id is None
     assert action.authorised_at is action.cancelled_at is None
@@ -1847,7 +1861,7 @@ def test_schedule_job_reclaim(clean_case, phase, index, remaining, used):
 def test_job_reclaim_is_independent_of_next_step_policy(clean_case, policy):
     configure_recovery(clean_case, 0, policy)
     attempt = prepare_running(clean_case)
-    assert_reclaim_schedule(clean_case, attempt, index=0, used=0, delay=15)
+    assert_recovery_schedule(clean_case, attempt, index=0, used=0, delay=15)
 
 
 @pytest.mark.parametrize("delay", [0, 1, 90])
@@ -1857,7 +1871,7 @@ def test_job_reclaim_uses_worker_configured_delay(clean_case, delay):
         claim_max_retries=5, claim_retry_delay_seconds=delay,
     ))
     attempt = prepare_running(case)
-    assert_reclaim_schedule(case, attempt, index=0, used=4, delay=delay)
+    assert_recovery_schedule(case, attempt, index=0, used=4, delay=delay)
 
 
 def test_job_reclaim_preserves_completed_prefix_from_previous_attempt(clean_case):
@@ -1869,7 +1883,7 @@ def test_job_reclaim_preserves_completed_prefix_from_previous_attempt(clean_case
     route(case, "ready", 1)
     case.state.data["outputs"]["existing_output"] = str(uuid4())
     successor = add_successor(case)
-    action = assert_reclaim_schedule(case, current, index=1, used=1, delay=15)
+    action = assert_recovery_schedule(case, current, index=1, used=1, delay=15)
     assert action.source_job_attempt_id == current.id
     assert job(case)["steps"][0]["step_run_id"] == str(completed.id)
     assert case.state.data["jobs"][1]["id"] == str(successor)
@@ -1892,7 +1906,7 @@ def test_job_reclaim_exhausted_or_disabled_leaves_manual_block(clean_case, maxim
 def test_duplicate_job_reclaim_notification_does_not_schedule_again(clean_case):
     case = clean_case
     attempt = prepare_running(case)
-    action = assert_reclaim_schedule(case, attempt, index=0, used=0, delay=15)
+    action = assert_recovery_schedule(case, attempt, index=0, used=0, delay=15)
     case.block_read.one_or_none.return_value = (case.ticket, True)
     reset_inspection(case)
     finding = assess(case, "execution_blocked")
@@ -1952,7 +1966,7 @@ def test_job_reclaim_scheduling_failure_requires_whole_transaction_rollback(clea
     case = clean_case
     attempt = prepare_running(case, phase="between_steps")
     before_state, before_runs = deepcopy(vars(case.state)), snapshot(case.runs)
-    block_read = reclaim_reads(case, attempt, 0)
+    block_read = schedule_reads(case, attempt, 0)
     if failure == "missing_block":
         block_read.one_or_none.side_effect = None
         block_read.one_or_none.return_value = (case.ticket, False)
@@ -1982,7 +1996,7 @@ def test_job_reclaim_scheduling_failure_requires_whole_transaction_rollback(clea
 def test_job_reclaim_first_flush_failure_never_inserts_action(clean_case):
     case = clean_case
     attempt = prepare_running(case)
-    reclaim_reads(case, attempt, 0)
+    schedule_reads(case, attempt, 0)
     case.session.flush.side_effect = RuntimeError("injected source flush failure")
     with pytest.raises(RuntimeError, match="injected source flush failure"):
         boundary_operation(case)(**finalisation_arguments(case, attempt))
@@ -1996,4 +2010,276 @@ def test_old_action_kind_is_not_accepted_by_budget_api(clean_case):
     with pytest.raises(ValueError, match="Invalid RecoveryAction kind"):
         clean_case.service.assess_recovery_budget(**budget_arguments(clean_case, "claim_retry"))
     clean_case.session.execute.assert_not_called()
+    assert_no_writes(clean_case)
+
+
+# Step retry scheduling. Capability and pinned policy are independent gates;
+# the action is a durable pending schedule, never permission to run a handler.
+
+
+def configure_step_retry(case, index, *, limit=2, delay=15):
+    definition = case.workflow.model_dump(mode="json", exclude_none=True)
+    # Deliberately use different Step and handler keys, so safety cannot be
+    # inferred from the logical Step name or an unrelated registration.
+    definition["steps"][index].update(
+        handler="safe_test_handler",
+        recovery={"policy": "retry", "max_retries": limit, "retry_delay_seconds": delay},
+    )
+    case.workflow = WorkflowDefinition.model_validate(definition)
+    case.definitions.all.return_value = [(case.workflow_id, definition)]
+
+
+def attach_retry_registry(case, *, key=None, retry_safe=False):
+    registry = HandlerRegistry()
+    handler = Mock(side_effect=AssertionError("Recovery scheduling must not invoke a handler"))
+    if key is not None:
+        registry.register(key, handler, retry_safe=retry_safe)
+    case.service = JobRecoveryService(case.session, case.route, handler_registry=registry)
+    return handler
+
+
+def prepare_step_retry(case, *, index=0, remaining=-1, limit=2, delay=15):
+    configure_step_retry(case, index, limit=limit, delay=delay)
+    handler = attach_retry_registry(case, key=case.workflow.steps[index].handler, retry_safe=True)
+    attempt = prepare_running(case, remaining=remaining,
+                              phase="during_step" if index == 0 else "during_second_step")
+    return attempt, case.runs[-1], handler
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("remaining", [-1, 0], ids=["expired", "exact_expiry"])
+@pytest.mark.parametrize("used", [0, 1], ids=["unused", "last_available"])
+def test_schedule_step_retry(clean_case, index, remaining, used):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case, index=index, remaining=remaining)
+    if index:
+        case.state.data["outputs"]["existing_output"] = str(uuid4())
+    action = assert_recovery_schedule(case, attempt, index=index, used=used, delay=15, source_run=source)
+    assert action.kind == "step_retry"
+    assert action.source_job_attempt_id == attempt.id
+    assert action.source_step_run_id == source.id
+    assert action.target_job_attempt_id is action.target_step_run_id is None
+    assert action.authorised_at is action.cancelled_at is None
+    assert source.status == attempt.status == "failed"
+    assert job(case)["status"] == job(case)["steps"][index]["status"] == "running"
+    assert job(case)["steps"][index]["step_run_id"] == str(source.id)
+    assert case.route.call_count == 1
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("delay", [0, 1, 90])
+def test_step_retry_uses_pinned_delay_and_limit(clean_case, delay):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case, index=1, limit=5, delay=delay)
+    action = assert_recovery_schedule(case, attempt, index=1, used=4, delay=delay, source_run=source)
+    assert action.not_before == case.now + timedelta(seconds=delay)
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("used", [2, 5])
+def test_step_retry_exhausted_budget_leaves_manual_block(clean_case, used):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case)
+    case.session.scalar.side_effect = [case.state, case.now, used]
+    finalise_blocked_and_verify(case, attempt, 0, source_run=source, step_retry_budget_counted=True)
+    assert case.ticket.execution_block["policy"] == "manual"
+    case.session.add.assert_not_called()
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("registration", ["missing_registry", "unknown_handler", "unsafe", "step_key_only"])
+def test_retry_policy_alone_never_schedules_step_retry(clean_case, registration):
+    case = clean_case
+    configure_step_retry(case, 0)
+    handler = None
+    if registration != "missing_registry":
+        key = {"unknown_handler": "unrelated_handler", "unsafe": "safe_test_handler",
+               "step_key_only": case.workflow.steps[0].key}[registration]
+        handler = attach_retry_registry(case, key=key, retry_safe=registration != "unsafe")
+    attempt = prepare_running(case, phase="during_step")
+    # No count query is needed when capability is absent. Even a positive
+    # budget must not make this route eligible.
+    case.session.scalar.side_effect = [case.state, case.now]
+    finalise_blocked_and_verify(case, attempt, 0, source_run=case.runs[-1])
+    assert case.ticket.execution_block["policy"] == "manual"
+    case.session.add.assert_not_called()
+    if handler is not None:
+        handler.assert_not_called()
+
+
+@pytest.mark.parametrize("policy,block_policy", [("manual", "manual"), ("default", "manual"),
+                         ("legacy", "manual"), ("reconcile", "reconcile")])
+def test_retry_safe_handler_cannot_override_pinned_policy(clean_case, policy, block_policy):
+    case = clean_case
+    configure_recovery(case, 0, policy)
+    handler = attach_retry_registry(case, key=case.workflow.steps[0].handler, retry_safe=True)
+    attempt = prepare_running(case, phase="during_step")
+    case.session.scalar.side_effect = [case.state, case.now]
+    finalise_blocked_and_verify(case, attempt, 0, source_run=case.runs[-1], policy=block_policy)
+    case.session.add.assert_not_called()
+    handler.assert_not_called()
+
+
+def test_reconcile_policy_with_retry_capacity_still_requires_reconciliation(clean_case):
+    case = clean_case
+    definition = case.workflow.model_dump(mode="json", exclude_none=True)
+    definition["steps"][0]["recovery"] = {"policy": "reconcile", "max_retries": 4,
+                                           "retry_delay_seconds": 15}
+    case.workflow = WorkflowDefinition.model_validate(definition)
+    case.definitions.all.return_value = [(case.workflow_id, definition)]
+    handler = attach_retry_registry(case, key=case.workflow.steps[0].handler, retry_safe=True)
+    attempt = prepare_running(case, phase="during_step")
+    case.session.scalar.side_effect = [case.state, case.now]
+    finalise_blocked_and_verify(case, attempt, 0, source_run=case.runs[-1], policy="reconcile")
+    handler.assert_not_called()
+    case.session.add.assert_not_called()
+
+
+def test_step_retry_preserves_completed_prefix_from_earlier_attempt(clean_case):
+    case = clean_case
+    configure_step_retry(case, 1)
+    handler = attach_retry_registry(case, key=case.workflow.steps[1].handler, retry_safe=True)
+    job(case)["status"] = "running"
+    previous = add_attempt(case, status="failed", attempt_no=1)
+    completed = add_run(case, previous, status="completed", outcome="valid")
+    attempt = add_attempt(case, attempt_no=2)
+    source = add_run(case, attempt, index=1)
+    route(case, "recovery_required", 1)
+    case.state.data["outputs"]["existing_output"] = str(uuid4())
+    successor = add_successor(case)
+    action = assert_recovery_schedule(case, attempt, index=1, used=1, delay=15, source_run=source)
+    assert action.source_job_attempt_id == attempt.id
+    assert action.source_step_run_id == source.id
+    assert job(case)["steps"][0]["step_run_id"] == str(completed.id)
+    assert completed.status == "completed"
+    assert case.state.data["jobs"][1]["id"] == str(successor)
+    assert case.state.data["jobs"][1]["status"] == "idle"
+    handler.assert_not_called()
+
+
+def test_duplicate_step_retry_notification_does_not_reschedule(clean_case):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case)
+    action = assert_recovery_schedule(case, attempt, index=0, used=0, delay=15, source_run=source)
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    reset_inspection(case)
+    finding = assess(case, "execution_blocked")
+    assert finding.block.id == action.execution_block_id
+    reset_inspection(case)
+    reject_running(case, finalisation_arguments(case, attempt), ValueError, "execution_blocked")
+    case.session.scalar.assert_not_called()
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [("renewed", "active_lease"),
+                         ("stale_version", "State version mismatch"),
+                         ("wrong_attempt", "Recovery JobAttempt mismatch"),
+                         ("wrong_lineage", "quarantine_required"),
+                         ("closed_ticket", "quarantine_required"),
+                         ("existing_block", "execution_blocked")])
+def test_step_retry_requires_fresh_locked_inspection(clean_case, problem, message):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case)
+    stale = assess(case, "expired_attempt_with_running_step")
+    reset_inspection(case)
+    args = dict(ticket_id=stale.ticket_id, job_attempt_id=stale.job_attempt_id,
+                expected_state_version=stale.state_version)
+    if problem == "renewed":
+        attempt.lease_expires_at = case.now + timedelta(seconds=60)
+    elif problem == "stale_version":
+        case.state.version += 1
+    elif problem == "wrong_attempt":
+        args["job_attempt_id"] = uuid4()
+    elif problem == "wrong_lineage":
+        source.operation_key = "unrelated"
+    elif problem == "closed_ticket":
+        case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    else:
+        case.ticket.execution_block = ExecutionBlock(id=uuid4(), created_at=case.now,
+            error=ErrorData(code="invalid_state", message="Existing guard.")).model_dump(mode="json")
+        case.block_read.one_or_none.return_value = (case.ticket, True)
+    reject_running(case, args, ValueError, message)
+    assert all("COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" not in sql(call.args[0])
+               for call in case.session.scalar.call_args_list)
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("used", [-1, True, 1.5, None])
+def test_step_retry_invalid_count_rejected_before_writes(clean_case, used):
+    case = clean_case
+    attempt, _, handler = prepare_step_retry(case)
+    case.session.scalar.side_effect = [case.state, case.now, used]
+    error, message = (LookupError, "Job not found") if used is None else (
+        RuntimeError, "Invalid authorised recovery action count",
+    )
+    reject_running(case, finalisation_arguments(case, attempt), error, message)
+    handler.assert_not_called()
+
+
+def test_step_retry_budget_database_error_propagates(clean_case):
+    case = clean_case
+    attempt, _, handler = prepare_step_retry(case)
+    error = OperationalError("SELECT", {}, RuntimeError("count unavailable"))
+    case.session.scalar.side_effect = [case.state, case.now, error]
+    reject_running(case, finalisation_arguments(case, attempt), OperationalError, "count unavailable")
+    handler.assert_not_called()
+
+
+def test_step_retry_invalid_schedule_rejected_before_writes(clean_case):
+    case = clean_case
+    attempt, _, handler = prepare_step_retry(case, delay=10**15)
+    case.session.scalar.side_effect = [case.state, case.now, 0]
+    reject_running(case, finalisation_arguments(case, attempt), OverflowError, None)
+    handler.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["missing_block", "duplicate_action", "wrong_source", "second_flush"])
+def test_step_retry_scheduling_failure_requires_whole_transaction_rollback(clean_case, failure):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case, index=1)
+    before_state, before_prefix = deepcopy(vars(case.state)), snapshot(case.runs[:-1])
+    stored_block = schedule_reads(case, attempt, 0)
+    if failure == "missing_block":
+        stored_block.one_or_none.side_effect = None
+        stored_block.one_or_none.return_value = (case.ticket, False)
+        error_type, message = ValueError, "execution block has changed"
+    elif failure == "duplicate_action":
+        case.session.scalar.side_effect = [case.state, case.now, 0, Mock()]
+        error_type, message = ValueError, "already exists for execution block"
+    elif failure == "wrong_source":
+        case.session.scalar.side_effect = [case.state, case.now, 0, None, None]
+        error_type, message = ValueError, "source execution reference"
+    else:
+        case.session.flush.side_effect = [None, RuntimeError("injected schedule flush failure")]
+        error_type, message = RuntimeError, "injected schedule flush failure"
+    with pytest.raises(error_type, match=message):
+        running_operation(case)(**finalisation_arguments(case, attempt))
+    assert case.session.flush.call_count == (2 if failure == "second_flush" else 1)
+    assert attempt.status == source.status == "failed"
+    assert vars(case.state) == before_state and snapshot(case.runs[:-1]) == before_prefix
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    if failure != "second_flush":
+        case.session.add.assert_not_called()
+    handler.assert_not_called()
+
+
+def test_step_retry_first_flush_failure_never_inserts_action(clean_case):
+    case = clean_case
+    attempt, source, handler = prepare_step_retry(case)
+    schedule_reads(case, attempt, 0)
+    case.session.flush.side_effect = RuntimeError("injected source flush failure")
+    with pytest.raises(RuntimeError, match="injected source flush failure"):
+        running_operation(case)(**finalisation_arguments(case, attempt))
+    assert attempt.status == source.status == "failed"
+    case.session.add.assert_not_called()
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    handler.assert_not_called()
+
+
+def test_service_rejects_invalid_handler_registry(clean_case):
+    with pytest.raises(TypeError, match="handler_registry must be HandlerRegistry"):
+        JobRecoveryService(clean_case.session, clean_case.route, handler_registry={})
     assert_no_writes(clean_case)

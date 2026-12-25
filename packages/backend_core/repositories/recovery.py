@@ -164,14 +164,17 @@ class RecoveryRepository:
         The caller MUST hold the Ticket, State, Attempt and StepRun locks
         from a fresh inspection, verify the source is selected in running
         logical progress, and derive the block policy from the pinned Step.
-        The repository validates local write preconditions, not the safety
-        of any replay or the outcome of external business effects.
+        For a retry block the coordinator MUST establish retry eligibility
+        and persist its matching pending step_retry RecoveryAction in this
+        same transaction before commit. Roll back the entire transition on
+        any scheduling error. The repository validates local write conditions,
+        not replay safety or the outcome of external business effects.
         Preserve State and all ended StepRuns. The block deliberately keeps
         the logical Step unresolved even though its old execution failed.
         """
         if not isinstance(block, ExecutionBlock):
             raise TypeError("block must be ExecutionBlock")
-        if (block.policy not in ("manual", "reconcile") or block.job_id != attempt.job_id
+        if (block.policy not in ("manual", "retry", "reconcile") or block.job_id != attempt.job_id
                 or block.step_key is None or block.source_step_run_id is None
                 or block.created_at != ended_at):
             raise ValueError("Invalid execution block for expired attempt with running Step")

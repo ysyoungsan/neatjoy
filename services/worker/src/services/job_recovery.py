@@ -25,6 +25,7 @@ from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.statuses import ExecutionPurpose, ExecutionStatus
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 from config import RecoveryBudgetConfig
+from handlers.registry import HandlerRegistry
 from schemas import RecoveryAssessment, RecoveryBudgetAssessment, RecoveryDisposition
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ class _RecoveryInspection:
     attempt: JobAttempt | None = None
     runs: tuple[StepRun, ...] = ()
     now: datetime | None = None
+    step: StepDefinition | None = None
 
 
 class _InconsistentExecution(ValueError):
@@ -66,8 +68,11 @@ class JobRecoveryService:
     close the abandoned Attempt and establish a block atomically; schedule
     a Job reclaim only when its independent budget has capacity.
     For an unfinished Step, close its expired execution records and establish
-    a manual/reconcile block atomically. None of these paths can retry, reset
-    a Step, clear a block or recover a reconciliation attempt.
+    a block atomically. Schedule a Step retry only for a pinned retry policy,
+    an explicitly retry-safe handler and available Step budget. Without a
+    registry, unknown or unsafe handlers stay on manual hold. A reconcile
+    policy keeps its reconcile block. None of these paths executes a retry,
+    resets a Step, clears a block or recovers a reconciliation attempt.
     An existing block takes precedence, including a malformed one. Full
     output/effect verification and historical auditing are later recovery
     stages. Database/connection errors propagate, not quarantine.
@@ -79,10 +84,14 @@ class JobRecoveryService:
         determine_eligible_step: Callable[[WorkflowDefinition, JobProgress], RoutingDecision],
         *,
         budget_config: RecoveryBudgetConfig | None = None,
+        handler_registry: HandlerRegistry | None = None,
     ):
         if budget_config is not None and not isinstance(budget_config, RecoveryBudgetConfig):
             raise TypeError("budget_config must be RecoveryBudgetConfig")
+        if handler_registry is not None and not isinstance(handler_registry, HandlerRegistry):
+            raise TypeError("handler_registry must be HandlerRegistry")
         self._budget_config = budget_config if budget_config is not None else RecoveryBudgetConfig()
+        self._handlers = handler_registry
         self._session = session
         self._blocks = ExecutionBlockRepository(session)
         self._repository = RecoveryRepository(session)
@@ -246,10 +255,14 @@ class JobRecoveryService:
 
         Keep the logical Job/Step running and preserve the source StepRun ID.
         A failed execution is not evidence of absent business effects. Use
-        the pinned recovery policy to choose the block's resolution route:
-        reconcile stays reconcile; manual and retry are held for manual
-        resolution until durable retry accounting and authorisation exist.
-        The caller must commit or roll back all three writes together.
+        the pinned recovery policy to choose the block's resolution route.
+        A retry policy requires a retry-safe handler and available budget to
+        schedule a pending step_retry action; otherwise retain a manual hold.
+        A reconcile policy stays reconcile, without scheduling at this stage.
+        No new execution or budget consumption occurs. Recheck effect safety,
+        handler capability, ownership and budget at future authorisation.
+        The caller must commit all writes together or roll back the entire
+        transition, including a failed schedule.
         """
         return self._finalise_expired_attempt(
             ticket_id=ticket_id, job_attempt_id=job_attempt_id,
@@ -307,9 +320,22 @@ class JobRecoveryService:
             policy = "manual" if budget.exhausted else "retry"
             stage = self._repository.stage_expired_attempt_without_running_step
         elif disposition == "expired_attempt_with_running_step":
-            if finding.source_step_run_id is None or finding.recovery_config is None:
+            step = inspection.step
+            if (finding.source_step_run_id is None or finding.recovery_config is None
+                    or step is None or step.key != finding.step_key):
                 raise RuntimeError("Incomplete locked running-Step inspection")
             policy = "reconcile" if finding.recovery_config.policy == "reconcile" else "manual"
+            # A policy permits a retry route; it cannot certify a handler's
+            # replay safety. Use the pinned handler key, not the Step key.
+            # This local capability lookup never invokes a handler or I/O.
+            if (finding.recovery_config.policy == "retry" and self._handlers is not None
+                    and self._handlers.supports_retry(step.handler)):
+                budget = self._assess_locked_budget(
+                    ticket_id=ticket_id, job_id=finding.job_id,
+                    kind="step_retry", step=step,
+                )
+                if not budget.exhausted:
+                    policy = "retry"
             stage = self._repository.stage_expired_attempt_with_running_step
         else:
             raise RuntimeError("Unsupported recovery finalisation disposition")
@@ -324,9 +350,10 @@ class JobRecoveryService:
             # Validate the entire schedule before staging any writes. Use
             # the DB time from the locked inspection, not the Worker clock.
             action = RecoveryActionData(
-                id=uuid4(), job_id=finding.job_id, kind="job_reclaim",
+                id=uuid4(), job_id=finding.job_id, kind=budget.kind,
                 step_key=finding.step_key, execution_block_id=block.id,
-                source_job_attempt_id=attempt.id, created_at=now,
+                source_job_attempt_id=attempt.id,
+                source_step_run_id=finding.source_step_run_id, created_at=now,
                 not_before=now + timedelta(seconds=budget.delay_seconds),
             )
         result = stage(
@@ -399,9 +426,14 @@ class JobRecoveryService:
             selected, decisions = self._validate_progress(progress, workflows)
             attempts, runs, now = self._repository.load_history(set(jobs), set(selected))
             attempt = self._validate_history(progress, selected, attempts, runs)
+            finding = self._classify(ticket_id, version, progress, decisions, attempt, now)
+            # _validate_progress has matched the router's Step to the pinned
+            # definition. Retain it for the budget and handler capability
+            # checks rather than re-reading the Workflow or re-routing.
+            step = (decisions[attempt.job_id].step if attempt is not None
+                    and finding.disposition == "expired_attempt_with_running_step" else None)
             return _RecoveryInspection(
-                self._classify(ticket_id, version, progress, decisions, attempt, now),
-                attempt=attempt, runs=tuple(runs), now=now,
+                finding, attempt=attempt, runs=tuple(runs), now=now, step=step,
             )
         except _InconsistentExecution as exc:
             return _RecoveryInspection(self._quarantine(ticket_id, version, "inconsistent_execution", str(exc)))
