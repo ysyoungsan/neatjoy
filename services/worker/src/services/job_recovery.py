@@ -71,8 +71,10 @@ class JobRecoveryService:
     a block atomically. Schedule a Step retry only for a pinned retry policy,
     an explicitly retry-safe handler and available Step budget. Without a
     registry, unknown or unsafe handlers stay on manual hold. A reconcile
-    policy keeps its reconcile block. None of these paths executes a retry,
-    resets a Step, clears a block or recovers a reconciliation attempt.
+    policy requires a registered reconciliation handler and independent
+    reconciliation budget; otherwise establish a manual block. None of these
+    paths executes a retry or probe, resets a Step, clears a block or recovers
+    a reconciliation attempt.
     An existing block takes precedence, including a malformed one. Full
     output/effect verification and historical auditing are later recovery
     stages. Database/connection errors propagate, not quarantine.
@@ -258,8 +260,10 @@ class JobRecoveryService:
         the pinned recovery policy to choose the block's resolution route.
         A retry policy requires a retry-safe handler and available budget to
         schedule a pending step_retry action; otherwise retain a manual hold.
-        A reconcile policy stays reconcile, without scheduling at this stage.
-        No new execution or budget consumption occurs. Recheck effect safety,
+        A reconcile policy requires a separate reconciliation handler and
+        available reconciliation budget to schedule a pending reconciliation
+        action; otherwise establish a manual hold, not a Step retry. No new
+        execution or budget consumption occurs. Recheck effect safety,
         handler capability, ownership and budget at future authorisation.
         The caller must commit all writes together or roll back the entire
         transition, including a failed schedule.
@@ -324,18 +328,25 @@ class JobRecoveryService:
             if (finding.source_step_run_id is None or finding.recovery_config is None
                     or step is None or step.key != finding.step_key):
                 raise RuntimeError("Incomplete locked running-Step inspection")
-            policy = "reconcile" if finding.recovery_config.policy == "reconcile" else "manual"
-            # A policy permits a retry route; it cannot certify a handler's
-            # replay safety. Use the pinned handler key, not the Step key.
-            # This local capability lookup never invokes a handler or I/O.
-            if (finding.recovery_config.policy == "retry" and self._handlers is not None
-                    and self._handlers.supports_retry(step.handler)):
+            policy = "manual"
+            requested_policy = finding.recovery_config.policy
+            # Workflow policy and registered handler capability are independent
+            # gates. Resolve by the pinned handler key, never the Step key.
+            # These local lookups do not execute handlers or perform I/O.
+            kind: RecoveryActionKind | None = None
+            if self._handlers is not None:
+                if requested_policy == "retry" and self._handlers.supports_retry(step.handler):
+                    kind = "step_retry"
+                elif (requested_policy == "reconcile"
+                      and self._handlers.supports_reconciliation(step.handler)):
+                    kind = "reconciliation"
+            if kind is not None:
                 budget = self._assess_locked_budget(
                     ticket_id=ticket_id, job_id=finding.job_id,
-                    kind="step_retry", step=step,
+                    kind=kind, step=step,
                 )
                 if not budget.exhausted:
-                    policy = "retry"
+                    policy = requested_policy
             stage = self._repository.stage_expired_attempt_with_running_step
         else:
             raise RuntimeError("Unsupported recovery finalisation disposition")

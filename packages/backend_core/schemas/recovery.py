@@ -27,8 +27,8 @@ class RecoveryConfig(BaseModel):
 
     Neither a policy nor an available budget alone authorises a replay.
     Ownership, prior business effects, and the pinned handler's safety must
-    also be established. Reconciliation has a separate probe/attempt budget
-    to be defined before enabling automatic reconciliation.
+    also be established. Reconciliation has a separate Worker-configured
+    budget; max_retries and retry_delay_seconds apply to Step retries only.
     """
 
     # Match Contract's strict validation without importing workflow.py,

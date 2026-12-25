@@ -164,11 +164,12 @@ class RecoveryRepository:
         The caller MUST hold the Ticket, State, Attempt and StepRun locks
         from a fresh inspection, verify the source is selected in running
         logical progress, and derive the block policy from the pinned Step.
-        For a retry block the coordinator MUST establish retry eligibility
-        and persist its matching pending step_retry RecoveryAction in this
-        same transaction before commit. Roll back the entire transition on
-        any scheduling error. The repository validates local write conditions,
-        not replay safety or the outcome of external business effects.
+        For a retry or reconcile block the coordinator MUST establish the
+        corresponding scheduling eligibility and persist a matching pending
+        step_retry or reconciliation RecoveryAction in this same transaction
+        before commit. Roll back the entire transition on any scheduling
+        error. The repository validates local write conditions, not replay
+        safety or the outcome of external business effects.
         Preserve State and all ended StepRuns. The block deliberately keeps
         the logical Step unresolved even though its old execution failed.
         """
