@@ -1502,3 +1502,152 @@ def test_finalise_rejects_non_execution_purpose(
     case.session.flush.assert_not_called()
     case.session.commit.assert_not_called()
     case.session.rollback.assert_not_called()
+
+
+# Step retry staging uses an explicit new ID and the original operation key.
+# The caller holds all recovery locks and has flushed the replacement Attempt.
+
+
+@pytest.fixture
+def retry_step_case(repository_case):
+    from backend_core.repositories.job_attempt import ClaimedJobAttempt
+    case = repository_case
+    job_id = case.kwargs["job_id"]
+    case.source = StepRun(
+        id=uuid4(), job_attempt_id=case.attempt.id, step_key="validate_request",
+        status="failed", outcome=None, operation_key=f"{job_id}:validate_request",
+        started_at=case.now - timedelta(seconds=60), ended_at=case.now - timedelta(seconds=30),
+        error_json={"code": "lease_expired", "message": "Expired."},
+    )
+    case.state.data["jobs"][1]["steps"][0].update(status="running", step_run_id=str(case.source.id))
+    claim = ClaimedJobAttempt(
+        uuid4(), job_id, 2, uuid4(), case.now + timedelta(seconds=60), case.state.version,
+        StateData.model_validate(case.state.data),
+    )
+    case.retry_args = dict(state=case.state, source=case.source, claim=claim,
+                           step_run_id=uuid4(), started_at=case.now)
+    return case
+
+
+def test_stage_retried_step_run_preserves_source_and_output_selections(retry_step_case):
+    case = retry_step_case
+    before = StateData.model_validate(case.state.data)
+    original = {column.key: deepcopy(getattr(case.source, column.key)) for column in StepRun.__table__.columns}
+    result = case.repository.stage_retried_step_run(**case.retry_args)
+    target = case.created_runs[0]
+    assert len(case.created_runs) == 1
+    assert target.id == result.step_run_id == case.retry_args["step_run_id"]
+    assert target.job_attempt_id == case.retry_args["claim"].job_attempt_id
+    assert target.operation_key == case.source.operation_key == result.operation_key
+    assert target.step_key == case.source.step_key
+    assert target.started_at == case.now
+    assert target.status == "running" and target.outcome is target.ended_at is target.error_json is None
+    expected = before.model_dump(mode="json")
+    expected["jobs"][1]["steps"][0]["step_run_id"] = str(target.id)
+    assert StateData.model_validate(case.state.data) == result.state_data == StateData.model_validate(expected)
+    assert result.state_version == case.state.version == 6
+    assert case.retry_args["claim"].state_data == before
+    assert {column.key: getattr(case.source, column.key) for column in StepRun.__table__.columns} == original
+    case.session.scalar.assert_not_called()
+    case.session.get.assert_not_called()
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,error,message", [
+    ("no_transaction", RuntimeError, "active transaction"),
+    ("bad_id", TypeError, "step_run_id must be a UUID"),
+    ("stale_version", ValueError, "snapshot mismatch"),
+    ("changed_state", ValueError, "snapshot mismatch"),
+    ("closed_ticket", ValueError, "in-progress Ticket"),
+    ("wrong_job", ValueError, "running Job"),
+    ("idle_job", ValueError, "running Job"),
+    ("wrong_step", ValueError, "selected running Step"),
+    ("wrong_source_id", ValueError, "selected running Step"),
+    ("source_completed", ValueError, "Invalid source StepRun"),
+    ("source_unended", ValueError, "Invalid source StepRun"),
+    ("source_outcome", ValueError, "Invalid source StepRun"),
+    ("operation_key", ValueError, "Invalid source StepRun"),
+    ("same_attempt", ValueError, "Invalid source StepRun"),
+    ("same_run", ValueError, "Invalid source StepRun"),
+    ("start_before_source", ValueError, "Invalid source StepRun"),
+    ("expired", ValueError, "Invalid source StepRun"),
+    ("previous_selected_id", ValueError, "fresh StepRun ID"),
+])
+def test_stage_retry_step_run_rejects_invalid_local_conditions(retry_step_case, problem, error, message):
+    case = retry_step_case
+    args = case.retry_args
+    source = case.source
+    if problem == "no_transaction":
+        case.session.in_transaction.return_value = False
+    elif problem == "bad_id":
+        args["step_run_id"] = "invalid"
+    elif problem == "stale_version":
+        case.state.version += 1
+    elif problem == "changed_state":
+        case.state.data["outputs"]["extra"] = str(uuid4())
+    elif problem in ("closed_ticket", "idle_job"):
+        if problem == "closed_ticket":
+            case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+        else:
+            case.state.data["jobs"][1]["status"] = "idle"
+        args["claim"] = replace(args["claim"], state_data=StateData.model_validate(case.state.data))
+    elif problem == "wrong_job":
+        args["claim"] = replace(args["claim"], job_id=uuid4())
+    elif problem == "wrong_step":
+        source.step_key = "generate_quote"
+    elif problem == "wrong_source_id":
+        source.id = uuid4()
+    elif problem == "source_completed":
+        source.status = "completed"
+    elif problem == "source_unended":
+        source.ended_at = None
+    elif problem == "source_outcome":
+        source.outcome = "valid"
+    elif problem == "operation_key":
+        source.operation_key = "unrelated"
+    elif problem == "same_attempt":
+        args["claim"] = replace(args["claim"], job_attempt_id=source.job_attempt_id)
+    elif problem == "same_run":
+        args["step_run_id"] = source.id
+    elif problem == "start_before_source":
+        args["started_at"] = source.ended_at - timedelta(seconds=1)
+    elif problem == "expired":
+        args["started_at"] = args["claim"].lease_expires_at
+    else:
+        args["step_run_id"] = args["claim"].state_data.jobs[0].steps[0].step_run_id
+    before = deepcopy(vars(case.state))
+    with pytest.raises(error, match=message):
+        case.repository.stage_retried_step_run(**args)
+    assert vars(case.state) == before
+    assert case.created_runs == []
+    for method in ("add", "flush", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()
+
+
+def test_retried_step_run_accepts_normal_finalisation(retry_step_case):
+    case = retry_step_case
+    args = case.retry_args
+    claim = args["claim"]
+    started = case.repository.stage_retried_step_run(**args)
+    target = case.created_runs[0]
+    old_source = deepcopy(case.source.error_json)
+    case.session.reset_mock()
+    attempt = SimpleNamespace(id=claim.job_attempt_id, job_id=claim.job_id, status="running",
+                              purpose="execution", ended_at=None, lease_token=claim.lease_token,
+                              lease_expires_at=claim.lease_expires_at)
+    case.session.scalar.side_effect = [False, case.state, attempt, target, case.now + timedelta(seconds=1)]
+    case.session.get.side_effect = [case.job_record, case.workflow_record]
+    result = case.repository.finalise_step_run(
+        ticket_id=case.kwargs["ticket_id"], job_id=claim.job_id, job_attempt_id=claim.job_attempt_id,
+        lease_token=claim.lease_token, expected_state_version=started.state_version,
+        step_run_id=started.step_run_id, result=StepResult(status="completed"),
+        resolve_transition=Mock(return_value="generate_quote"),
+    )
+    assert result.state_version == 7
+    assert target.status == "completed" and case.source.status == "failed"
+    assert result.state_data.jobs[1].steps[0].step_run_id == target.id
+    assert result.state_data.jobs[1].steps[1].status == "idle"
+    assert case.source.error_json == old_source
+    case.session.commit.assert_not_called()

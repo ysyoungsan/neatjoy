@@ -1000,3 +1000,89 @@ def test_stage_reclaimed_attempt_requires_transaction(reclaimed_attempt_case):
         case.repository.stage_reclaimed_attempt(**case.args)
     case.session.scalar.assert_not_called()
     case.session.add.assert_not_called()
+
+
+# A Step retry has an already-selected interrupted Step, unlike Job reclaim.
+
+
+@pytest.fixture
+def retry_attempt_case(reclaimed_attempt_case):
+    case = reclaimed_attempt_case
+    data = case.args["progress"].model_dump(mode="json")
+    run_id = uuid4()
+    data["jobs"][1]["steps"][0].update(status="running", step_run_id=str(run_id))
+    case.args["progress"] = StateData.model_validate(data)
+    case.args["source_step_run_id"] = run_id
+    return case
+
+
+def test_stage_retry_attempt_reuses_execution_claim(retry_attempt_case):
+    case = retry_attempt_case
+    old = attempt_snapshot(case.attempt)
+    before = case.args["progress"].model_copy(deep=True)
+    claim = case.repository.stage_retry_attempt(**case.args)
+    created = case.session.add.call_args.args[0]
+    assert isinstance(created, JobAttempt)
+    assert claim.job_attempt_id == created.id == case.args["job_attempt_id"]
+    assert claim.job_id == created.job_id == case.attempt.job_id
+    assert claim.attempt_no == created.attempt_no == case.attempt.attempt_no + 1
+    assert created.purpose == "execution" and created.status == "running"
+    assert created.lease_token == claim.lease_token == case.args["lease_token"]
+    assert created.started_at == case.now
+    assert claim.lease_expires_at == created.lease_expires_at == case.now + timedelta(seconds=60)
+    assert created.error_json is created.ended_at is None
+    assert claim.state_data == before  # intermediate snapshot; not yet executable
+    assert claim.state_version == case.state.version
+    assert attempt_snapshot(case.attempt) == old
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,error,message", [
+    ("no_transaction", RuntimeError, "active transaction"),
+    ("wrong_source_type", TypeError, "source_step_run_id must be a UUID"),
+    ("wrong_source_id", ValueError, "selected interrupted Step"),
+    ("idle_step", ValueError, "selected interrupted Step"),
+    ("two_running_steps", ValueError, "selected interrupted Step"),
+    ("wrong_job_status", ValueError, "selected interrupted Step"),
+    ("source_running", ValueError, "Invalid source JobAttempt"),
+    ("source_reconcile", ValueError, "Invalid source JobAttempt"),
+    ("same_id", ValueError, "fresh attempt ID and lease token"),
+    ("same_token", ValueError, "fresh attempt ID and lease token"),
+    ("not_due", ValueError, "not due"),
+])
+def test_stage_retry_attempt_local_write_guards(retry_attempt_case, problem, error, message):
+    case = retry_attempt_case
+    if problem == "no_transaction":
+        case.session.in_transaction.return_value = False
+    elif problem == "wrong_source_type":
+        case.args["source_step_run_id"] = None
+    elif problem == "wrong_source_id":
+        case.args["source_step_run_id"] = uuid4()
+    elif problem in ("idle_step", "two_running_steps", "wrong_job_status"):
+        data = case.args["progress"].model_dump(mode="json")
+        job = data["jobs"][1]
+        if problem == "idle_step":
+            job["steps"][0].update(status="idle", step_run_id=None)
+        elif problem == "two_running_steps":
+            job["steps"][1].update(status="running", step_run_id=str(uuid4()))
+        else:
+            job["status"] = "waiting"
+        case.args["progress"] = StateData.model_validate(data)
+    elif problem == "source_running":
+        case.attempt.status = "running"
+    elif problem == "source_reconcile":
+        case.attempt.purpose = "reconciliation"
+    elif problem == "same_id":
+        case.args["job_attempt_id"] = case.attempt.id
+    elif problem == "same_token":
+        case.args["lease_token"] = case.attempt.lease_token
+    else:
+        case.args["not_before"] = case.now + timedelta(seconds=1)
+    old = attempt_snapshot(case.attempt)
+    with pytest.raises(error, match=message):
+        case.repository.stage_retry_attempt(**case.args)
+    assert attempt_snapshot(case.attempt) == old
+    for method in ("add", "flush", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()

@@ -3047,3 +3047,444 @@ def test_reclaim_budget_query_error_leaves_schedule_pending(clean_case):
         "SELECT", {}, RuntimeError("count unavailable"),
     ))
     reject_job_reclaim(case, OperationalError, "count unavailable")
+
+
+# Stage 8B. A pending Step retry is not a claim. Exercise actual repository
+# writes and lock/read ordering with mock Sessions; no external effects.
+
+
+def prepare_authorised_retry(case, *, index=0, used=0, overdue=0, limit=2, prior_retry=False):
+    attempt, source, handler = prepare_step_retry(case, index=index, limit=limit)
+    if index:
+        # A genuine sequential prefix must finish before the interrupted Step.
+        case.runs[0].started_at = source.started_at - timedelta(seconds=20)
+        case.runs[0].ended_at = source.started_at - timedelta(seconds=1)
+        case.state.data["outputs"]["existing_output"] = str(uuid4())
+    if prior_retry:
+        attempt.attempt_no = 2
+        earlier = add_attempt(case, status="failed", attempt_no=1)
+        earlier.started_at = attempt.started_at - timedelta(minutes=5)
+        earlier.ended_at = attempt.started_at - timedelta(seconds=1)
+        earlier.lease_expires_at = earlier.ended_at
+        earlier.error_json = {"code": "lease_expired", "message": "Execution lease has expired."}
+        earlier_run = add_run(case, earlier, index=index, status="failed", select_run=False)
+        earlier_run.started_at = earlier.started_at + timedelta(seconds=1)
+        earlier_run.ended_at = earlier.ended_at
+        earlier_run.error_json = deepcopy(earlier.error_json)
+        if index:
+            prefix = case.runs[0]
+            prefix.job_attempt_id = earlier.id
+            prefix.started_at = earlier.started_at
+            prefix.ended_at = earlier_run.started_at
+    # Use the real Stage 7B scheduling path to build a valid recovery hold.
+    pending = assert_recovery_schedule(case, attempt, index=index, used=int(prior_retry),
+                                      delay=15, source_run=source)
+    case.block = ExecutionBlock.model_validate(case.ticket.execution_block)
+    case.pending = pending
+    case.action = RecoveryAction(**pending.model_dump(mode="python"))
+    case.source = attempt
+    case.source_run = source
+    case.handler = handler
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.now = pending.not_before + timedelta(seconds=overdue)
+    case.lease_start = case.now + timedelta(seconds=1)
+    case.authorised_at = case.lease_start + timedelta(microseconds=100)
+    case.args = dict(ticket_id=case.ticket_id, action_id=pending.id, execution_block_id=case.block.id,
+                     job_attempt_id=uuid4(), step_run_id=uuid4(), lease_token=uuid4(),
+                     worker_id="retry-worker", expected_state_version=case.state.version,
+                     lease_duration_seconds=60)
+    case.session.flush.side_effect = None
+    authorisation_reads(case, used=used)
+    return case
+
+
+def reject_step_retry(case, exception, message):
+    before_action = snapshot([case.action])
+    reject_finalisation(case, case.args, exception, message, operation=case.service.authorise_step_retry)
+    assert snapshot([case.action]) == before_action
+    case.handler.assert_not_called()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("prior_retry", [False, True])
+@pytest.mark.parametrize("overdue", [0, 30])
+def test_authorise_step_retry(clean_case, index, prior_retry, overdue):
+    case = prepare_authorised_retry(clean_case, index=index, prior_retry=prior_retry,
+                                    used=int(prior_retry), overdue=overdue)
+    before = deepcopy(vars(case.state))
+    old_attempts, old_runs = snapshot(case.attempts), snapshot(case.runs)
+    old_block = deepcopy(case.ticket.execution_block)
+    expected_data = StateData.model_validate(before["data"]).model_dump(mode="json")
+    expected_data["jobs"][0]["steps"][index]["step_run_id"] = str(case.args["step_run_id"])
+    expected = StateData.model_validate(expected_data)
+    expected_action = case.pending.model_copy(update={
+        "authorised_at": case.authorised_at, "target_job_attempt_id": case.args["job_attempt_id"],
+        "target_step_run_id": case.args["step_run_id"],
+    })
+
+    def verify_flush():
+        number = case.session.flush.call_count
+        new_attempt = case.session.add.call_args_list[0].args[0]
+        assert isinstance(new_attempt, JobAttempt)
+        assert new_attempt.id == case.args["job_attempt_id"] and new_attempt.job_id == case.job_id
+        assert new_attempt.attempt_no == case.source.attempt_no + 1
+        assert new_attempt.status == "running" and new_attempt.purpose == "execution"
+        assert new_attempt.lease_token == case.args["lease_token"]
+        assert new_attempt.worker_id == case.args["worker_id"]
+        assert new_attempt.started_at == case.lease_start
+        assert new_attempt.lease_expires_at == case.lease_start + timedelta(seconds=60)
+        assert new_attempt.ended_at is None and new_attempt.error_json is None
+        if number == 1:
+            case.session.add.assert_called_once()
+            assert vars(case.state) == before
+        else:
+            assert case.session.add.call_count == 2
+            target = case.session.add.call_args_list[1].args[0]
+            assert isinstance(target, StepRun)
+            assert target.id == case.args["step_run_id"]
+            assert target.job_attempt_id == new_attempt.id
+            assert target.step_key == case.source_run.step_key
+            assert target.operation_key == case.source_run.operation_key
+            assert target.started_at == new_attempt.started_at
+            assert target.status == "running"
+            assert target.outcome is target.ended_at is target.error_json is None
+            assert case.state.version == before["version"] + 1
+            assert StateData.model_validate(case.state.data) == expected
+        assert snapshot(case.attempts) == old_attempts and snapshot(case.runs) == old_runs
+        assert case.ticket.execution_block == (None if number == 4 else old_block)
+        assert RecoveryActionData.model_validate(case.action, from_attributes=True) == (
+            expected_action if number >= 3 else case.pending
+        )
+
+    case.session.flush.side_effect = verify_flush
+    claim = case.service.authorise_step_retry(**case.args)
+    assert claim == ClaimedJobAttempt(
+        case.args["job_attempt_id"], case.job_id, case.source.attempt_no + 1,
+        case.args["lease_token"], case.lease_start + timedelta(seconds=60),
+        before["version"] + 1, expected,
+    )
+    assert case.session.flush.call_count == 4
+    verify_flush()
+    for method in ("add_all", "delete", "begin", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("execute", "scalar", "scalars")]
+    assert [name for name, _ in reads] == [
+        "execute", "scalar", "scalar", "execute", "execute", "scalars", "scalars",
+        "scalar", "scalar", "scalar", "execute", "scalar", "scalar", "scalar", "execute",
+    ]
+    assert "FOR UPDATE" in sql(reads[0][1]) and "FOR UPDATE" in sql(reads[2][1])
+    assert "FOR UPDATE OF JOB_ATTEMPTS" in sql(reads[5][1]).replace("NEATJOY.", "")
+    assert "FOR UPDATE OF STEP_RUNS" in sql(reads[6][1]).replace("NEATJOY.", "")
+    assert "FOR UPDATE OF RECOVERY_ACTIONS" in sql(reads[11][1]).replace("NEATJOY.", "")
+    assert all("CLOCK_TIMESTAMP()" in sql(reads[i][1]) for i in (7, 9, 13))
+    count = reads[8][1]
+    assert "AUTHORISED_AT IS NOT NULL" in sql(count)
+    assert "RECOVERY_ACTIONS.STEP_KEY =" in sql(count)
+    assert set(count.compile(dialect=postgresql.dialect()).params.values()) == {
+        case.ticket_id, case.job_id, "step_retry", case.source_run.step_key,
+    }
+    target_query = reads[12][1]
+    assert "NEATJOY.STEP_RUNS.JOB_ATTEMPT_ID = NEATJOY.JOB_ATTEMPTS.ID" in sql(target_query)
+    assert set(target_query.compile(dialect=postgresql.dialect()).params.values()) == {
+        case.ticket_id, case.job_id, case.args["job_attempt_id"],
+        case.args["step_run_id"], case.source_run.step_key,
+    }
+    case.route.assert_called_once()
+    case.handler.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["ticket_id", "action_id", "execution_block_id", "job_attempt_id", "step_run_id", "lease_token"])
+def test_retry_authorisation_requires_uuid(clean_case, field):
+    case = prepare_authorised_retry(clean_case)
+    case.args[field] = str(case.args[field])
+    reject_step_retry(case, TypeError, field)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [("transaction", "active transaction"), ("new", "clean Session"),
+    ("dirty", "clean Session"), ("deleted", "clean Session")])
+def test_retry_authorisation_requires_clean_transaction(clean_case, problem, message):
+    case = prepare_authorised_retry(clean_case)
+    if problem == "transaction":
+        case.session.in_transaction.return_value = False
+    else:
+        setattr(case.session, problem, {object()})
+    reject_step_retry(case, RuntimeError, message)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("missing_block", "does not permit Step retry"), ("manual", "does not permit Step retry"),
+    ("reconcile", "does not permit Step retry"), ("boundary", "does not permit Step retry"),
+    ("stale_generation", "does not permit Step retry"), ("wrong_error", "does not permit Step retry"),
+    ("wrong_kind", "not a Step retry"), ("wrong_job", "does not match execution block"),
+    ("wrong_step", "does not match execution block"), ("wrong_source", "does not match execution block"),
+    ("wrong_action_generation", "does not match execution block"), ("cancelled", "not pending"),
+    ("authorised", "not pending"),
+])
+def test_retry_authorisation_requires_exact_pending_action(clean_case, problem, message):
+    case = prepare_authorised_retry(clean_case)
+    if problem == "missing_block":
+        case.block_read.one_or_none.return_value = (case.ticket, False)
+    elif problem in ("manual", "reconcile"):
+        case.ticket.execution_block["policy"] = problem
+    elif problem == "boundary":
+        case.ticket.execution_block["source_step_run_id"] = None
+    elif problem == "stale_generation":
+        case.args["execution_block_id"] = uuid4()
+    elif problem == "wrong_error":
+        case.ticket.execution_block["error"]["code"] = "external_result_unknown"
+    elif problem == "wrong_kind":
+        case.action.kind = "reconciliation"
+    elif problem in ("wrong_job", "wrong_source", "wrong_action_generation"):
+        setattr(case.action, {"wrong_job": "job_id", "wrong_source": "source_step_run_id",
+                             "wrong_action_generation": "execution_block_id"}[problem], uuid4())
+    elif problem == "wrong_step":
+        case.action.step_key = "unrelated"
+    elif problem == "cancelled":
+        case.action.cancelled_at = case.now
+    else:
+        case.action.authorised_at = case.now
+        case.action.target_job_attempt_id = uuid4()
+        case.action.target_step_run_id = uuid4()
+    reject_step_retry(case, ValueError, message)
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", ["manual", "reconcile", "legacy", "default"])
+def test_retry_authorisation_rechecks_pinned_policy(clean_case, policy):
+    case = prepare_authorised_retry(clean_case)
+    configure_recovery(case, 0, policy)
+    route(case, "recovery_required", 0)
+    reject_step_retry(case, ValueError, "Pinned recovery policy")
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("capability", ["absent_registry", "absent_handler", "unsafe", "step_key_only"])
+def test_retry_authorisation_rechecks_handler_capability(clean_case, capability):
+    case = prepare_authorised_retry(clean_case)
+    registry = None if capability == "absent_registry" else HandlerRegistry()
+    if capability in ("unsafe", "step_key_only"):
+        registry.register(case.workflow.steps[0].handler if capability == "unsafe" else case.workflow.steps[0].key,
+                          case.handler, retry_safe=capability != "unsafe")
+    case.service = JobRecoveryService(case.session, case.route, handler_registry=registry)
+    reject_step_retry(case, ValueError, "registered retry-safe handler")
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [("version", "State version mismatch"),
+    ("closed", "Ticket is not in_progress"), ("wrong_plan", "quarantine_required"),
+    ("missing_workflow", "quarantine_required"), ("idle_step", "eligible interrupted Step"),
+    ("changed_selection", "selected running Step"), ("wrong_step", "eligible interrupted Step")])
+def test_retry_authorisation_rechecks_state(clean_case, problem, message):
+    case = prepare_authorised_retry(clean_case)
+    if problem == "version":
+        case.state.version += 1
+    elif problem == "closed":
+        case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    elif problem == "wrong_plan":
+        case.plan.all.return_value = [(case.job_id, uuid4())]
+    elif problem == "missing_workflow":
+        case.definitions.all.return_value = []
+    elif problem == "idle_step":
+        job(case)["steps"][0].update(status="idle", step_run_id=None)
+        route(case, "ready", 0)
+    elif problem == "changed_selection":
+        job(case)["steps"][0]["step_run_id"] = str(uuid4())
+    else:
+        case.action.step_key = case.ticket.execution_block["step_key"] = "unrelated"
+    reject_step_retry(case, ValueError, message)
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("missing_source", "Source JobAttempt does not belong"),
+    ("later_attempt", "valid latest source JobAttempt"),
+    ("source_purpose", "expired Step block"), ("wrong_attempt_error", "expired Step block"),
+    ("source_unexpired", "expired Step block"), ("source_end", "expired Step block"),
+    ("live_attempt", "unfinished JobAttempt"), ("missing_run", "Selected StepRun lineage"),
+    ("run_completed", "Selected StepRun lineage"), ("wrong_operation", "Selected StepRun lineage"),
+    ("wrong_owner", "expired Step block"), ("wrong_run_error", "expired Step block"),
+    ("wrong_run_end", "expired Step block"), ("started_after_expiry", "expired Step block"),
+    ("old_id", "fresh attempt ID"), ("old_token", "fresh attempt ID"),
+    ("old_run_id", "fresh StepRun ID"), ("prefix_id", "fresh StepRun ID"),
+    ("extra_source_run", "conflicting history"), ("unknown_step_history", "historical StepRun lineage"),
+    ("prefix_overlap", "prefix overlaps"), ("orphan", "no running owner"),
+])
+def test_retry_authorisation_rejects_invalid_source_history(clean_case, problem, message):
+    case = prepare_authorised_retry(clean_case, index=1)
+    attempt, source = case.source, case.source_run
+    if problem == "missing_source":
+        case.action.source_job_attempt_id = uuid4()
+    elif problem == "later_attempt":
+        add_attempt(case, status="failed", attempt_no=2)
+    elif problem == "source_purpose":
+        attempt.purpose = "reconciliation"
+    elif problem == "wrong_attempt_error":
+        attempt.error_json = {"code": "handler_error", "message": "Other error."}
+    elif problem == "source_unexpired":
+        attempt.lease_expires_at = case.now
+    elif problem == "source_end":
+        attempt.ended_at -= timedelta(seconds=1)
+    elif problem == "live_attempt":
+        add_attempt(case, attempt_no=2)
+    elif problem == "missing_run":
+        case.runs.remove(source)
+    elif problem == "run_completed":
+        source.status = "completed"
+    elif problem == "wrong_operation":
+        source.operation_key = "wrong"
+    elif problem == "wrong_owner":
+        previous = add_attempt(case, status="failed", attempt_no=1)
+        attempt.attempt_no = 2
+        previous.started_at = attempt.started_at - timedelta(minutes=5)
+        previous.ended_at = attempt.started_at - timedelta(seconds=1)
+        previous.lease_expires_at = previous.ended_at
+        source.job_attempt_id = previous.id
+        source.started_at = previous.started_at
+        source.ended_at = previous.ended_at
+    elif problem == "wrong_run_error":
+        source.error_json = None
+    elif problem == "wrong_run_end":
+        source.ended_at -= timedelta(seconds=1)
+    elif problem == "started_after_expiry":
+        source.started_at = attempt.lease_expires_at
+    elif problem == "old_id":
+        case.args["job_attempt_id"] = attempt.id
+    elif problem == "old_token":
+        case.args["lease_token"] = attempt.lease_token
+    elif problem == "old_run_id":
+        case.args["step_run_id"] = source.id
+    elif problem == "prefix_id":
+        case.args["step_run_id"] = case.runs[0].id
+    elif problem == "extra_source_run":
+        run = add_run(case, attempt, index=1, status="failed", select_run=False)
+        run.started_at = attempt.started_at
+        run.ended_at = attempt.ended_at
+    elif problem == "unknown_step_history":
+        # Unknown historical Step keys cannot establish a safe boundary.
+        run = add_run(case, attempt, index=0, status="failed", select_run=False)
+        run.step_key = "unrelated"
+        run.operation_key = f"{case.job_id}:unrelated"
+        run.started_at = attempt.started_at
+        run.ended_at = attempt.ended_at
+    elif problem == "prefix_overlap":
+        case.runs[0].ended_at = source.started_at + timedelta(seconds=1)
+    else:
+        add_run(case, attempt, index=0, select_run=False)
+    reject_step_retry(case, ValueError, message)
+
+
+def test_retry_rejects_prior_completed_result_for_same_step(clean_case):
+    case = prepare_authorised_retry(clean_case, prior_retry=True, used=1)
+    earlier = next(run for run in case.runs if run.id != case.source_run.id)
+    earlier.status = "completed"
+    earlier.error_json = None
+    reject_step_retry(case, ValueError, "conflicting history")
+
+
+def test_retry_rejects_ended_unselected_idle_step_history(clean_case):
+    case = prepare_authorised_retry(clean_case, prior_retry=True, used=1)
+    owner = next(attempt for attempt in case.attempts if attempt.id != case.source.id)
+    extra = add_run(case, owner, index=1, status="failed", select_run=False)
+    extra.started_at, extra.ended_at = owner.started_at, owner.ended_at
+    reject_step_retry(case, ValueError, "historical StepRun lineage")
+
+
+@pytest.mark.parametrize("used,exception,message", [(2, ValueError, "budget is exhausted"),
+    (5, ValueError, "budget is exhausted"), (-1, RuntimeError, "Invalid authorised"),
+    (True, RuntimeError, "Invalid authorised"), (None, LookupError, "Job not found")])
+def test_retry_authorisation_rechecks_budget(clean_case, used, exception, message):
+    case = prepare_authorised_retry(clean_case, used=used)
+    reject_step_retry(case, exception, message)
+
+
+def test_retry_authorisation_checks_due_time_before_writes(clean_case):
+    case = prepare_authorised_retry(clean_case, overdue=-1)
+    reject_step_retry(case, ValueError, "not due")
+    assert all("COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" not in sql(call.args[0])
+               for call in case.session.scalar.call_args_list)
+
+
+def test_retry_authorisation_checks_fresh_clock_before_claim(clean_case):
+    case = prepare_authorised_retry(clean_case)
+    case.lease_start = case.now - timedelta(seconds=1)
+    authorisation_reads(case)
+    reject_step_retry(case, ValueError, "not due")
+
+
+@pytest.mark.parametrize("failure", [1, 2, 3, 4])
+def test_retry_authorisation_flush_failures_require_full_rollback(clean_case, failure):
+    case = prepare_authorised_retry(clean_case, index=1)
+    old_attempts, old_runs = snapshot(case.attempts), snapshot(case.runs)
+    old_state = deepcopy(vars(case.state))
+    case.session.flush.side_effect = [None] * (failure - 1) + [RuntimeError("injected flush failure")]
+    with pytest.raises(RuntimeError, match="injected flush failure"):
+        case.service.authorise_step_retry(**case.args)
+    assert case.session.flush.call_count == failure
+    assert case.session.add.call_count == (1 if failure == 1 else 2)
+    assert snapshot(case.attempts) == old_attempts and snapshot(case.runs) == old_runs
+    if failure == 1:
+        assert vars(case.state) == old_state
+    if failure < 3:
+        assert case.action.authorised_at is None
+    if failure < 4:
+        assert case.ticket.execution_block == case.block.model_dump(mode="json")
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    case.handler.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [("expired", "lease is not valid"),
+    ("regressed", "lease is not valid"), ("missing_target", "target execution reference"),
+    ("changed_action", "changed during Step retry"), ("changed_block", "execution block has changed")])
+def test_retry_authorisation_rejects_late_conflicts(clean_case, problem, message):
+    case = prepare_authorised_retry(clean_case)
+    if problem in ("expired", "regressed"):
+        case.authorised_at = (case.lease_start + timedelta(seconds=60) if problem == "expired" else case.now)
+        authorisation_reads(case)
+    elif problem == "missing_target":
+        case.session.scalar.side_effect = [case.action, case.state, case.now, 0,
+                                           case.lease_start, case.action, None]
+    elif problem == "changed_action":
+        changed = RecoveryAction(**case.pending.model_copy(update={"source_job_attempt_id": uuid4()}).model_dump(mode="python"))
+        case.session.scalar.side_effect = [case.action, case.state, case.now, 0,
+                                           case.lease_start, changed, case.args["job_attempt_id"], case.authorised_at]
+    else:
+        def mutate_block():
+            if case.session.flush.call_count == 3:
+                case.ticket.execution_block["error"]["message"] = "Changed"
+        case.session.flush.side_effect = mutate_block
+    with pytest.raises(ValueError, match=message):
+        case.service.authorise_step_retry(**case.args)
+    assert case.ticket.execution_block is not None
+    assert case.session.flush.call_count == (2 if problem == "missing_target" else 3)
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    case.handler.assert_not_called()
+
+
+def test_retry_duplicate_notification_cannot_authorise_again(clean_case):
+    case = prepare_authorised_retry(clean_case)
+    case.service.authorise_step_retry(**case.args)
+    case.block_read.one_or_none.return_value = (case.ticket, False)
+    authorisation_reads(case)
+    reject_step_retry(case, ValueError, "does not permit Step retry")
+    case.session.scalar.assert_not_called()
+
+
+def test_retry_can_be_inspected_as_normal_execution_after_commit(clean_case):
+    case = prepare_authorised_retry(clean_case, index=1)
+    claim = case.service.authorise_step_retry(**case.args)
+    case.attempts.append(case.session.add.call_args_list[0].args[0])
+    case.runs.append(case.session.add.call_args_list[1].args[0])
+    case.block_read.one_or_none.return_value = (case.ticket, False)
+    case.now = case.authorised_at
+    reset_inspection(case)
+    assert assess(case, "active_lease").job_attempt_id == claim.job_attempt_id
+    case.now = claim.lease_expires_at
+    reset_inspection(case)
+    finding = assess(case, "expired_attempt_with_running_step")
+    assert finding.job_attempt_id == claim.job_attempt_id
+    assert finding.source_step_run_id == case.args["step_run_id"]
+    case.handler.assert_not_called()

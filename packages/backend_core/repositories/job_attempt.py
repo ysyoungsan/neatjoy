@@ -45,7 +45,8 @@ class JobAttemptRepository:
     normal lease renewal, and normal finalisation after StepRunRepository
     has persisted logical Job progress. The guarded reclaim staging method
     is used only by the recovery coordinator under its retained locks.
-    Waiting resumption, Step retries and reconciliation remain separate;
+    Step retry staging shares recovery claim creation; waiting resumption
+    and reconciliation remain separate;
     none of these methods repairs or resets history. Renewal and normal
     finalisation do not advance State.
 
@@ -260,29 +261,70 @@ class JobAttemptRepository:
         block before committing the same transaction. On any error roll back
         the entire transition. Do not start work or change State here.
         """
+        return self._stage_recovery_attempt(
+            source=source, progress=progress, state_version=state_version,
+            job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
+            duration=duration, not_before=not_before, source_step_run_id=None,
+        )
+
+    def stage_retry_attempt(
+        self, *, source: JobAttempt, progress: StateData, state_version: int,
+        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
+        duration: timedelta, not_before: datetime, source_step_run_id: UUID,
+    ) -> ClaimedJobAttempt:
+        """Stage new ownership for a validated interrupted-Step retry.
+
+        The coordinator MUST retain the Ticket/State/history locks, verify
+        the pending action, block, policy, capability and complete lineage,
+        then create the replacement StepRun and select it in State before
+        authorising the action and clearing the block in the same transaction.
+        The intermediate claim still describes the old State; never execute
+        or commit it on its own. No handler is called here.
+        """
+        if not isinstance(source_step_run_id, UUID):
+            raise TypeError("source_step_run_id must be a UUID")
+        return self._stage_recovery_attempt(
+            source=source, progress=progress, state_version=state_version,
+            job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
+            duration=duration, not_before=not_before, source_step_run_id=source_step_run_id,
+        )
+
+    def _stage_recovery_attempt(
+        self, *, source: JobAttempt, progress: StateData, state_version: int,
+        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
+        duration: timedelta, not_before: datetime, source_step_run_id: UUID | None,
+    ) -> ClaimedJobAttempt:
         session = self._session
         if not session.in_transaction():
             raise RuntimeError("An active transaction is required")
+        label = "Job reclaim" if source_step_run_id is None else "Step retry"
         if (source.status != "failed" or source.purpose != "execution"
                 or source.ended_at is None or source.lease_expires_at is None
                 or not source.started_at <= source.lease_expires_at <= source.ended_at
                 or type(source.attempt_no) is not int
                 or not 1 <= source.attempt_no < 2_147_483_647):
-            raise ValueError("Invalid source JobAttempt for Job reclaim")
+            raise ValueError(f"Invalid source JobAttempt for {label}")
         if not isinstance(duration, timedelta) or duration <= timedelta(0):
-            raise ValueError("Job reclaim requires a positive lease duration")
+            raise ValueError(f"{label} requires a positive lease duration")
         if job_attempt_id == source.id or lease_token == source.lease_token:
-            raise ValueError("Job reclaim requires a fresh attempt ID and lease token")
+            raise ValueError(f"{label} requires a fresh attempt ID and lease token")
         job = next((item for item in progress.jobs if item.id == source.job_id), None)
-        if (progress.ticket.status != "in_progress" or job is None or job.status != "running"
-                or any(step.status not in ("completed", "skipped", "idle") for step in job.steps)
-                or not any(step.status == "idle" for step in job.steps)):
-            raise ValueError("Job reclaim requires an in-progress Ticket at a Step boundary")
-        # Allocate a full lease as late as possible, after the coordinator's
-        # checks. Do not use the earlier inspection time as its start time.
+        allowed = {"completed", "skipped", "idle"}
+        if source_step_run_id is not None:
+            allowed.add("running")
+        valid_job = (progress.ticket.status == "in_progress" and job is not None
+                     and job.status == "running"
+                     and all(step.status in allowed for step in job.steps))
+        if source_step_run_id is None:
+            if not valid_job or not any(step.status == "idle" for step in job.steps):
+                raise ValueError("Job reclaim requires an in-progress Ticket at a Step boundary")
+        else:
+            if not valid_job or [step.step_run_id for step in job.steps if step.status == "running"] != [source_step_run_id]:
+                raise ValueError("Step retry requires the selected interrupted Step on a running Job")
+        # Allocate a full lease as late as possible, after all coordinator checks.
         now = session.scalar(select(func.clock_timestamp()))
         if now < not_before or now < source.ended_at:
-            raise ValueError("Job reclaim is not due")
+            raise ValueError(f"{label} is not due")
         claim = self._stage_execution_attempt(
             job_id=source.job_id, job_attempt_id=job_attempt_id,
             attempt_no=source.attempt_no + 1, lease_token=lease_token,

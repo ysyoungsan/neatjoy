@@ -76,9 +76,10 @@ class RecoveryRepository:
             attempt.id for attempt in attempts
             if attempt.status == "running" or attempt.ended_at is None
         }
-        # Blocked Job reclaim also needs ALL historical runs of its Job, not
-        # just selected runs. An ended but unselected run of the next idle
-        # Step would make ordinary continuation unsafe.
+        # Blocked recovery authorisation needs ALL historical runs of its Job,
+        # not just selected runs. An unselected run of an idle Step makes
+        # ordinary continuation unsafe; Step retry must also inspect earlier
+        # executions of the interrupted Step.
         if full_history_job_id is not None:
             history_attempt_ids.update(
                 attempt.id for attempt in attempts if attempt.job_id == full_history_job_id

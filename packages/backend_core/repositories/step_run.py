@@ -1,6 +1,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -15,6 +16,7 @@ from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
+from .job_attempt import ClaimedJobAttempt
 from .job_output import JobOutputRepository
 
 from backend_core.schemas.state import (
@@ -256,46 +258,80 @@ class StepRunRepository:
         ):
             raise ValueError("Execution lease has expired")
 
-        # 7. Create StepRun.
+        # 7. Insert the running StepRun and select it in State.
+        return self._start_locked_step_run(
+            state=state, state_data=state_data, job_index=job_index, step_index=step_index,
+            job_attempt_id=job_attempt_id, now=now,
+        )
+
+    def _start_locked_step_run(
+        self, *, state: State, state_data: StateData, job_index: int, step_index: int,
+        job_attempt_id: UUID, now: datetime, step_run_id: UUID | None = None,
+    ) -> StartedStepRun:
+        """Shared insertion and selection after operation-specific validation."""
+        session = self._session
+        job = state_data.jobs[job_index]
+        key = job.steps[step_index].key
+        operation_key = f"{job.id}:{key}"
         new_version = state.version + 1
-
-        operation_key = f"{job_id}:{step.key}"
-
-        step_run = StepRun(
-            job_attempt_id=job_attempt_id,
-            step_key=step.key,
-            status="running",
-            outcome=None,
-            operation_key=operation_key,
-            started_at=now,
-            ended_at=None,
-            error_json=None,
+        run = StepRun(
+            id=step_run_id, job_attempt_id=job_attempt_id, step_key=key,
+            status="running", outcome=None, operation_key=operation_key,
+            started_at=now, ended_at=None, error_json=None,
         )
-
-        session.add(step_run)
-        session.flush()
-
-        # 8. Update logical State progress.
+        session.add(run)
+        if step_run_id is None:
+            # Normal start uses the database-generated ID. Recovery uses a
+            # preallocated ID to make uncertain commits investigable.
+            session.flush()
         data = state_data.model_dump(mode="json")
-
         data["jobs"][job_index]["steps"][step_index].update(
-            status="running",
-            step_run_id=str(step_run.id),
-            outcome=None,
+            status="running", step_run_id=str(run.id), outcome=None,
         )
-
-        updated_state = StateData.model_validate(data)
-
-        state.data = updated_state.model_dump(mode="json")
+        updated = StateData.model_validate(data)
+        state.data = updated.model_dump(mode="json")
         state.version = new_version
-
         session.flush()
+        return StartedStepRun(run.id, operation_key, new_version, updated)
 
-        return StartedStepRun(
-            step_run_id=step_run.id,
-            operation_key=operation_key,
-            state_version=new_version,
-            state_data=updated_state,
+    def stage_retried_step_run(
+        self, *, state: State, source: StepRun, claim: ClaimedJobAttempt,
+        step_run_id: UUID, started_at: datetime,
+    ) -> StartedStepRun:
+        """Insert a retry StepRun and select it in already-locked State.
+
+        Internal persistence boundary, not standalone authority. The recovery
+        coordinator must hold Ticket/State/history locks, verify source lineage,
+        policy, replay safety, budget and the matched pending action/block,
+        and have flushed the new attempt in this transaction. The supplied
+        start time is the new attempt's database-sampled start time. Keep
+        the block until the action is authorised; roll back on ANY error.
+        """
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        if not isinstance(step_run_id, UUID):
+            raise TypeError("step_run_id must be a UUID")
+        if (state.version != claim.state_version
+                or StateData.model_validate(state.data) != claim.state_data):
+            raise ValueError("Retry State snapshot mismatch")
+        data = claim.state_data
+        index = next((i for i, job in enumerate(data.jobs) if job.id == claim.job_id), None)
+        if data.ticket.status != "in_progress" or index is None or data.jobs[index].status != "running":
+            raise ValueError("Step retry requires a running Job on an in-progress Ticket")
+        running = [(i, step) for i, step in enumerate(data.jobs[index].steps) if step.status == "running"]
+        if (len(running) != 1 or running[0][1].step_run_id != source.id
+                or running[0][1].key != source.step_key):
+            raise ValueError("Retry source does not match the selected running Step")
+        if (source.status != "failed" or source.ended_at is None or source.outcome is not None
+                or source.operation_key != f"{claim.job_id}:{source.step_key}"
+                or source.job_attempt_id == claim.job_attempt_id or source.id == step_run_id
+                or not source.started_at <= source.ended_at <= started_at < claim.lease_expires_at):
+            raise ValueError("Invalid source StepRun or replacement lease for Step retry")
+        if any(step.step_run_id == step_run_id for job in data.jobs for step in job.steps):
+            raise ValueError("Step retry requires a fresh StepRun ID")
+        return self._start_locked_step_run(
+            state=state, state_data=data, job_index=index, step_index=running[0][0],
+            job_attempt_id=claim.job_attempt_id, now=started_at, step_run_id=step_run_id,
         )
 
 
