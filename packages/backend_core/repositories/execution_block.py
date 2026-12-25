@@ -133,6 +133,24 @@ class ExecutionBlockRepository:
         Preserve diagnostics and recovery accounting in durable history before
         commit. Clearing is not itself permission to start or replay a Step.
         """
+        ticket = self._require_expected_block(ticket_id, expected_block)
+        # JSONB(none_as_null=True) on Ticket maps this to SQL NULL.
+        ticket.execution_block = None
+        self._session.flush()
+
+    def verify_execution_block(self, ticket_id: UUID, expected_block: ExecutionBlock) -> None:
+        """Require the exact locked block to remain present without changing it.
+
+        Used after reconciliation authorisation. This is an equality guard,
+        not a claim or proof of evidence. Caller retains the lock and must
+        roll back the transaction if the block changed. Like clear, refuse
+        noncanonical persisted JSON; do not rewrite it to match the snapshot.
+        """
+        with self._session.no_autoflush:
+            self._require_expected_block(ticket_id, expected_block)
+
+    def _require_expected_block(self, ticket_id: UUID, expected_block: ExecutionBlock) -> Ticket:
+        """Shared exact block comparison for clear and retained-block guards."""
         self._require_transaction()
         expected = self._validate_block(expected_block).model_dump(mode="json")
         ticket, has_block = self._load_ticket(ticket_id, for_update=True)
@@ -148,6 +166,4 @@ class ExecutionBlockRepository:
         if ticket.execution_block != expected:
             raise ValueError("Ticket execution block has changed")
 
-        # JSONB(none_as_null=True) on Ticket maps this to SQL NULL.
-        ticket.execution_block = None
-        self._session.flush()
+        return ticket

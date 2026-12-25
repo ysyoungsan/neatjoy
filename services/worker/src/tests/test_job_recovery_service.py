@@ -3488,3 +3488,453 @@ def test_retry_can_be_inspected_as_normal_execution_after_commit(clean_case):
     assert finding.job_attempt_id == claim.job_attempt_id
     assert finding.source_step_run_id == case.args["step_run_id"]
     case.handler.assert_not_called()
+
+
+# Stage 8C: first reconciliation authorisation. The source remains selected
+# and the block stays present; probe ownership is not normal execution.
+
+
+def prepare_authorised_reconciliation(case, *, index=1, later=False, used=0,
+                                      overdue=0, budget_config=None):
+    attempt, source, handler, probe = prepare_reconciliation(
+        case, index=index, budget_config=budget_config,
+    )
+    if index:
+        prefix = case.runs[0]
+        prefix.started_at = source.started_at - timedelta(seconds=20)
+        prefix.ended_at = source.started_at - timedelta(seconds=1)
+        case.state.data["outputs"]["existing_output"] = str(uuid4())
+    if later:
+        attempt.attempt_no = 2
+        prior = add_attempt(case, status="failed", attempt_no=1)
+        prior.started_at = attempt.started_at - timedelta(minutes=5)
+        prior.ended_at = attempt.started_at - timedelta(seconds=1)
+        prior.lease_expires_at = prior.ended_at
+        prior.error_json = {"code": "lease_expired", "message": "Execution lease has expired."}
+        if index:
+            prefix.job_attempt_id = prior.id
+            prefix.started_at = prior.started_at + timedelta(seconds=1)
+            prefix.ended_at = prior.ended_at
+    # Exercise the actual scheduling path. Its authorised budget was still
+    # available when the schedule was created; it can change before claiming.
+    delay = (budget_config or RecoveryBudgetConfig()).reconciliation_delay_seconds
+    pending = assert_recovery_schedule(case, attempt, index=index, used=0,
+                                       delay=delay, source_run=source, kind="reconciliation")
+    case.block = ExecutionBlock.model_validate(case.ticket.execution_block)
+    case.pending = pending
+    case.action = RecoveryAction(**pending.model_dump(mode="python"))
+    case.source, case.source_run, case.handler, case.probe = attempt, source, handler, probe
+    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.now = pending.not_before + timedelta(seconds=overdue)
+    case.lease_start = case.now + timedelta(seconds=1)
+    case.authorised_at = case.lease_start + timedelta(microseconds=100)
+    case.args = dict(ticket_id=case.ticket_id, action_id=pending.id,
+                     execution_block_id=case.block.id, job_attempt_id=uuid4(),
+                     step_run_id=uuid4(), lease_token=uuid4(), worker_id="probe-worker",
+                     expected_state_version=case.state.version, lease_duration_seconds=60)
+    case.session.flush.side_effect = None
+    authorisation_reads(case, used=used)
+    return case
+
+
+def assert_no_probe_calls(case):
+    case.handler.assert_not_called()
+    case.probe.assert_not_called()
+
+
+def reject_reconciliation_authorisation(case, exception, message):
+    before_action = snapshot([case.action])
+    reject_finalisation(case, case.args, exception, message,
+                        operation=case.service.authorise_reconciliation)
+    assert snapshot([case.action]) == before_action
+    assert_no_probe_calls(case)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("later", [False, True])
+@pytest.mark.parametrize("overdue", [0, 30])
+def test_authorise_reconciliation_preserves_state_and_block(clean_case, index, later, overdue):
+    case = prepare_authorised_reconciliation(clean_case, index=index, later=later,
+                                              overdue=overdue, used=2)
+    before_state = deepcopy(vars(case.state))
+    before_attempts, before_runs = snapshot(case.attempts), snapshot(case.runs)
+    before_block = deepcopy(case.ticket.execution_block)
+    expected_action = case.pending.model_copy(update={
+        "authorised_at": case.authorised_at, "target_job_attempt_id": case.args["job_attempt_id"],
+        "target_step_run_id": case.args["step_run_id"],
+    })
+
+    def verify_flush():
+        number = case.session.flush.call_count
+        assert vars(case.state) == before_state
+        assert case.ticket.execution_block == before_block
+        assert snapshot(case.attempts) == before_attempts
+        assert snapshot(case.runs) == before_runs
+        assert case.session.add.call_count == (1 if number == 1 else 2)
+        new_attempt = case.session.add.call_args_list[0].args[0]
+        assert isinstance(new_attempt, JobAttempt)
+        assert new_attempt.id == case.args["job_attempt_id"] and new_attempt.job_id == case.job_id
+        assert new_attempt.purpose == "reconciliation" and new_attempt.status == "running"
+        assert new_attempt.attempt_no == case.source.attempt_no + 1
+        assert new_attempt.started_at == case.lease_start
+        assert new_attempt.lease_token == case.args["lease_token"]
+        assert new_attempt.worker_id == case.args["worker_id"]
+        assert new_attempt.lease_expires_at == case.lease_start + timedelta(seconds=60)
+        assert new_attempt.ended_at is new_attempt.error_json is None
+        if number >= 2:
+            probe_run = case.session.add.call_args_list[1].args[0]
+            assert isinstance(probe_run, StepRun)
+            assert probe_run.id == case.args["step_run_id"] != case.source_run.id
+            assert probe_run.job_attempt_id == new_attempt.id
+            assert probe_run.operation_key == case.source_run.operation_key
+            assert probe_run.step_key == case.source_run.step_key
+            assert probe_run.started_at == new_attempt.started_at
+            assert probe_run.status == "running"
+            assert probe_run.ended_at is probe_run.outcome is probe_run.error_json is None
+        saved = RecoveryActionData.model_validate(case.action, from_attributes=True)
+        assert saved == (expected_action if number == 3 else case.pending)
+
+    case.session.flush.side_effect = verify_flush
+    claim = case.service.authorise_reconciliation(**case.args)
+    assert claim == ClaimedJobAttempt(
+        case.args["job_attempt_id"], case.job_id, case.source.attempt_no + 1,
+        case.args["lease_token"], case.lease_start + timedelta(seconds=60),
+        case.state.version, StateData.model_validate(case.state.data), purpose="reconciliation",
+    )
+    assert claim.state_data.jobs[0].steps[index].step_run_id == case.source_run.id
+    assert case.session.flush.call_count == 3
+    verify_flush()
+    for method in ("add_all", "delete", "begin", "commit", "rollback"):
+        getattr(case.session, method).assert_not_called()
+    reads = [(call[0], call.args[0]) for call in case.session.mock_calls
+             if call[0] in ("execute", "scalar", "scalars")]
+    assert [name for name, _ in reads] == [
+        "execute", "scalar", "scalar", "execute", "execute", "scalars", "scalars",
+        "scalar", "scalar", "scalar", "execute", "scalar", "scalar", "scalar", "execute",
+    ]
+    assert all("FOR UPDATE" in sql(reads[i][1]) for i in (0, 2, 5, 6, 10, 11, 14))
+    assert "FOR UPDATE OF RECOVERY_ACTIONS" in sql(reads[11][1]).replace("NEATJOY.", "")
+    count = reads[8][1]
+    assert "AUTHORISED_AT IS NOT NULL" in sql(count)
+    assert set(count.compile(dialect=postgresql.dialect()).params.values()) == {
+        case.ticket_id, case.job_id, "reconciliation", case.source_run.step_key,
+    }
+    target_query = reads[12][1]
+    assert "JOIN NEATJOY.STEP_RUNS" in sql(target_query)
+    assert set(target_query.compile(dialect=postgresql.dialect()).params.values()) == {
+        case.ticket_id, case.job_id, case.args["job_attempt_id"], case.args["step_run_id"],
+        case.source_run.step_key,
+    }
+    assert all("CLOCK_TIMESTAMP()" in sql(reads[i][1]) for i in (7, 9, 13))
+    case.route.assert_called_once()
+    assert_no_probe_calls(case)
+
+
+@pytest.mark.parametrize("field", ["ticket_id", "action_id", "execution_block_id", "job_attempt_id",
+                                    "step_run_id", "lease_token"])
+def test_reconciliation_authorisation_requires_uuid(clean_case, field):
+    case = prepare_authorised_reconciliation(clean_case)
+    case.args[field] = str(case.args[field])
+    reject_reconciliation_authorisation(case, TypeError, field)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("transaction", "active transaction"), ("new", "clean Session"),
+    ("dirty", "clean Session"), ("deleted", "clean Session"),
+])
+def test_reconciliation_authorisation_requires_clean_transaction(clean_case, problem, message):
+    case = prepare_authorised_reconciliation(clean_case)
+    if problem == "transaction":
+        case.session.in_transaction.return_value = False
+    else:
+        setattr(case.session, problem, {object()})
+    reject_reconciliation_authorisation(case, RuntimeError, message)
+    case.session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,exception,message", [
+    ("missing_block", ValueError, "does not permit Reconciliation"),
+    ("manual", ValueError, "does not permit Reconciliation"),
+    ("retry", ValueError, "does not permit Reconciliation"),
+    ("legacy", ValueError, "does not permit Reconciliation"),
+    ("stale_generation", ValueError, "does not permit Reconciliation"),
+    ("wrong_error", ValueError, "does not permit Reconciliation"),
+    ("missing_action", LookupError, "RecoveryAction not found"),
+    ("wrong_kind", ValueError, "not a Reconciliation"),
+    ("wrong_job", ValueError, "does not match execution block"),
+    ("wrong_source", ValueError, "does not match execution block"),
+    ("wrong_step", ValueError, "does not match execution block"),
+    ("wrong_action_generation", ValueError, "does not match execution block"),
+    ("cancelled", ValueError, "not pending"),
+    ("authorised", ValueError, "not pending"),
+])
+def test_reconciliation_authorisation_requires_exact_pending_action(clean_case, problem, exception, message):
+    case = prepare_authorised_reconciliation(clean_case)
+    if problem == "missing_block":
+        case.block_read.one_or_none.return_value = (case.ticket, False)
+    elif problem in ("manual", "retry"):
+        case.ticket.execution_block["policy"] = problem
+    elif problem == "legacy":
+        case.ticket.execution_block.pop("id")
+    elif problem == "stale_generation":
+        case.args["execution_block_id"] = uuid4()
+    elif problem == "wrong_error":
+        case.ticket.execution_block["error"]["code"] = "external_result_unknown"
+    elif problem == "missing_action":
+        case.session.scalar.side_effect = [None]
+    elif problem == "wrong_kind":
+        case.action.kind = "step_retry"
+    elif problem in ("wrong_job", "wrong_source", "wrong_action_generation"):
+        setattr(case.action, {"wrong_job": "job_id", "wrong_source": "source_step_run_id",
+                             "wrong_action_generation": "execution_block_id"}[problem], uuid4())
+    elif problem == "wrong_step":
+        case.action.step_key = "unrelated"
+    elif problem == "cancelled":
+        case.action.cancelled_at = case.now
+    else:
+        case.action.authorised_at = case.now
+        case.action.target_job_attempt_id = uuid4()
+        case.action.target_step_run_id = uuid4()
+    reject_reconciliation_authorisation(case, exception, message)
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", ["manual", "retry", "legacy", "default"])
+def test_reconciliation_authorisation_rechecks_pinned_policy(clean_case, policy):
+    case = prepare_authorised_reconciliation(clean_case, index=0)
+    configure_recovery(case, 0, policy)
+    route(case, "recovery_required", 0)
+    reject_reconciliation_authorisation(case, ValueError, "Pinned recovery policy")
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("capability", ["absent_registry", "absent_handler", "normal_only", "step_key_only"])
+def test_reconciliation_authorisation_rechecks_probe_capability(clean_case, capability):
+    case = prepare_authorised_reconciliation(clean_case, index=0)
+    registry = None if capability == "absent_registry" else HandlerRegistry()
+    if capability in ("normal_only", "step_key_only"):
+        registry.register(case.workflow.steps[0].handler if capability == "normal_only" else case.workflow.steps[0].key,
+                          case.handler, retry_safe=True,
+                          reconciliation_handler=case.probe if capability == "step_key_only" else None)
+    case.service = JobRecoveryService(case.session, case.route, handler_registry=registry)
+    reject_reconciliation_authorisation(case, ValueError, "registered reconciliation handler")
+    case.session.scalars.assert_not_called()
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("version", "State version mismatch"), ("closed", "Ticket is not in_progress"),
+    ("wrong_plan", "quarantine_required"), ("missing_workflow", "quarantine_required"),
+    ("idle_step", "eligible interrupted Step"), ("changed_selection", "selected running Step"),
+    ("wrong_step", "eligible interrupted Step"),
+])
+def test_reconciliation_authorisation_revalidates_state(clean_case, problem, message):
+    case = prepare_authorised_reconciliation(clean_case, index=0)
+    if problem == "version":
+        case.state.version += 1
+    elif problem == "closed":
+        case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
+    elif problem == "wrong_plan":
+        case.plan.all.return_value = [(case.job_id, uuid4())]
+    elif problem == "missing_workflow":
+        case.definitions.all.return_value = []
+    elif problem == "idle_step":
+        job(case)["steps"][0].update(status="idle", step_run_id=None)
+        route(case, "ready", 0)
+    elif problem == "changed_selection":
+        job(case)["steps"][0]["step_run_id"] = str(uuid4())
+    else:
+        case.action.step_key = case.ticket.execution_block["step_key"] = "unrelated"
+    reject_reconciliation_authorisation(case, ValueError, message)
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("missing_source", "Source JobAttempt does not belong"),
+    ("live_probe", "unfinished JobAttempt"),
+    ("ended_probe", "valid latest source JobAttempt"),
+    ("wrong_purpose", "expired Step block"),
+    ("unexpired_source", "expired Step block"),
+    ("missing_run", "Selected StepRun lineage"),
+    ("completed_run", "Selected StepRun lineage"),
+    ("wrong_operation", "Selected StepRun lineage"),
+    ("wrong_diagnostic", "expired Step block"),
+    ("wrong_end", "expired Step block"),
+    ("old_id", "fresh attempt ID"), ("old_token", "fresh attempt ID"),
+    ("old_run", "fresh StepRun ID"), ("prefix_id", "fresh StepRun ID"),
+    ("prefix_overlap", "prefix overlaps"),
+    ("extra_source_run", "conflicting history"),
+])
+def test_reconciliation_authorisation_rejects_invalid_source_history(clean_case, problem, message):
+    case = prepare_authorised_reconciliation(clean_case)
+    attempt, source = case.source, case.source_run
+    if problem == "missing_source":
+        case.action.source_job_attempt_id = uuid4()
+    elif problem in ("live_probe", "ended_probe"):
+        add_attempt(case, purpose="reconciliation", attempt_no=2,
+                    status="running" if problem == "live_probe" else "failed")
+    elif problem == "wrong_purpose":
+        attempt.purpose = "reconciliation"
+    elif problem == "unexpired_source":
+        attempt.lease_expires_at = case.now
+    elif problem == "missing_run":
+        case.runs.remove(source)
+    elif problem == "completed_run":
+        source.status = "completed"
+    elif problem == "wrong_operation":
+        source.operation_key = "unrelated"
+    elif problem == "wrong_diagnostic":
+        source.error_json = None
+    elif problem == "wrong_end":
+        source.ended_at -= timedelta(seconds=1)
+    elif problem == "old_id":
+        case.args["job_attempt_id"] = attempt.id
+    elif problem == "old_token":
+        case.args["lease_token"] = attempt.lease_token
+    elif problem == "old_run":
+        case.args["step_run_id"] = source.id
+    elif problem == "prefix_id":
+        case.args["step_run_id"] = case.runs[0].id
+    elif problem == "prefix_overlap":
+        case.runs[0].ended_at = source.started_at + timedelta(seconds=1)
+    else:
+        run = add_run(case, attempt, index=1, status="failed", select_run=False)
+        run.started_at, run.ended_at = attempt.started_at, attempt.ended_at
+    reject_reconciliation_authorisation(case, ValueError, message)
+
+
+def test_reconciliation_rejects_earlier_completed_result_for_interrupted_step(clean_case):
+    case = prepare_authorised_reconciliation(clean_case, index=0, later=True)
+    earlier = next(attempt for attempt in case.attempts if attempt.id != case.source.id)
+    run = add_run(case, earlier, status="completed", outcome="valid", select_run=False)
+    run.started_at, run.ended_at = earlier.started_at, earlier.ended_at
+    reject_reconciliation_authorisation(case, ValueError, "conflicting history")
+
+
+@pytest.mark.parametrize("used,exception,message", [
+    (3, ValueError, "budget is exhausted"), (5, ValueError, "budget is exhausted"),
+    (-1, RuntimeError, "Invalid authorised"), (True, RuntimeError, "Invalid authorised"),
+    (None, LookupError, "Job not found"),
+])
+def test_reconciliation_authorisation_rechecks_budget(clean_case, used, exception, message):
+    case = prepare_authorised_reconciliation(clean_case, used=used)
+    reject_reconciliation_authorisation(case, exception, message)
+
+
+def test_reconciliation_authorisation_rechecks_current_worker_limit(clean_case):
+    case = prepare_authorised_reconciliation(clean_case)
+    case.service = JobRecoveryService(case.session, case.route, handler_registry=case.service._handlers,
+        budget_config=RecoveryBudgetConfig(reconciliation_max_attempts=0))
+    reject_reconciliation_authorisation(case, ValueError, "budget is exhausted")
+
+
+def test_reconciliation_uses_persisted_due_time_not_changed_delay(clean_case):
+    case = prepare_authorised_reconciliation(clean_case, budget_config=RecoveryBudgetConfig(
+        claim_max_retries=0, reconciliation_max_attempts=1, reconciliation_delay_seconds=0))
+    case.service = JobRecoveryService(case.session, case.route, handler_registry=case.service._handlers,
+        budget_config=RecoveryBudgetConfig(claim_max_retries=0, reconciliation_max_attempts=1,
+                                           reconciliation_delay_seconds=600))
+    claim = case.service.authorise_reconciliation(**case.args)
+    assert claim.purpose == "reconciliation"
+    assert case.action.authorised_at == case.authorised_at
+    assert case.action.not_before == case.pending.not_before
+    assert_no_probe_calls(case)
+
+
+def test_reconciliation_authorisation_rejects_before_due_time(clean_case):
+    case = prepare_authorised_reconciliation(clean_case, overdue=-1)
+    reject_reconciliation_authorisation(case, ValueError, "not due")
+    assert all("COUNT(NEATJOY.RECOVERY_ACTIONS.ID)" not in sql(call.args[0])
+               for call in case.session.scalar.call_args_list)
+
+
+def test_reconciliation_authorisation_rechecks_clock_before_claim(clean_case):
+    case = prepare_authorised_reconciliation(clean_case)
+    case.lease_start = case.now - timedelta(seconds=1)
+    authorisation_reads(case)
+    reject_reconciliation_authorisation(case, ValueError, "not due")
+
+
+@pytest.mark.parametrize("failure", [1, 2, 3])
+def test_reconciliation_authorisation_flush_failures_require_full_rollback(clean_case, failure):
+    case = prepare_authorised_reconciliation(clean_case)
+    old_state, old_block = deepcopy(vars(case.state)), deepcopy(case.ticket.execution_block)
+    old_attempts, old_runs = snapshot(case.attempts), snapshot(case.runs)
+    case.session.flush.side_effect = [None] * (failure - 1) + [RuntimeError("injected flush failure")]
+    with pytest.raises(RuntimeError, match="injected flush failure"):
+        case.service.authorise_reconciliation(**case.args)
+    assert case.session.flush.call_count == failure
+    assert case.session.add.call_count == (1 if failure == 1 else 2)
+    assert vars(case.state) == old_state and case.ticket.execution_block == old_block
+    assert snapshot(case.attempts) == old_attempts and snapshot(case.runs) == old_runs
+    if failure < 3:
+        assert case.action.authorised_at is None
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    assert_no_probe_calls(case)
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("expired", "lease is not valid"), ("regressed", "lease is not valid"),
+    ("missing_target", "target execution reference"), ("changed_action", "changed during Reconciliation"),
+    ("changed_block", "execution block has changed"), ("missing_block", "no execution block"),
+])
+def test_reconciliation_authorisation_rejects_late_conflicts(clean_case, problem, message):
+    case = prepare_authorised_reconciliation(clean_case)
+    old_state = deepcopy(vars(case.state))
+    if problem in ("expired", "regressed"):
+        case.authorised_at = (case.lease_start + timedelta(seconds=60) if problem == "expired" else case.now)
+        authorisation_reads(case)
+    elif problem == "missing_target":
+        case.session.scalar.side_effect = [case.action, case.state, case.now, 0,
+                                           case.lease_start, case.action, None]
+    elif problem == "changed_action":
+        changed = RecoveryAction(**case.pending.model_copy(update={
+            "source_job_attempt_id": uuid4(),
+        }).model_dump(mode="python"))
+        case.session.scalar.side_effect = [case.action, case.state, case.now, 0,
+                                           case.lease_start, changed, case.args["job_attempt_id"], case.authorised_at]
+    else:
+        def mutate_block():
+            if case.session.flush.call_count == 3:
+                if problem == "changed_block":
+                    case.ticket.execution_block["error"]["message"] = "Changed"
+                else:
+                    case.ticket.execution_block = None
+                    case.block_read.one_or_none.return_value = (case.ticket, False)
+        case.session.flush.side_effect = mutate_block
+    with pytest.raises(ValueError, match=message):
+        case.service.authorise_reconciliation(**case.args)
+    assert vars(case.state) == old_state
+    assert case.session.flush.call_count == (2 if problem == "missing_target" else 3)
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()
+    assert_no_probe_calls(case)
+
+
+def test_duplicate_reconciliation_authorisation_preserves_block_and_budget(clean_case):
+    case = prepare_authorised_reconciliation(clean_case)
+    case.service.authorise_reconciliation(**case.args)
+    authorisation_reads(case)
+    reject_reconciliation_authorisation(case, ValueError, "not pending")
+    case.session.scalars.assert_not_called()
+    assert case.ticket.execution_block == case.block.model_dump(mode="json")
+
+
+def test_authorised_probe_remains_blocked_to_ordinary_assessment(clean_case):
+    case = prepare_authorised_reconciliation(clean_case)
+    claim = case.service.authorise_reconciliation(**case.args)
+    case.attempts.append(case.session.add.call_args_list[0].args[0])
+    case.runs.append(case.session.add.call_args_list[1].args[0])
+    case.now = claim.lease_expires_at
+    reset_inspection(case)
+    finding = assess(case, "execution_blocked")
+    assert finding.block == case.block
+    assert finding.source_step_run_id == case.source_run.id
+    case.session.scalars.assert_not_called()
+    # If the block were incorrectly removed, normal assessment must not
+    # interpret the reconciliation attempt as normal execution authority.
+    case.ticket.execution_block = None
+    case.block_read.one_or_none.return_value = (case.ticket, False)
+    reset_inspection(case)
+    quarantine(case, message="Reconciliation attempt has no execution block")
+    assert_no_probe_calls(case)

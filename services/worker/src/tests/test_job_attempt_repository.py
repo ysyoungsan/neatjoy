@@ -1016,22 +1016,25 @@ def retry_attempt_case(reclaimed_attempt_case):
     return case
 
 
-def test_stage_retry_attempt_reuses_execution_claim(retry_attempt_case):
+@pytest.mark.parametrize("purpose", ["execution", "reconciliation"])
+def test_stage_interrupted_attempt_reuses_claim(retry_attempt_case, purpose):
     case = retry_attempt_case
     old = attempt_snapshot(case.attempt)
     before = case.args["progress"].model_copy(deep=True)
-    claim = case.repository.stage_retry_attempt(**case.args)
+    stage = (case.repository.stage_retry_attempt if purpose == "execution"
+             else case.repository.stage_reconciliation_attempt)
+    claim = stage(**case.args)
     created = case.session.add.call_args.args[0]
     assert isinstance(created, JobAttempt)
     assert claim.job_attempt_id == created.id == case.args["job_attempt_id"]
     assert claim.job_id == created.job_id == case.attempt.job_id
     assert claim.attempt_no == created.attempt_no == case.attempt.attempt_no + 1
-    assert created.purpose == "execution" and created.status == "running"
+    assert created.purpose == claim.purpose == purpose and created.status == "running"
     assert created.lease_token == claim.lease_token == case.args["lease_token"]
     assert created.started_at == case.now
     assert claim.lease_expires_at == created.lease_expires_at == case.now + timedelta(seconds=60)
     assert created.error_json is created.ended_at is None
-    assert claim.state_data == before  # intermediate snapshot; not yet executable
+    assert claim.state_data == before  # not a permission to execute
     assert claim.state_version == case.state.version
     assert attempt_snapshot(case.attempt) == old
     case.session.flush.assert_called_once_with()
@@ -1039,6 +1042,7 @@ def test_stage_retry_attempt_reuses_execution_claim(retry_attempt_case):
     case.session.rollback.assert_not_called()
 
 
+@pytest.mark.parametrize("purpose", ["execution", "reconciliation"])
 @pytest.mark.parametrize("problem,error,message", [
     ("no_transaction", RuntimeError, "active transaction"),
     ("wrong_source_type", TypeError, "source_step_run_id must be a UUID"),
@@ -1052,7 +1056,7 @@ def test_stage_retry_attempt_reuses_execution_claim(retry_attempt_case):
     ("same_token", ValueError, "fresh attempt ID and lease token"),
     ("not_due", ValueError, "not due"),
 ])
-def test_stage_retry_attempt_local_write_guards(retry_attempt_case, problem, error, message):
+def test_stage_interrupted_attempt_local_write_guards(retry_attempt_case, problem, error, message, purpose):
     case = retry_attempt_case
     if problem == "no_transaction":
         case.session.in_transaction.return_value = False
@@ -1082,7 +1086,9 @@ def test_stage_retry_attempt_local_write_guards(retry_attempt_case, problem, err
         case.args["not_before"] = case.now + timedelta(seconds=1)
     old = attempt_snapshot(case.attempt)
     with pytest.raises(error, match=message):
-        case.repository.stage_retry_attempt(**case.args)
+        stage = (case.repository.stage_retry_attempt if purpose == "execution"
+                 else case.repository.stage_reconciliation_attempt)
+        stage(**case.args)
     assert attempt_snapshot(case.attempt) == old
     for method in ("add", "flush", "commit", "rollback"):
         getattr(case.session, method).assert_not_called()

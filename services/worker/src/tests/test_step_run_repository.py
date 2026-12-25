@@ -1555,7 +1555,9 @@ def test_stage_retried_step_run_preserves_source_and_output_selections(retry_ste
     case.session.rollback.assert_not_called()
 
 
+@pytest.mark.parametrize("purpose", ["execution", "reconciliation"])
 @pytest.mark.parametrize("problem,error,message", [
+    ("wrong_purpose", ValueError, "purpose claim"),
     ("no_transaction", RuntimeError, "active transaction"),
     ("bad_id", TypeError, "step_run_id must be a UUID"),
     ("stale_version", ValueError, "snapshot mismatch"),
@@ -1575,11 +1577,14 @@ def test_stage_retried_step_run_preserves_source_and_output_selections(retry_ste
     ("expired", ValueError, "Invalid source StepRun"),
     ("previous_selected_id", ValueError, "fresh StepRun ID"),
 ])
-def test_stage_retry_step_run_rejects_invalid_local_conditions(retry_step_case, problem, error, message):
+def test_stage_interrupted_step_run_rejects_invalid_local_conditions(retry_step_case, problem, error, message, purpose):
     case = retry_step_case
     args = case.retry_args
     source = case.source
-    if problem == "no_transaction":
+    args["claim"] = replace(args["claim"], purpose=purpose)
+    if problem == "wrong_purpose":
+        args["claim"] = replace(args["claim"], purpose=("execution" if purpose == "reconciliation" else "reconciliation"))
+    elif problem == "no_transaction":
         case.session.in_transaction.return_value = False
     elif problem == "bad_id":
         args["step_run_id"] = "invalid"
@@ -1619,7 +1624,9 @@ def test_stage_retry_step_run_rejects_invalid_local_conditions(retry_step_case, 
         args["step_run_id"] = args["claim"].state_data.jobs[0].steps[0].step_run_id
     before = deepcopy(vars(case.state))
     with pytest.raises(error, match=message):
-        case.repository.stage_retried_step_run(**args)
+        stage = (case.repository.stage_retried_step_run if purpose == "execution"
+                 else case.repository.stage_reconciliation_step_run)
+        stage(**args)
     assert vars(case.state) == before
     assert case.created_runs == []
     for method in ("add", "flush", "commit", "rollback"):
@@ -1651,3 +1658,31 @@ def test_retried_step_run_accepts_normal_finalisation(retry_step_case):
     assert result.state_data.jobs[1].steps[1].status == "idle"
     assert case.source.error_json == old_source
     case.session.commit.assert_not_called()
+
+
+def test_stage_reconciliation_step_run_preserves_state_selection(retry_step_case):
+    case = retry_step_case
+    args = case.retry_args
+    args["claim"] = replace(args["claim"], purpose="reconciliation")
+    before = deepcopy(vars(case.state))
+    source_before = {column.key: deepcopy(getattr(case.source, column.key))
+                     for column in StepRun.__table__.columns}
+    result = case.repository.stage_reconciliation_step_run(**args)
+    target = case.created_runs[0]
+    assert target.id == result.step_run_id == args["step_run_id"]
+    assert target.id != case.source.id
+    assert target.job_attempt_id == args["claim"].job_attempt_id
+    assert target.operation_key == case.source.operation_key == result.operation_key
+    assert target.step_key == case.source.step_key and target.started_at == case.now
+    assert target.status == "running"
+    assert target.ended_at is target.outcome is target.error_json is None
+    assert result.state_version == case.state.version == before["version"]
+    assert result.state_data == StateData.model_validate(before["data"])
+    assert result.state_data.jobs[1].steps[0].step_run_id == case.source.id
+    assert vars(case.state) == before
+    assert {column.key: getattr(case.source, column.key) for column in StepRun.__table__.columns} == source_before
+    case.session.scalar.assert_not_called()
+    case.session.get.assert_not_called()
+    case.session.flush.assert_called_once_with()
+    case.session.commit.assert_not_called()
+    case.session.rollback.assert_not_called()

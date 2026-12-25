@@ -91,7 +91,9 @@ class JobRecoveryService:
     scheduling paths executes a retry or probe, resets a Step or clears a
     block. Job reclaim and Step retry authorisation establish new normal ownership
     and clear only their matched retry block atomically. A Step retry also
-    replaces the selected StepRun and advances State exactly once.
+    replaces the selected StepRun and advances State exactly once. Reconciliation
+    authorisation establishes probe-only ownership and retains the block,
+    original selected StepRun and State version.
     An existing block takes precedence in ordinary assessment, including a
     malformed one. Full output/effect verification and historical auditing
     are later recovery stages. Database/connection errors propagate.
@@ -244,7 +246,7 @@ class JobRecoveryService:
         leave the existing schedule/block unchanged; cancellation/manual
         resolution of obsolete actions is a separate operation.
         """
-        return self._authorise_execution_recovery(
+        return self._authorise_recovery(
             kind="job_reclaim", ticket_id=ticket_id, action_id=action_id,
             execution_block_id=execution_block_id, job_attempt_id=job_attempt_id,
             lease_token=lease_token, worker_id=worker_id,
@@ -273,7 +275,7 @@ class JobRecoveryService:
         """
         if not isinstance(step_run_id, UUID):
             raise TypeError("step_run_id must be a UUID")
-        return self._authorise_execution_recovery(
+        return self._authorise_recovery(
             kind="step_retry", ticket_id=ticket_id, action_id=action_id,
             execution_block_id=execution_block_id, job_attempt_id=job_attempt_id,
             step_run_id=step_run_id, lease_token=lease_token, worker_id=worker_id,
@@ -281,17 +283,51 @@ class JobRecoveryService:
             lease_duration_seconds=lease_duration_seconds,
         )
 
-    def _authorise_execution_recovery(
+    def authorise_reconciliation(
+        self, *, ticket_id: UUID, action_id: UUID, execution_block_id: UUID,
+        job_attempt_id: UUID, step_run_id: UUID, lease_token: UUID, worker_id: str,
+        expected_state_version: int, lease_duration_seconds: int,
+    ) -> ClaimedJobAttempt:
+        """Authorise the first due reconciliation probe for a blocked Step.
+
+        Reuse locked validation of the interrupted normal execution. Require
+        the pinned reconcile policy, separate registered probe and independent
+        budget. The new attempt has reconciliation purpose and its own StepRun.
+        Keep the exact block and original State selection; never run the normal
+        handler or infer the business result here. No evidence is published.
+
+        Preallocate/retain both target IDs and the token before submission.
+        Caller owns the transaction and must roll back on ANY error. Commit,
+        then verify the authorised action, block, source and target identities,
+        reconciliation lease and handler capability before invoking the probe.
+        The returned claim has purpose="reconciliation" and unchanged State;
+        the probe's StepRun ID is the caller's preallocated step_run_id, NOT
+        the StepRun selected in State. Normal execution APIs remain forbidden.
+        """
+        if not isinstance(step_run_id, UUID):
+            raise TypeError("step_run_id must be a UUID")
+        return self._authorise_recovery(
+            kind="reconciliation", ticket_id=ticket_id, action_id=action_id,
+            execution_block_id=execution_block_id, job_attempt_id=job_attempt_id,
+            step_run_id=step_run_id, lease_token=lease_token, worker_id=worker_id,
+            expected_state_version=expected_state_version,
+            lease_duration_seconds=lease_duration_seconds,
+        )
+
+    def _authorise_recovery(
         self, *, kind: RecoveryActionKind, ticket_id: UUID, action_id: UUID,
         execution_block_id: UUID, job_attempt_id: UUID, step_run_id: UUID | None,
         lease_token: UUID, worker_id: str, expected_state_version: int,
         lease_duration_seconds: int,
     ) -> ClaimedJobAttempt:
-        """Shared locked authorisation for normal-execution recovery only."""
-        if kind not in ("job_reclaim", "step_retry") or (step_run_id is not None) != (kind == "step_retry"):
-            raise ValueError("Unsupported normal recovery authorisation scope")
-        retry = kind == "step_retry"
-        label = "Step retry" if retry else "Job reclaim"
+        """Shared locked authorisation; only normal recovery clears the block."""
+        if kind not in get_args(RecoveryActionKind) or (step_run_id is not None) != (kind != "job_reclaim"):
+            raise ValueError("Unsupported recovery authorisation scope")
+        step_recovery = kind != "job_reclaim"
+        reconciliation = kind == "reconciliation"
+        label = {"job_reclaim": "Job reclaim", "step_retry": "Step retry",
+                 "reconciliation": "Reconciliation"}[kind]
+        policy = "reconcile" if reconciliation else "retry"
         session = self._session
         if not session.in_transaction():
             raise RuntimeError("An active transaction is required")
@@ -308,8 +344,8 @@ class JobRecoveryService:
 
         with session.no_autoflush:
             block = self._blocks.get_execution_block(ticket_id, for_update=True)
-            if (block is None or block.id != execution_block_id or block.policy != "retry"
-                    or (block.source_step_run_id is not None) != retry
+            if (block is None or block.id != execution_block_id or block.policy != policy
+                    or (block.source_step_run_id is not None) != step_recovery
                     or block.error.code != "lease_expired"):
                 raise ValueError(f"Execution block does not permit {label}")
             # All cooperating writers lock Ticket first. Read the action under
@@ -336,17 +372,21 @@ class JobRecoveryService:
             if progress.ticket.status != "in_progress":
                 raise ValueError("Ticket is not in_progress")
             decision = plan.decisions.get(action.job_id)
-            if (decision is None or decision.status != ("recovery_required" if retry else "ready")
+            if (decision is None or decision.status != ("recovery_required" if step_recovery else "ready")
                     or decision.step is None or decision.step.key != action.step_key):
-                raise ValueError(f"{label} does not match the eligible {'interrupted' if retry else 'idle'} Step")
+                raise ValueError(f"{label} does not match the eligible {'interrupted' if step_recovery else 'idle'} Step")
             step = decision.step
-            if retry:
+            if step_recovery:
                 selected = plan.selected.get(action.source_step_run_id)
-                if selected is None or selected[0] != action.job_id or selected[1].key != step.key or selected[1].status != "running":
-                    raise ValueError("Step retry source does not match the selected running Step")
-                if step.get_recovery_config().policy != "retry":
-                    raise ValueError("Pinned recovery policy does not permit Step retry")
-                if self._handlers is None or not self._handlers.supports_retry(step.handler):
+                if (selected is None or selected[0] != action.job_id
+                        or selected[1].key != step.key or selected[1].status != "running"):
+                    raise ValueError(f"{label} source does not match the selected running Step")
+                if step.get_recovery_config().policy != policy:
+                    raise ValueError(f"Pinned recovery policy does not permit {label}")
+                if reconciliation:
+                    if self._handlers is None or not self._handlers.supports_reconciliation(step.handler):
+                        raise ValueError("Reconciliation requires a registered reconciliation handler")
+                elif self._handlers is None or not self._handlers.supports_retry(step.handler):
                     raise ValueError("Step retry requires a registered retry-safe handler")
             attempts, runs, now = self._repository.load_history(
                 {job.id for job in progress.jobs}, set(plan.selected),
@@ -364,7 +404,7 @@ class JobRecoveryService:
             if now < action.not_before:
                 raise ValueError("RecoveryAction is not due")
             budget = self._assess_locked_budget(
-                ticket_id=ticket_id, job_id=action.job_id, kind=kind, step=step if retry else None,
+                ticket_id=ticket_id, job_id=action.job_id, kind=kind, step=step if step_recovery else None,
             )
             if budget.exhausted:
                 raise ValueError(f"{label} budget is exhausted")
@@ -376,17 +416,20 @@ class JobRecoveryService:
             job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
             duration=duration, not_before=action.not_before,
         )
-        if retry:
+        if step_recovery:
             if source_run is None or step_run_id is None:
-                raise RuntimeError("Incomplete validated Step retry inspection")
-            claim = self._attempts.stage_retry_attempt(
-                **attempt_args, source_step_run_id=source_run.id,
-            )
-            started = self._step_runs.stage_retried_step_run(
+                raise RuntimeError(f"Incomplete validated {label} inspection")
+            stage_attempt = (self._attempts.stage_reconciliation_attempt if reconciliation
+                             else self._attempts.stage_retry_attempt)
+            stage_run = (self._step_runs.stage_reconciliation_step_run if reconciliation
+                         else self._step_runs.stage_retried_step_run)
+            claim = stage_attempt(**attempt_args, source_step_run_id=source_run.id)
+            started = stage_run(
                 state=plan.state, source=source_run, claim=claim,
                 step_run_id=step_run_id, started_at=claim.lease_expires_at - duration,
             )
-            claim = replace(claim, state_version=started.state_version, state_data=started.state_data)
+            if not reconciliation:
+                claim = replace(claim, state_version=started.state_version, state_data=started.state_data)
         else:
             claim = self._attempts.stage_reclaimed_attempt(**attempt_args)
         authorised = self._actions.authorise_action(
@@ -401,7 +444,12 @@ class JobRecoveryService:
         if (authorised.authorised_at is None
                 or not claim.lease_expires_at - duration <= authorised.authorised_at < claim.lease_expires_at):
             raise ValueError(f"New {label} lease is not valid at authorisation")
-        self._blocks.clear_execution_block(ticket_id, block)
+        if reconciliation:
+            # Authorised probe ownership is deliberately NOT normal execution
+            # authority. Recheck the exact retained block, including diagnostics.
+            self._blocks.verify_execution_block(ticket_id, block)
+        else:
+            self._blocks.clear_execution_block(ticket_id, block)
         return claim
 
     @staticmethod
@@ -410,14 +458,20 @@ class JobRecoveryService:
         attempts: list[JobAttempt], runs: list[StepRun], now: datetime,
         *, job_attempt_id: UUID, lease_token: UUID, step_run_id: UUID | None,
     ) -> tuple[JobAttempt, StepRun | None]:
-        """Check the latest expired attempt and full history of the blocked Job."""
-        retry = action.kind == "step_retry"
-        label = "Step retry" if retry else "Job reclaim"
+        """Check the latest expired normal attempt and full blocked Job history.
+
+        For reconciliation this is the initial probe for this interruption.
+        Ended reconciliation probes require a new verified block/action
+        generation in a later resolution stage, not reuse of this transition.
+        """
+        step_recovery = action.kind != "job_reclaim"
+        label = {"job_reclaim": "Job reclaim", "step_retry": "Step retry",
+                 "reconciliation": "Reconciliation"}[action.kind]
         if any(attempt.id == job_attempt_id or attempt.lease_token == lease_token
                for attempt in attempts):
             raise ValueError(f"{label} requires a fresh attempt ID and lease token")
         if step_run_id is not None and any(run.id == step_run_id for run in runs):
-            raise ValueError("Step retry requires a fresh StepRun ID")
+            raise ValueError(f"{label} requires a fresh StepRun ID")
         history = [attempt for attempt in attempts if attempt.job_id == action.job_id]
         source = next((attempt for attempt in history if attempt.id == action.source_job_attempt_id), None)
         if source is None:
@@ -431,7 +485,7 @@ class JobRecoveryService:
                 or source.ended_at != block.created_at or source.lease_expires_at is None
                 or not source.started_at <= source.lease_expires_at <= source.ended_at <= now
                 or source.error_json != block.error.model_dump(mode="json")):
-            raise ValueError(f"Source JobAttempt does not match the expired {'Step' if retry else 'boundary'} block")
+            raise ValueError(f"Source JobAttempt does not match the expired {'Step' if step_recovery else 'boundary'} block")
         ordered = sorted(history, key=lambda attempt: attempt.attempt_no)
         if any(attempt.ended_at is None or not attempt.started_at <= attempt.ended_at <= now
                for attempt in ordered) or any(
@@ -450,11 +504,11 @@ class JobRecoveryService:
             # Neither recovery route can make a previously executed idle or
             # skipped Step into untouched work. Inspect unselected history too.
             if (step is None or step.status not in ("completed", "running")
-                    or (step.status == "running" and not retry) or run.ended_at is None
+                    or (step.status == "running" and not step_recovery) or run.ended_at is None
                     or not owner.started_at <= run.started_at <= run.ended_at <= owner.ended_at
                     or run.operation_key != f"{action.job_id}:{run.step_key}"):
                 raise ValueError(f"{label} has inconsistent historical StepRun lineage")
-            if retry and run.id == action.source_step_run_id:
+            if step_recovery and run.id == action.source_step_run_id:
                 if (source_run is not None or owner.id != source.id or run.step_key != action.step_key
                         or step.status != "running" or step.step_run_id != run.id
                         or run.status != "failed" or run.outcome is not None
@@ -467,18 +521,18 @@ class JobRecoveryService:
                 # interrupted retry. A completed result or another run on
                 # the source attempt is not a valid interrupted history.
                 if owner.id == source.id or owner.purpose != "execution" or run.status not in ("failed", "yielded"):
-                    raise ValueError("Step retry has conflicting history for the interrupted Step")
+                    raise ValueError(f"{label} has conflicting history for the interrupted Step")
             elif owner.id == source.id:
                 if run.status != "completed" or run.id != step.step_run_id or run.error_json is not None:
                     raise ValueError("Source JobAttempt has non-completed or unselected StepRun history")
-        if retry:
+        if step_recovery:
             if source_run is None:
                 raise ValueError("Source StepRun does not belong to the expired Step block")
             # The completed selected prefix must precede this interrupted
             # execution. A later saved result is not a safe retry boundary.
             completed_ids = {step.step_run_id for step in job.steps if step.status == "completed"}
             if any(run.id in completed_ids and run.ended_at > source_run.started_at for run in runs):
-                raise ValueError("Step retry completed prefix overlaps the interrupted Step")
+                raise ValueError(f"{label} completed prefix overlaps the interrupted Step")
         return source, source_run
 
     def finalise_pending_attempt(
