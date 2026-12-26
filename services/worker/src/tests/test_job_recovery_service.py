@@ -5,7 +5,9 @@ The routing callback is the same contract used by JobFlowManager; tests
 supply explicit routing decisions to isolate assessment from CrewAI.
 """
 
+from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -25,12 +27,15 @@ from config import RecoveryBudgetConfig
 from handlers.registry import HandlerRegistry
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.reconciliation import ReconciliationEvidence, ReconciliationResult
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.recovery_action import RecoveryActionData
 from backend_core.schemas.state import StateData
-from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.schemas.workflow import StepResult, WorkflowDefinition
+from executors.step_executor import StepExecutor
 from schemas import RecoveryAssessment, RecoveryBudgetAssessment
 from services.job_recovery import JobRecoveryService
+from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
 
 
 @pytest.fixture
@@ -4349,3 +4354,238 @@ def test_probe_renewal_flush_failure_propagates_without_resolving_block(clean_ca
     case.session.commit.assert_not_called()
     case.session.rollback.assert_not_called()
     assert_no_probe_calls(case)
+
+
+# Stage 9B: exercise the actual Stage 9A inspection and heartbeat with
+# independent mocked Session transactions. The probe must run outside them.
+
+
+
+@pytest.fixture
+def probe_execution_case(clean_case):
+    case = prepare_probe_ownership(clean_case)
+    case.registry = case.service._handlers
+    case.sessions, case.events = [], []
+    case.active = set()
+    case.transaction_failure = None
+    case.resolver = Mock(side_effect=AssertionError("Probe cannot resolve normal inputs"))
+    case.executor = StepExecutor(case.registry, {"ticket": case.resolver})
+
+    def session_factory():
+        session = MagicMock(spec=Session)
+        number = len(case.sessions) + 1
+        case.sessions.append(session)
+        case.events.append((number, "open"))
+        session.__enter__.return_value = session
+        session.in_transaction.side_effect = lambda: number in case.active
+        session.new = set()
+        session.dirty = set()
+        session.deleted = set()
+        session.execute.side_effect = [Mock(), case.block_read, case.block_read, case.plan, case.definitions]
+        attempt_read, run_read = Mock(), Mock()
+        attempt_read.all.return_value = case.attempts
+        run_read.all.return_value = case.runs
+        session.scalars.side_effect = [attempt_read, run_read]
+        session.scalar.side_effect = [case.action, case.state, case.now, case.now]
+
+        @contextmanager
+        def transaction():
+            case.events.append((number, "begin"))
+            case.active.add(number)
+            try:
+                yield
+                if case.transaction_failure == (number, "commit"):
+                    raise RuntimeError("sensitive commit failure")
+            except BaseException:
+                case.events.append((number, "rollback"))
+                raise
+            else:
+                case.events.append((number, "commit"))
+            finally:
+                case.active.remove(number)
+
+        def close(*args):
+            case.events.append((number, "close"))
+            if case.transaction_failure == (number, "close"):
+                raise RuntimeError("sensitive cleanup failure")
+            return False
+
+        session.begin.side_effect = transaction
+        session.__exit__.side_effect = close
+        return session
+
+    case.factory = Mock(side_effect=session_factory)
+    case.heartbeat = LeaseRenewalService(
+        case.factory, case.claim, action_id=case.action.id,
+        execution_block_id=case.block.id, step_run_id=case.target_run.id,
+        determine_eligible_step=case.route, handler_registry=case.registry,
+    )
+    try:
+        yield case
+    finally:
+        case.heartbeat.stop()
+
+
+def probe_finding(case, outcome="confirmed_completed"):
+    return ReconciliationResult(
+        source_step_run_id=case.source_run.id,
+        reconciliation_step_run_id=case.target_run.id, outcome=outcome,
+        evidence=[] if outcome == "unresolved" else [ReconciliationEvidence(
+            source="database", operation_key=case.source_run.operation_key,
+            reference="test-evidence-reference", observed_at=case.now,
+        )],
+        step_result=StepResult(status="completed") if outcome == "confirmed_completed" else None,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["confirmed_completed", "confirmed_no_effect", "unresolved"])
+def test_probe_execution_uses_committed_pre_and_post_verification(probe_execution_case, outcome):
+    case = probe_execution_case
+    expected = probe_finding(case, outcome)
+    before = probe_snapshot(case)
+    case.heartbeat.start()
+    # The heartbeat may change only the target lease, never logical progress.
+    next(row for row in before[2] if row["id"] == case.target_attempt.id)["lease_expires_at"] = case.target_attempt.lease_expires_at
+
+    def investigate(inputs):
+        assert case.active == set()
+        assert case.events == [(n, event) for n in (1, 2) for event in ("open", "begin", "commit", "close")]
+        assert inputs["source_step_run_id"] == str(case.source_run.id)
+        assert inputs["reconciliation_step_run_id"] == str(case.target_run.id)
+        assert inputs["operation_key"] == case.source_run.operation_key
+        assert "lease_token" not in inputs
+        assert all(value is None or isinstance(value, str) for value in inputs.values())
+        case.events.append((0, "probe"))
+        return expected
+
+    case.probe.side_effect = investigate
+    result = case.executor.execute_reconciliation(case.heartbeat)
+    assert result == expected
+    assert case.events == ([(n, event) for n in (1, 2) for event in ("open", "begin", "commit", "close")]
+                           + [(0, "probe")] + [(3, event) for event in ("open", "begin", "commit", "close")])
+    assert case.active == set()
+    case.heartbeat.assert_healthy()  # remains active for the next persistence stage
+    assert probe_snapshot(case) == before
+    assert len({id(session) for session in case.sessions}) == 3
+    case.sessions[0].flush.assert_called_once()
+    for session in case.sessions:
+        assert "set_config('lock_timeout'" in str(session.execute.call_args_list[0].args[0])
+        assert all("COUNT(" not in sql(call.args[0]) for call in session.scalar.call_args_list)
+        session.add.assert_not_called()
+        session.add_all.assert_not_called()
+        session.delete.assert_not_called()
+    for session in case.sessions[1:]:
+        session.flush.assert_not_called()
+        assert session.scalar.call_count == 3
+    case.handler.assert_not_called()
+    case.resolver.assert_not_called()
+    case.probe.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["before_start", "stopped", "different_registry"])
+def test_probe_execution_requires_active_matching_heartbeat(probe_execution_case, stage):
+    case = probe_execution_case
+    executor = case.executor
+    if stage != "before_start":
+        case.heartbeat.start()
+    if stage == "stopped":
+        case.heartbeat.stop()
+    if stage == "different_registry":
+        executor = StepExecutor(HandlerRegistry())
+    count = len(case.sessions)
+    exception = ValueError if stage == "different_registry" else LeaseRenewalError
+    message = "same HandlerRegistry" if stage == "different_registry" else "not active and confirmed"
+    with pytest.raises(exception, match=message):
+        executor.execute_reconciliation(case.heartbeat)
+    assert len(case.sessions) == count
+    assert_no_probe_calls(case)
+
+
+def test_normal_heartbeat_cannot_authorise_probe_execution(probe_execution_case):
+    case = probe_execution_case
+    normal = LeaseRenewalService(case.factory, replace(case.claim, purpose="execution"))
+    with pytest.raises(ValueError, match="requires a reconciliation claim"):
+        case.executor.execute_reconciliation(normal)
+    case.factory.assert_not_called()
+    assert_no_probe_calls(case)
+
+
+@pytest.mark.parametrize("stage,number", [("before", 2), ("after", 3)])
+@pytest.mark.parametrize("failure", ["commit", "close"])
+def test_unconfirmed_verification_transaction_rejects_probe_findings(probe_execution_case, stage, number, failure):
+    case = probe_execution_case
+    case.heartbeat.start()
+    case.transaction_failure = (number, failure)
+    case.probe.side_effect = lambda inputs: probe_finding(case)
+    before = probe_snapshot(case)
+    with pytest.raises(LeaseRenewalError, match="ownership could not be confirmed") as error:
+        case.executor.execute_reconciliation(case.heartbeat)
+    assert "sensitive" not in str(error.value)
+    assert case.heartbeat.wait_for_failure(0)
+    assert case.heartbeat.failure is not None
+    assert case.probe.call_count == int(stage == "after")
+    case.handler.assert_not_called()
+    assert case.active == set()
+    assert len(case.sessions) == number
+    assert case.events[-1] == (number, "close")
+    assert probe_snapshot(case) == before
+    for session in case.sessions[1:]:
+        session.flush.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["expired", "changed_block", "wrong_token", "changed_selection"])
+@pytest.mark.parametrize("stage", ["before", "after"])
+def test_probe_execution_rechecks_actual_persistent_authority(probe_execution_case, problem, stage):
+    case = probe_execution_case
+    case.heartbeat.start()
+    expected = probe_finding(case)
+
+    def invalidate():
+        if problem == "expired":
+            case.now = case.target_attempt.lease_expires_at
+        elif problem == "changed_block":
+            case.ticket.execution_block["id"] = str(uuid4())
+        elif problem == "wrong_token":
+            case.target_attempt.lease_token = uuid4()
+        else:
+            job(case)["steps"][1]["step_run_id"] = str(case.target_run.id)
+
+    def investigate(inputs):
+        assert not case.active
+        invalidate()
+        return expected
+
+    if stage == "before":
+        invalidate()
+        case.probe.side_effect = lambda inputs: expected
+    else:
+        case.probe.side_effect = investigate
+    with pytest.raises(LeaseRenewalError, match="ownership could not be confirmed"):
+        case.executor.execute_reconciliation(case.heartbeat)
+    assert case.heartbeat.wait_for_failure(0)
+    assert case.probe.call_count == int(stage == "after")
+    case.handler.assert_not_called()
+    assert not case.active
+    for session in case.sessions[1:]:
+        session.flush.assert_not_called()
+        session.add.assert_not_called()
+    assert case.action.authorised_at == case.authorised_at
+    assert case.target_run.status == "running"
+    assert case.source_run.status == "failed"
+
+
+def test_heartbeat_loss_during_probe_discards_result(probe_execution_case):
+    case = probe_execution_case
+    case.heartbeat.start()
+    expected = probe_finding(case)
+    def investigate(inputs):
+        case.heartbeat.stop()
+        return expected
+    case.probe.side_effect = investigate
+    before = probe_snapshot(case)
+    with pytest.raises(LeaseRenewalError, match="not active and confirmed"):
+        case.executor.execute_reconciliation(case.heartbeat)
+    assert len(case.sessions) == 2  # no stale post-probe verification
+    assert probe_snapshot(case) == before
+    case.probe.assert_called_once()
+    case.handler.assert_not_called()

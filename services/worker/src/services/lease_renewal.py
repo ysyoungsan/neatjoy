@@ -15,6 +15,7 @@ from backend_core.schemas.state import JobProgress
 from backend_core.schemas.workflow import WorkflowDefinition
 from handlers.registry import HandlerRegistry
 from services.job_recovery import JobRecoveryService
+from schemas import ReconciliationOwnership
 
 if TYPE_CHECKING:
     from flows.job_flow import RoutingDecision
@@ -193,23 +194,63 @@ class LeaseRenewalService:
         self._failed.set()
         self._ready.set()
 
+    def _configure_transaction(self, session: Session) -> None:
+        session.execute(
+            text("SELECT set_config('lock_timeout', :timeout, true), "
+                 "set_config('statement_timeout', :timeout, true)"),
+            {"timeout": self._db_timeout},
+        )
+
+    def _recovery_service(self, session: Session) -> JobRecoveryService:
+        return JobRecoveryService(
+            session, self._determine_eligible_step, handler_registry=self._handlers,
+        )
+
+    def verify_reconciliation_ownership(
+        self, *, handler_registry: HandlerRegistry,
+    ) -> ReconciliationOwnership:
+        """Verify this active probe in a fresh short transaction.
+
+        Called from the execution thread before and after invoking the probe.
+        Use the exact same registry, scope and routing callback as renewal.
+        Never return a snapshot until the transaction and Session have closed
+        successfully and the heartbeat is still healthy. Any unconfirmed read
+        fails closed, including a failed commit/close. This is not a new lease
+        renewal, evidence verification or authorisation of normal execution.
+        """
+        if self._purpose != "reconciliation":
+            raise ValueError("Reconciliation verification requires a reconciliation claim")
+        if handler_registry is not self._handlers:
+            raise ValueError("Reconciliation execution requires the same HandlerRegistry as renewal")
+        self.assert_healthy()
+        args = {key: value for key, value in self._claim_args.items()
+                if key != "lease_duration_seconds"}
+        try:
+            with self._session_factory() as session, session.begin():
+                self.assert_healthy()
+                self._configure_transaction(session)
+                self.assert_healthy()
+                ownership = self._recovery_service(session).verify_reconciliation_ownership(**args)
+            self.assert_healthy()
+        except Exception as exc:
+            # Do not expose SQL parameters, lease tokens or provider data.
+            # Retain the first failure and stop future renewal on rejection.
+            with self._lock:
+                self._fail_locked(f"Reconciliation ownership could not be confirmed ({type(exc).__name__})")
+            raise LeaseRenewalError(self.failure) from None
+        return ownership
+
     def _renew_once(self) -> datetime | None:
         with self._session_factory() as session, session.begin():
             # Stop may have been requested while acquiring a connection.
             if self._stop.is_set():
                 return None
-            session.execute(
-                text("SELECT set_config('lock_timeout', :timeout, true), "
-                     "set_config('statement_timeout', :timeout, true)"),
-                {"timeout": self._db_timeout},
-            )
+            self._configure_transaction(session)
             # The timeout setup itself may have waited for a connection.
             if self._stop.is_set():
                 return None
             if self._purpose == "reconciliation":
-                expires_at = JobRecoveryService(
-                    session, self._determine_eligible_step, handler_registry=self._handlers,
-                ).renew_reconciliation_lease(**self._claim_args)
+                expires_at = self._recovery_service(session).renew_reconciliation_lease(**self._claim_args)
             else:
                 expires_at = JobAttemptRepository(session).renew_lease(**self._claim_args)
         # Reaching this point means commit AND session cleanup succeeded.

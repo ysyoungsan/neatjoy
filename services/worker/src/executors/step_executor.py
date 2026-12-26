@@ -1,7 +1,9 @@
 
 from collections.abc import Callable, Mapping
-from typing import Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
+from backend_core.schemas.reconciliation import ReconciliationResult
 from backend_core.schemas.workflow import (
     InputSource,
     StepDefinition,
@@ -11,6 +13,9 @@ from backend_core.schemas.workflow import (
 
 from handlers.registry import HandlerRegistry
 from schemas import StepExecutionContext
+
+if TYPE_CHECKING:
+    from services.lease_renewal import LeaseRenewalService
 
 import json
 from uuid import UUID
@@ -50,6 +55,9 @@ class StepExecutor:
         context: StepExecutionContext,
     ) -> StepResult:
 
+        if not isinstance(context, StepExecutionContext):
+            raise TypeError("Normal execution requires StepExecutionContext")
+
         handler = self._handler_registry.resolve(
             step.handler
         )
@@ -78,6 +86,72 @@ class StepExecutor:
 
         return result
    
+    def execute_reconciliation(
+        self, heartbeat: "LeaseRenewalService",
+    ) -> ReconciliationResult:
+        """Investigate one authorised probe, without performing normal execution.
+
+        The coordinator starts the matching heartbeat after claim commit,
+        calls this once for that claim, then owns shutdown and later guarded
+        result persistence. No execution transaction or Ticket locks may be
+        held by the caller. The heartbeat verifies ownership in independent
+        short transactions which have closed before this method invokes the
+        handler or returns its findings. Keep the lease active afterwards.
+
+        Do not resolve normal Step inputs from mutable current business data.
+        Give the probe verified identifiers only; its trusted read-only
+        implementation must locate the original operation and evidence. In
+        particular, no lease token, Session, or mutable ORM record is passed.
+        Errors propagate, never become confirmed_no_effect or unresolved.
+        Findings are not proof, publication or permission to replay a Step.
+        """
+        ownership = heartbeat.verify_reconciliation_ownership(
+            handler_registry=self._handler_registry,
+        )
+        action, step = ownership.action, ownership.step
+        handler = self._handler_registry.resolve_reconciliation(step.handler)
+        job = next(item for item in ownership.state_data.jobs if item.id == action.job_id)
+        inputs = {
+            "ticket_id": str(ownership.state_data.ticket.id),
+            "job_id": str(job.id),
+            "workflow_id": str(job.workflow_id),
+            "job_context_id": str(job.job_context_id) if job.job_context_id is not None else None,
+            "step_key": step.key,
+            "recovery_action_id": str(action.id),
+            "source_job_attempt_id": str(action.source_job_attempt_id),
+            "source_step_run_id": str(action.source_step_run_id),
+            "reconciliation_job_attempt_id": str(action.target_job_attempt_id),
+            "reconciliation_step_run_id": str(action.target_step_run_id),
+            "operation_key": ownership.operation_key,
+        }
+        heartbeat.assert_healthy()
+        result = handler(inputs)
+        heartbeat.assert_healthy()
+        if not isinstance(result, ReconciliationResult):
+            raise TypeError("Reconciliation handler must return ReconciliationResult")
+        # The contract revalidates instances, including reconstructed outputs.
+        # Do not serialise arbitrary objects before validation.
+        result = ReconciliationResult.model_validate(result)
+        if (result.source_step_run_id != action.source_step_run_id
+                or result.reconciliation_step_run_id != action.target_step_run_id):
+            raise ValueError("ReconciliationResult StepRun identities do not match ownership")
+        if any(item.operation_key != ownership.operation_key for item in result.evidence):
+            raise ValueError("Reconciliation evidence operation_key does not match ownership")
+        if result.step_result is not None:
+            self._validate_outcome(step, result.step_result)
+            self._validate_outputs(step, result.step_result)
+
+        # A renewed expiry is expected, but the action, block, pinned Step,
+        # State and operation identity must remain the same across the probe.
+        current = heartbeat.verify_reconciliation_ownership(
+            handler_registry=self._handler_registry,
+        )
+        if replace(current, lease_expires_at=ownership.lease_expires_at) != ownership:
+            raise ValueError("Reconciliation ownership changed during handler execution")
+        heartbeat.assert_healthy()
+        return result
+
+
     def _provision_inputs(
         self,
         step: StepDefinition,
