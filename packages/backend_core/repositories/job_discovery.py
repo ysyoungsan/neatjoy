@@ -1,0 +1,203 @@
+"""Read-only, paged discovery for normal Job claims."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TypedDict
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, aliased
+
+from backend_core.db.models.job import Job
+from backend_core.db.models.job_attempt import JobAttempt
+from backend_core.db.models.job_output import JobOutput
+from backend_core.db.models.state import State
+from backend_core.db.models.step_run import StepRun
+from backend_core.db.models.ticket import Ticket
+from backend_core.db.models.workflow import Workflow
+from backend_core.schemas.state import StateData
+from backend_core.schemas.workflow import WorkflowDefinition
+
+from .claim import (
+    PendingWait, VerifyReconciliation, check_attempts, check_history, check_job_order,
+    entry_step, selected_wait, wait_responses,
+)
+
+
+class JobCandidate(TypedDict):
+    """Optimistic arguments for JobFlowManager.run_job. No ownership is granted."""
+
+    ticket_id: UUID
+    job_id: UUID
+    expected_state_version: int
+    expected_previous_attempt_id: UUID | None
+    wait_response_id: UUID | None
+
+
+@dataclass(frozen=True)
+class JobDiscoveryPage:
+    candidates: tuple[JobCandidate, ...]
+    next_after_ticket_id: UUID | None
+
+
+@dataclass
+class _TicketEvidence:
+    """Batch-loaded records for one Ticket. Only claim arguments leave the transaction."""
+
+    version: int
+    progress: StateData
+    index: int
+    prior: dict | None
+    plan: dict[UUID, UUID] = field(default_factory=dict)
+    definitions: dict[UUID, dict] = field(default_factory=dict)
+    attempts: list[JobAttempt] = field(default_factory=list)
+    runs: list[StepRun] = field(default_factory=list)
+    outputs: list[JobOutput] = field(default_factory=list)
+
+
+class JobDiscoveryRepository:
+    """Read one page in the caller's transaction without reserving any work."""
+
+    def __init__(
+        self, session: Session, *,
+        supports_retry: Callable[[str], bool] | None = None,
+        verify_reconciliation: VerifyReconciliation | None = None,
+    ):
+        self._session = session
+        self._supports_retry = supports_retry
+        self._verify_reconciliation = verify_reconciliation
+
+    def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
+        """Limit Tickets inspected, including those with no actionable response.
+
+        Advance the cursor even on an empty page. Start each new sweep at None.
+        """
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if after_ticket_id is not None and not isinstance(after_ticket_id, UUID):
+            raise TypeError("after_ticket_id must be a UUID")
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+
+        snapshots, cursor = self._read_snapshots(limit, after_ticket_id)
+        if not snapshots:
+            return JobDiscoveryPage((), cursor)
+        self._load_evidence(snapshots)
+        now = session.scalar(select(func.clock_timestamp()))
+        candidates: dict[UUID, JobCandidate] = {}
+        waits: dict[UUID, PendingWait] = {}
+        for ticket, evidence in snapshots.items():
+            progress, index = evidence.progress, evidence.index
+            job = progress.jobs[index]
+            if evidence.plan != {j.id: j.workflow_id for j in progress.jobs}:
+                continue
+            if any(run.ended_at is None for run in evidence.runs):
+                continue
+            try:
+                workflows = {key: WorkflowDefinition.model_validate(data)
+                             for key, data in evidence.definitions.items()}
+                entries = {j.id: entry_step(workflows[j.workflow_id], j) for j in progress.jobs}
+                step = entries[job.id]
+                if step is None:
+                    continue
+                previous = check_attempts(progress, job, evidence.attempts)
+                reserved = check_history(
+                    session, progress, workflows, evidence.attempts, evidence.runs, evidence.outputs,
+                    entries, now, self._supports_retry, self._verify_reconciliation,
+                )
+                wait_id = selected_wait(
+                    progress, index, step, previous, evidence.runs, reserved, evidence.prior,
+                )
+            except ValueError:
+                # Unresolved, inconsistent or not yet ready. Database failures propagate.
+                continue
+            if wait_id is not None:
+                waits[ticket] = PendingWait(step, wait_id, evidence.outputs)
+            candidates[ticket] = JobCandidate(
+                ticket_id=ticket, job_id=job.id, expected_state_version=evidence.version,
+                expected_previous_attempt_id=previous.id if previous else None, wait_response_id=None,
+            )
+
+        responses = wait_responses(session, waits)
+        for ticket in waits:
+            if ticket in responses:
+                candidates[ticket]["wait_response_id"] = responses[ticket]
+            else:
+                del candidates[ticket]
+        return JobDiscoveryPage(tuple(candidates.values()), cursor)
+
+    def _read_snapshots(
+        self, limit: int, after_ticket_id: UUID | None,
+    ) -> tuple[dict[UUID, _TicketEvidence], UUID | None]:
+        session = self._session
+        latest = (
+            select(State.id).where(State.ticket_id == Ticket.id)
+            .order_by(State.version.desc()).limit(1).correlate(Ticket).scalar_subquery()
+        )
+        occupied = (
+            select(Job.id).join(JobAttempt, JobAttempt.job_id == Job.id)
+            .where(Job.ticket_id == Ticket.id, JobAttempt.ended_at.is_(None)).exists()
+        )
+        # The prior snapshot is evidence only for an interrupted wait reservation.
+        before = aliased(State)
+        query = (
+            select(Ticket.id, State.version, State.data, before.data)
+            .select_from(Ticket).join(State, State.id == latest)
+            .outerjoin(before, (before.ticket_id == Ticket.id) & (before.version == State.version - 1))
+            .where(Ticket.execution_block.is_(None), ~occupied,
+                   State.data["ticket"]["status"].as_string() == "in_progress")
+            .order_by(Ticket.id).limit(limit + 1)
+        )
+        if after_ticket_id is not None:
+            query = query.where(Ticket.id > after_ticket_id)
+        rows = session.execute(query).all()
+        cursor = rows[limit - 1][0] if len(rows) > limit else None
+        snapshots = {}
+        for ticket, version, data, previous in rows[:limit]:
+            try:
+                progress = StateData.model_validate(data)
+                index = next((i for i, job in enumerate(progress.jobs) if job.status != "completed"), None)
+                if (progress.ticket.id != ticket or index is None
+                        or progress.jobs[index].status not in ("idle", "waiting", "running")):
+                    continue
+                check_job_order(progress, index)
+                snapshots[ticket] = _TicketEvidence(version, progress, index, previous)
+            except ValueError:
+                # Bad progress belongs to recovery. Do not stall unrelated Tickets.
+                continue
+        return snapshots, cursor
+
+    def _load_evidence(self, snapshots: dict[UUID, _TicketEvidence]) -> None:
+        session = self._session
+        # Batch each kind of evidence across the page. Scope by the persisted Job
+        # plan so references in another Ticket's JSON cannot supply evidence.
+        for ticket, job_id, workflow_id, definition in session.execute(
+            select(Job.ticket_id, Job.id, Job.workflow_id, Workflow.definition)
+            .join(Workflow, Workflow.id == Job.workflow_id).where(Job.ticket_id.in_(snapshots))
+        ):
+            snapshots[ticket].plan[job_id] = workflow_id
+            snapshots[ticket].definitions[workflow_id] = definition
+
+        owners = {}
+        for ticket, attempt in session.execute(
+            select(Job.ticket_id, JobAttempt).join(JobAttempt, JobAttempt.job_id == Job.id)
+            .where(Job.ticket_id.in_(snapshots)).execution_options(populate_existing=True)
+        ):
+            snapshots[ticket].attempts.append(attempt)
+            owners[attempt.id] = ticket
+
+        if owners:
+            for run in session.scalars(
+                select(StepRun).where(StepRun.job_attempt_id.in_(owners)).execution_options(populate_existing=True)
+            ):
+                snapshots[owners[run.job_attempt_id]].runs.append(run)
+
+        ids = {value for item in snapshots.values() for value in item.progress.outputs.values()}
+        if ids:
+            for ticket, output in session.execute(
+                select(Job.ticket_id, JobOutput).join(JobOutput, JobOutput.job_id == Job.id)
+                .where(Job.ticket_id.in_(snapshots), JobOutput.id.in_(ids)).execution_options(populate_existing=True)
+            ):
+                if snapshots[ticket].progress.outputs.get(output.key) == output.id:
+                    snapshots[ticket].outputs.append(output)

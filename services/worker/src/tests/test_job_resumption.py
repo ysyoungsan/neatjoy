@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -18,6 +18,7 @@ from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import JobAttemptRepository
+from backend_core.repositories.job_discovery import JobDiscoveryRepository
 from backend_core.repositories.step_run import StepRunRepository
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.workflow import StepResult, WorkflowDefinition
@@ -31,6 +32,15 @@ from .test_job_attempt_integration import (
 
 def _next(case):
     return replace(case, attempt_id=uuid4(), lease_token=uuid4())
+
+
+def _discover(session, case, **checks):
+    # Start just before this synthetic Ticket, independent of unrelated test data.
+    with session.begin():
+        page = JobDiscoveryRepository(session, **checks).discover_jobs(
+            limit=1, after_ticket_id=UUID(int=case.ticket_id.int - 1),
+        )
+        return next((c for c in page.candidates if c["ticket_id"] == case.ticket_id), None)
 
 
 def _resume(session, case, previous_id, version, response=None, **checks):
@@ -211,6 +221,7 @@ def test_retry_is_bound_to_source_policy_and_budget(db_session, problem):
             _repair(db_session, case, started, resolution="step_retry_allowed")
             _retry_state(db_session, case, started)
             version += 2
+    assert _discover(db_session, case, supports_retry=lambda key: problem != "unsafe") is None
     _assert_rejected(db_session, case, lambda: _resume(
         db_session, _next(case), case.attempt_id, version,
         supports_retry=lambda key: problem != "unsafe",
@@ -267,6 +278,11 @@ def test_only_exact_responded_input_resumes(db_session, problem):
             _repair(db_session, case)
             db_session.get(JobAttempt, case.attempt_id).recovery_json = None
     candidate = _next(case)
+    found = _discover(db_session, case)
+    if problem in ("pending", "cancelled", "no_data"):
+        assert found is None
+    else:
+        assert found["wait_response_id"] == response
     if problem not in (None, "expired_owner"):
         response = uuid4() if problem == "other" else None if problem == "missing" else response
         _assert_rejected(db_session, case, lambda: _resume(
@@ -315,6 +331,9 @@ def test_interruption_after_reserving_response_before_step_start(db_session):
         second, third = _next(first), _next(first)
         accepted = _resume(db_session, second, first.attempt_id, 4, response)
         _repair(db_session, second)
+    found = _discover(db_session, first)
+    assert found["expected_previous_attempt_id"] == second.attempt_id
+    assert found["expected_state_version"] == 5 and found["wait_response_id"] == response
     _assert_rejected(db_session, first, lambda: _resume(
         db_session, third, second.attempt_id, 5, uuid4(),
     ), "valid response")
@@ -369,11 +388,14 @@ def test_wait_for_exact_quote_approval(db_session, decision):
         saved = _finish(db_session, case, started, StepResult(status="waiting", outputs=outputs))
         _end(db_session, case, saved.state_version)
     candidate = _next(case)
+    found = _discover(db_session, case)
     if decision not in ("approved", "declined"):
+        assert found is None
         _assert_rejected(db_session, case, lambda: _resume(
             db_session, candidate, case.attempt_id, saved.state_version, approval_id,
         ), "valid response")
         return
+    assert found["wait_response_id"] == approval_id
     with db_session.begin():
         claim = _resume(db_session, candidate, case.attempt_id, saved.state_version, approval_id)
         assert claim.state_data.outputs == saved.state_data.outputs
@@ -416,6 +438,11 @@ def test_payment_wait_reuses_selected_payment(db_session, status):
         saved = _finish(db_session, case, started, StepResult(status="waiting"))
         _end(db_session, case, saved.state_version)
     candidate = _next(case)
+    found = _discover(db_session, case)
+    if status == "pending":
+        assert found is None
+    else:
+        assert found["wait_response_id"] == payment_id
     if status != "succeeded":
         _assert_rejected(db_session, case, lambda: _resume(
             db_session, candidate, case.attempt_id, saved.state_version,
@@ -429,6 +456,7 @@ def test_payment_wait_reuses_selected_payment(db_session, status):
         assert resumed.operation_key == started.operation_key
         again = _finish(db_session, candidate, resumed, StepResult(status="waiting"))
         _end(db_session, candidate, again.state_version)
+    assert _discover(db_session, case) is None
     _assert_rejected(db_session, case, lambda: _resume(
         db_session, _next(candidate), candidate.attempt_id, again.state_version, payment_id,
     ), "Payment response already reserved")
@@ -469,6 +497,8 @@ def test_verified_completion_requires_evidence_and_skips_original_step(db_sessio
                 and run.id == started.step_run_id and resolution.reconciliation_ticket_id == reconciliation)
 
     candidate = _next(case)
+    assert _discover(db_session, case) is None
+    assert _discover(db_session, case, verify_reconciliation=verified)["expected_previous_attempt_id"] == case.attempt_id
     _assert_rejected(db_session, case, lambda: _resume(
         db_session, candidate, case.attempt_id, 4,
     ), "verified reconciliation evidence")

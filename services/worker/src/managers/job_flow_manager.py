@@ -4,10 +4,12 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from uuid import UUID, uuid4
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend_core.repositories.claim import VerifyReconciliation
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
+from backend_core.repositories.job_discovery import JobDiscoveryPage, JobDiscoveryRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import InputSource
 from config import WorkerConfig
@@ -29,7 +31,7 @@ class JobAttemptCommitError(RuntimeError):
 
 
 class JobFlowManager:
-    """Run one candidate. Discovery, recovery and successor selection belong to the caller."""
+    """Discover normal work and run individual candidates under fresh ownership."""
 
     def __init__(
         self,
@@ -47,6 +49,16 @@ class JobFlowManager:
         self._handlers = handlers
         self._executor = StepExecutor(handlers, input_resolvers)
         self._verify_reconciliation = verify_reconciliation
+
+    def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
+        """Return a consistent page of candidates for subsequent run_job(**candidate) calls."""
+        with self._session_factory() as session, session.begin():
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            return JobDiscoveryRepository(
+                session,
+                supports_retry=self._handlers.supports_retry,
+                verify_reconciliation=self._verify_reconciliation,
+            ).discover_jobs(limit=limit, after_ticket_id=after_ticket_id)
 
     def run_job(
         self,

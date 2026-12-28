@@ -578,6 +578,10 @@ StepExecutionService checks the live execution lease and token, absence of a blo
 
 On `waiting`, `completed` or definitive `failed` progress, end the Attempt as `yielded`, `completed` or `failed` respectively. Only consider a successor after a successful result and confirmed release. If ownership is lost, stop new work and leave unfinished execution for recovery.
 
+**Current Job discovery.** [JobFlowManager.discover_jobs](../services/worker/src/managers/job_flow_manager.py) reads a consistent, read-only [page of Tickets](../packages/backend_core/repositories/job_discovery.py) in Ticket ID order. It considers the first unfinished Job in the latest State of each unblocked, in-progress Ticket. Active and expired unfinished Attempts both prevent discovery. A business wait needs a matching response. A repaired Job needs the latest resolution and the same evidence, retry policy and timing checks used by claiming.
+
+Call `manager.discover_jobs(limit=50, after_ticket_id=cursor)` with an initial cursor of `None`. The limit counts Tickets inspected. Continue with `page.next_after_ticket_id` even if `page.candidates` is empty, until the cursor is `None`. Each candidate contains the arguments for `manager.run_job(**candidate)`. Discovery ends its transaction before returning and reserves nothing. If a claim is stale, rediscover current progress.
+
 **Current claim implementation.** [JobAttemptRepository.claim_job](../packages/backend_core/repositories/job_attempt.py) accepts the expected State version for every claim. Resumption also requires `expected_previous_attempt_id`. The [claim checks](../packages/backend_core/repositories/claim.py) replay the pinned route and verify the execution history under the Ticket lock.
 
 - A first claim creates Attempt 1 and changes the Job to `running`.
@@ -590,7 +594,7 @@ The repository flushes the Attempt and any new snapshot together. The caller own
 
 **Current JobFlowManager implementation.** [JobFlowManager.run_job](../services/worker/src/managers/job_flow_manager.py) runs one candidate using its Ticket ID, Job ID, expected State version and any required resumption evidence. It commits the claim, waits for [lease renewal](../services/worker/src/services/lease_renewal.py) to confirm ownership and starts JobFlow. It stops renewal before finalising the Attempt against the returned State version. A normal result is returned only after the finalisation commits. A `recovery_required` result leaves the Attempt open.
 
-If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself. Worker discovery, automated repair and the reconciliation Ticket workflow remain separate work.
+If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself. Continuous polling, Ticket initialisation, automated repair and the reconciliation Ticket workflow remain separate work.
 
 ### 9.2 Consistency and recovery requirements
 

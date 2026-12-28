@@ -1,6 +1,5 @@
 """Caller-transaction-owned normal JobAttempt lifecycle operations."""
 
-from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -20,7 +19,10 @@ from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
 
-from .claim import VerifyReconciliation, check_history, check_wait_response, entry_step
+from .claim import (
+    PendingWait, VerifyReconciliation, activate_job, check_attempts, check_history,
+    check_job_order, entry_step, selected_wait, wait_responses,
+)
 from .state import StateRepository
 
 
@@ -125,10 +127,7 @@ class JobAttemptRepository:
         if index is None:
             raise ValueError("Job does not exist in State")
         job = progress.jobs[index]
-        if any(item.status != "completed" for item in progress.jobs[:index]):
-            raise ValueError("Previous Jobs are not completed")
-        if any(item.outcome == "declined" for item in progress.jobs[:index]):
-            raise ValueError("Previous Job has declined outcome")
+        check_job_order(progress, index)
         if job.status != "idle" and expected_previous_attempt_id is None:
             raise ValueError("Job is not idle; resumption requires the previous JobAttempt ID")
         if job.status not in ("idle", "waiting", "running"):
@@ -137,15 +136,6 @@ class JobAttemptRepository:
             raise ValueError("Idle Job cannot be resumed")
         if job.status == "waiting" and wait_response_id is None:
             raise ValueError("A waiting Job requires a response ID")
-        if job.status == "idle" and any(step.status != "idle" for step in job.steps):
-            raise ValueError("First claim requires all Job Steps to be idle")
-        if any(step.status in ("running", "waiting", "failed")
-               for item in progress.jobs[:index] for step in item.steps):
-            raise ValueError("Previous Job has unresolved Step progress")
-        future_jobs = progress.jobs[index + 1:]
-        if any(item.status != "idle" or any(step.status != "idle" for step in item.steps)
-               for item in future_jobs):
-            raise ValueError("Later Jobs are not untouched and idle")
 
         # All persisted Jobs must match the State plan, including siblings.
         # Jobs and Workflow definitions are immutable after initialisation.
@@ -178,33 +168,11 @@ class JobAttemptRepository:
             .order_by(JobAttempt.id).with_for_update(of=JobAttempt)
             .execution_options(populate_existing=True)
         ).all()
-        if any(a.status == "running" or a.ended_at is None for a in attempts):
-            raise ValueError("Ticket has an unfinished JobAttempt; recovery required")
-        history = defaultdict(list)
-        for attempt in attempts:
-            if attempt.id == job_attempt_id or attempt.lease_token == lease_token:
-                raise ValueError("A fresh JobAttempt ID and lease token are required")
-            history[attempt.job_id].append(attempt)
-        for item in progress.jobs:
-            prior = history[item.id]
-            if item.status == "idle" and prior:
-                raise ValueError("Idle Job has existing attempt history; recovery required")
-            if item.status != "idle" and not prior:
-                raise ValueError("Missing JobAttempt history")
-            prior.sort(key=lambda a: a.attempt_no)
-            if any(a.attempt_no != number for number, a in enumerate(prior, 1)):
-                raise ValueError("Inconsistent JobAttempt numbering")
-            if any(a.status == "completed" or a.ended_at > b.started_at for a, b in zip(prior, prior[1:])):
-                raise ValueError("Inconsistent JobAttempt history")
-            if item.status == "completed" and prior[-1].status not in ("completed", "failed"):
-                raise ValueError("Previous Job has no completed result")
-
-        previous = history[job_id][-1] if history[job_id] else None
-        if previous is not None:
-            if previous.id != expected_previous_attempt_id:
-                raise ValueError("Previous JobAttempt mismatch")
-            if job.status == "running" and (previous.status != "failed" or previous.recovery_json is None):
-                raise ValueError("Missing recovery resolution")
+        previous = check_attempts(progress, job, attempts)
+        if any(a.id == job_attempt_id or a.lease_token == lease_token for a in attempts):
+            raise ValueError("A fresh JobAttempt ID and lease token are required")
+        if previous is not None and previous.id != expected_previous_attempt_id:
+            raise ValueError("Previous JobAttempt mismatch")
 
         runs = session.scalars(
             select(StepRun).join(JobAttempt, StepRun.job_attempt_id == JobAttempt.id)
@@ -226,30 +194,22 @@ class JobAttemptRepository:
 
         # 4. Reserve the response by advancing only the selected wait to
         # running/idle. Preserve the yielded run and original output IDs.
-        wait_id = None
-        if job.status == "waiting":
-            wait_id = next(s.step_run_id for s in job.steps if s.key == step.key)
-            if (previous.status not in ("yielded", "failed") or previous.recovery_json is not None
-                    or not any(r.id == wait_id and r.job_attempt_id == previous.id for r in runs)):
-                raise ValueError("Wait does not belong to the previous JobAttempt")
-        elif reserved_run_id is not None:
-            # Crash after accepting a response but before starting its Step.
-            # Only the original reservation can be resumed at this version.
-            before = self._states.at_version(ticket_id, state.version - 1)
-            prior = StateData.model_validate(before.data) if before is not None else None
-            if (prior is None or self._activate(prior, index, reserved_run_id) != progress):
-                raise ValueError("Missing prior wait reservation")
-            wait_id = reserved_run_id
-
+        before = self._states.at_version(ticket_id, state.version - 1) if reserved_run_id else None
+        wait_id = selected_wait(
+            progress, index, step, previous, runs, reserved_run_id, before.data if before else None,
+        )
         if wait_id is not None:
             if wait_response_id is None:
                 raise ValueError("Missing reserved response ID")
-            check_wait_response(session, ticket_id, step, wait_id, wait_response_id, outputs)
+            wait = PendingWait(step, wait_id, outputs)
+            responses = wait_responses(session, {ticket_id: wait}, lock_response_id=wait_response_id)
+            if responses.get(ticket_id) != wait_response_id:
+                raise ValueError("No valid response for the selected wait")
         elif wait_response_id is not None:
             raise ValueError("Unexpected wait response ID")
 
         if job.status != "running":
-            progress = self._activate(progress, index, wait_id)
+            progress = activate_job(progress, index, wait_id)
             state = self._states.stage_next(state, progress)
 
         # Resumption checks may have waited on business records. Grant the
@@ -270,20 +230,6 @@ class JobAttemptRepository:
             lease_token=lease_token, lease_expires_at=expires_at,
             state_version=state.version, state_data=progress, wait_response_id=wait_response_id,
         )
-
-    @staticmethod
-    def _activate(progress: StateData, index: int, wait_id: UUID | None) -> StateData:
-        data = progress.model_dump(mode="json")
-        if index >= len(progress.jobs):
-            raise ValueError("Missing prior wait reservation")
-        job = data["jobs"][index]
-        if wait_id is not None:
-            selected = next((s for s in job["steps"] if s["step_run_id"] == str(wait_id)), None)
-            if job["status"] != "waiting" or not selected or selected["status"] != "waiting":
-                raise ValueError("Missing prior wait reservation")
-            selected.update(status="idle", step_run_id=None, outcome=None)
-        job["status"] = "running"
-        return StateData.model_validate(data)
 
     @staticmethod
     def validate_claim_request(

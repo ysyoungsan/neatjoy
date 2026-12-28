@@ -3,7 +3,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import Mock, call
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -55,6 +55,11 @@ def _rows(factory, case):
         return _read_execution_rows(session, case.ticket_id)
 
 
+def _candidate(manager, case):
+    page = manager.discover_jobs(limit=1, after_ticket_id=UUID(int=case.ticket_id.int - 1))
+    return next((c for c in page.candidates if c["ticket_id"] == case.ticket_id), None)
+
+
 def test_competing_managers_dispatch_only_once(factory):
     with factory() as session, session.begin():
         case = _custom_case(session)
@@ -64,9 +69,11 @@ def test_competing_managers_dispatch_only_once(factory):
 
     def compete():
         manager = _manager(factory, first, second)
+        candidate = _candidate(manager, case)
+        assert candidate is not None
         ready.wait()
         try:
-            return _run(manager, case).status
+            return manager.run_job(**candidate).status
         except ValueError as error:
             assert "State version mismatch" in str(error)
             return "stale"
@@ -125,10 +132,11 @@ def test_yield_and_resume_with_the_reserved_response(factory):
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
     manager = _manager(factory, first, second, input_resolvers={"input_request": answer})
-    waiting = _run(manager, case)
+    waiting = manager.run_job(**_candidate(manager, case))
     previous, = _rows(factory, case)["job_attempts"]
     assert waiting.status == "waiting" and waiting.state_version == 4
     assert previous["status"] == "yielded" and previous["ended_at"] is not None
+    assert _candidate(manager, case) is None
     second.assert_not_called()
 
     response_id = uuid4()
@@ -142,8 +150,11 @@ def test_yield_and_resume_with_the_reserved_response(factory):
         _run(manager, case, 4, expected_previous_attempt_id=previous["id"], wait_response_id=uuid4())
     assert _rows(factory, case)["job_attempts"] == [previous]
 
-    result = _run(manager, case, 4, expected_previous_attempt_id=previous["id"], wait_response_id=response_id)
+    candidate = _candidate(manager, case)
+    assert candidate["wait_response_id"] == response_id
+    result = manager.run_job(**candidate)
     assert result.status == "completed" and result.state_version == 9
+    assert _candidate(manager, case) is None
     assert first.call_args_list == [call({}), call({"answer": "Yes"})]
     second.assert_called_once_with({})
     rows = _rows(factory, case)
@@ -172,11 +183,14 @@ def test_claim_after_repair_uses_registered_retry_capability(factory, retry):
     second = Mock(return_value=StepResult(status="completed"))
     if retry:
         unsafe = _manager(factory, first, second)
+        assert _candidate(unsafe, case) is None
         with pytest.raises(ValueError, match="retry is not permitted"):
             _run(unsafe, case, 4, expected_previous_attempt_id=case.attempt_id)
         first.assert_not_called()
     manager = _manager(factory, first, second, retry_safe=retry)
-    result = _run(manager, case, 4, expected_previous_attempt_id=case.attempt_id)
+    candidate = _candidate(manager, case)
+    assert candidate["expected_previous_attempt_id"] == case.attempt_id
+    result = manager.run_job(**candidate)
     assert result.status == "completed" and result.state_version == (8 if retry else 6)
     assert first.call_count == int(retry)
     second.assert_called_once_with({})

@@ -1,12 +1,13 @@
-"""Evidence checked under the Ticket lock before a normal Job claim."""
+"""Shared eligibility rules. Claims repeat discovery checks under the Ticket lock."""
 
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from backend_core.db.models.appointment import Appointment
 from backend_core.db.models.approval import Approval
@@ -26,6 +27,88 @@ from .job_output import JobOutputRepository
 # A reconciliation Ticket's evidence is domain-specific. Only a trusted backend
 # operation may verify it, using the same transaction and no external calls.
 VerifyReconciliation = Callable[[Session, UUID, JobAttempt, StepRun, RecoveryResolution], bool]
+
+
+def check_job_order(progress: StateData, index: int) -> None:
+    job = progress.jobs[index]
+    if any(item.status != "completed" for item in progress.jobs[:index]):
+        raise ValueError("Previous Jobs are not completed")
+    if any(item.outcome == "declined" for item in progress.jobs[:index]):
+        raise ValueError("Previous Job has declined outcome")
+    if job.status == "idle" and any(step.status != "idle" for step in job.steps):
+        raise ValueError("First claim requires all Job Steps to be idle")
+    if any(step.status in ("running", "waiting", "failed")
+           for item in progress.jobs[:index] for step in item.steps):
+        raise ValueError("Previous Job has unresolved Step progress")
+    future_jobs = progress.jobs[index + 1:]
+    if any(item.status != "idle" or any(step.status != "idle" for step in item.steps)
+           for item in future_jobs):
+        raise ValueError("Later Jobs are not untouched and idle")
+
+
+def check_attempts(
+    progress: StateData, job: JobProgress, attempts: list[JobAttempt],
+) -> JobAttempt | None:
+    if any(a.status == "running" or a.ended_at is None for a in attempts):
+        raise ValueError("Ticket has an unfinished JobAttempt; recovery required")
+    history = defaultdict(list)
+    for attempt in attempts:
+        history[attempt.job_id].append(attempt)
+    for item in progress.jobs:
+        prior = history[item.id]
+        if item.status == "idle" and prior:
+            raise ValueError("Idle Job has existing attempt history; recovery required")
+        if item.status != "idle" and not prior:
+            raise ValueError("Missing JobAttempt history")
+        prior.sort(key=lambda a: a.attempt_no)
+        if any(a.attempt_no != number for number, a in enumerate(prior, 1)):
+            raise ValueError("Inconsistent JobAttempt numbering")
+        if any(a.status == "completed" or a.ended_at > b.started_at for a, b in zip(prior, prior[1:])):
+            raise ValueError("Inconsistent JobAttempt history")
+        if item.status == "completed" and prior[-1].status not in ("completed", "failed"):
+            raise ValueError("Previous Job has no completed result")
+
+    previous = history[job.id][-1] if history[job.id] else None
+    if job.status == "running" and (
+        previous is None or previous.status != "failed" or previous.recovery_json is None
+    ):
+        raise ValueError("Missing recovery resolution")
+    return previous
+
+
+def activate_job(progress: StateData, index: int, wait_id: UUID | None) -> StateData:
+    data = progress.model_dump(mode="json")
+    if index >= len(progress.jobs):
+        raise ValueError("Missing prior wait reservation")
+    job = data["jobs"][index]
+    if wait_id is not None:
+        selected = next((s for s in job["steps"] if s["step_run_id"] == str(wait_id)), None)
+        if job["status"] != "waiting" or not selected or selected["status"] != "waiting":
+            raise ValueError("Missing prior wait reservation")
+        selected.update(status="idle", step_run_id=None, outcome=None)
+    job["status"] = "running"
+    return StateData.model_validate(data)
+
+
+def selected_wait(
+    progress: StateData, index: int, step: StepDefinition, previous: JobAttempt | None,
+    runs: list[StepRun], reserved_run_id: UUID | None, before_data: dict | None,
+) -> UUID | None:
+    job = progress.jobs[index]
+    wait_id = None
+    if job.status == "waiting":
+        wait_id = next(s.step_run_id for s in job.steps if s.key == step.key)
+        if (previous is None or previous.status not in ("yielded", "failed") or previous.recovery_json is not None
+                or not any(r.id == wait_id and r.job_attempt_id == previous.id for r in runs)):
+            raise ValueError("Wait does not belong to the previous JobAttempt")
+    elif reserved_run_id is not None:
+        # Crash after accepting a response but before starting its Step.
+        # Only the original reservation can be resumed at this version.
+        prior = StateData.model_validate(before_data) if before_data is not None else None
+        if (prior is None or activate_job(prior, index, reserved_run_id) != progress):
+            raise ValueError("Missing prior wait reservation")
+        wait_id = reserved_run_id
+    return wait_id
 
 
 def entry_step(workflow: WorkflowDefinition, job: JobProgress) -> StepDefinition | None:
@@ -205,58 +288,96 @@ def _check_outputs(
         JobOutputRepository.validate_reference_shape(declaration, output.value_json)
 
 
-def check_wait_response(
-    session: Session, ticket_id: UUID, step: StepDefinition, run_id: UUID,
-    response_id: UUID, outputs: list[JobOutput],
-) -> None:
-    """Lock and check the persisted response. A notification alone grants no claim."""
-    references = {row.key: row.value_json for row in outputs if row.type == "reference"}
+@dataclass(frozen=True)
+class PendingWait:
+    """One selected wait per Ticket, including a reservation interrupted before Step start."""
 
-    def matches(entity: str, record_id: UUID, key: str) -> bool:
-        value = references.get(key, {})
-        return value.get("entity") == entity and value.get("id") == str(record_id)
+    step: StepDefinition
+    run_id: UUID
+    outputs: list[JobOutput]
 
-    if step.type == "input_request":
-        requests = session.scalars(
-            select(InputRequest).where(InputRequest.step_run_id == run_id)
-            .order_by(InputRequest.id).limit(2).with_for_update().execution_options(populate_existing=True)
-        ).all()
-        request = requests[0] if len(requests) == 1 else None
-        if (request and request.id == response_id and request.status == "responded"
-                and isinstance(request.response_json, dict)
-                and request.responded_at is not None
-                and request.responded_at <= session.scalar(select(func.clock_timestamp()))
-                and all(matches("InputRequest", response_id, d.key)
-                        for d in step.outputs if d.entity == "InputRequest")):
-            return
-    elif step.type == "approval":
-        approval = session.scalar(
-            select(Approval).where(Approval.id == response_id, Approval.ticket_id == ticket_id,
-                                   Approval.requested_by_step_run_id == run_id)
-            .with_for_update().execution_options(populate_existing=True)
+    def reference(self, key: str, entity: str) -> UUID | None:
+        # check_history validated the selected output's producer and reference shape.
+        for row in self.outputs:
+            if row.key == key and row.type == "reference" and row.value_json["entity"] == entity:
+                record_id = UUID(row.value_json["id"])
+                return record_id if row.value_json["id"] == str(record_id) else None
+        return None
+
+
+def wait_responses(
+    session: Session, waits: dict[UUID, PendingWait], *, lock_response_id: UUID | None = None,
+) -> dict[UUID, UUID]:
+    """Resolve a discovery batch, or lock the exact response for a single claim."""
+    if lock_response_id is not None and len(waits) != 1:
+        raise ValueError("Only one Ticket can reserve a response")
+
+    def read(statement):
+        if lock_response_id is not None:
+            statement = statement.with_for_update()
+        return session.execute(statement.execution_options(populate_existing=True))
+
+    responses = {}
+    inputs = {w.run_id: ticket for ticket, w in waits.items() if w.step.type == "input_request"}
+    if inputs:
+        query = select(InputRequest).where(InputRequest.step_run_id.in_(inputs)).order_by(InputRequest.id)
+        requests = defaultdict(list)
+        for request in read(query.limit(2) if lock_response_id else query).scalars():
+            requests[request.step_run_id].append(request)
+        now = session.scalar(select(func.clock_timestamp()))
+        for run_id, rows in requests.items():
+            ticket = inputs[run_id]
+            request = rows[0]
+            if (len(rows) == 1 and request.status == "responded" and isinstance(request.response_json, dict)
+                    and request.responded_at is not None and request.responded_at <= now
+                    and all(waits[ticket].reference(d.key, "InputRequest") == request.id
+                            for d in waits[ticket].step.outputs if d.entity == "InputRequest")):
+                responses[ticket] = request.id
+
+    approvals = {ticket: w for ticket, w in waits.items() if w.step.type == "approval"}
+    if approvals:
+        latest = aliased(Quote)
+        current_quote = (
+            select(latest.id).where(latest.ticket_id == Approval.ticket_id)
+            .order_by(latest.revision.desc()).limit(1).correlate(Approval).scalar_subquery()
         )
-        if (approval and approval.decision in ("approved", "declined")
-                and approval.target_type == "Quote" and matches("Quote", approval.target_id, "quote")
-                and any(matches("Approval", response_id, d.key) for d in step.outputs if d.entity == "Approval")):
-            quote = session.scalar(
-                select(Quote).where(Quote.ticket_id == ticket_id).order_by(Quote.revision.desc())
-                .limit(1).with_for_update().execution_options(populate_existing=True)
-            )
-            if (quote and quote.id == approval.target_id
+        query = select(Approval, Quote).join(Quote, Quote.id == current_quote).where(
+            Approval.ticket_id.in_(approvals),
+            Approval.requested_by_step_run_id.in_([w.run_id for w in approvals.values()]),
+        )
+        if lock_response_id is not None:
+            query = query.where(Approval.id == lock_response_id)
+        rows = read(query).all()
+        now = session.scalar(select(func.clock_timestamp()))
+        for approval, quote in rows:
+            wait = approvals[approval.ticket_id]
+            if (approval.requested_by_step_run_id == wait.run_id
+                    and approval.decision in ("approved", "declined") and approval.target_type == "Quote"
+                    and approval.target_id == quote.id == wait.reference("quote", "Quote")
+                    and any(wait.reference(d.key, "Approval") == approval.id
+                            for d in wait.step.outputs if d.entity == "Approval")
                     and quote.status in ("offered", "accepted" if approval.decision == "approved" else "declined")
-                    and approval.decided_at <= session.scalar(select(func.clock_timestamp()))
+                    and approval.decided_at <= now
                     and all(expiry is None or approval.decided_at < expiry
                             for expiry in (approval.expires_at, quote.expires_at))):
-                return
-    elif step.type == "event" and step.handler == "await_payment" and matches("Payment", response_id, "payment"):
-        payment = session.scalar(
-            select(Payment).join(Appointment, Appointment.id == Payment.appointment_id)
-            .where(Payment.id == response_id, Appointment.ticket_id == ticket_id)
-            .with_for_update().execution_options(populate_existing=True)
+                responses[approval.ticket_id] = approval.id
+
+    payments = {ticket: w for ticket, w in waits.items()
+                if w.step.type == "event" and w.step.handler == "await_payment"}
+    if payments:
+        query = select(Payment, Appointment.ticket_id).join(Appointment, Appointment.id == Payment.appointment_id).where(
+            Appointment.ticket_id.in_(payments),
+            Payment.id.in_([w.reference("payment", "Payment") for w in payments.values()]),
         )
-        if (payment and matches("Appointment", payment.appointment_id, "appointment")
-                and payment.status == "succeeded" and payment.purpose == "charge"
-                and payment.provider_reference and payment.paid_at is not None
-                and payment.paid_at <= session.scalar(select(func.clock_timestamp()))):
-            return
-    raise ValueError("No valid response for the selected wait")
+        if lock_response_id is not None:
+            query = query.where(Payment.id == lock_response_id)
+        rows = read(query).all()
+        now = session.scalar(select(func.clock_timestamp()))
+        for payment, ticket in rows:
+            wait = payments[ticket]
+            if (wait.reference("payment", "Payment") == payment.id
+                    and wait.reference("appointment", "Appointment") == payment.appointment_id
+                    and payment.status == "succeeded" and payment.purpose == "charge"
+                    and payment.provider_reference and payment.paid_at is not None and payment.paid_at <= now):
+                responses[ticket] = payment.id
+    return responses

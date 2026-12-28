@@ -2,6 +2,10 @@
 
 The startup command validates [WorkerConfig](src/config.py) and exits. It runs without a database connection or OpenAI credentials. Job discovery and dispatch are separate from this check.
 
+## Discover Jobs
+
+Use [JobFlowManager](src/managers/job_flow_manager.py) to discover ready Jobs in pages. Each candidate in `page.candidates` can be passed to `manager.run_job(**candidate)` for a fresh claim. Follow the [pagination and resumption rules](../../docs/spec.md#claim-and-continuation), including when a page has no candidates. Discovery creates no Attempts or StepRuns.
+
 ## JobAttempt lease settings
 
 For Docker Compose, set these variables in `services/worker/.env` using the [example](.env.example). For direct Python runs, set them in the shell environment. Restart the Worker to apply changes.
