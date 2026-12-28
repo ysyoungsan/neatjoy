@@ -911,7 +911,8 @@ def _read_non_ticket_execution_rows(session, ticket_id):
 
 @pytest.mark.parametrize("seeded_job", [False, "without_state"], indirect=True,
                          ids=["with_state", "without_state"])
-def test_execution_block_round_trip_postgresql(db_session, seeded_job):
+@pytest.mark.parametrize("delayed", [False, True])
+def test_execution_block_round_trip_postgresql(db_session, seeded_job, delayed):
     case = seeded_job
     repo = ExecutionBlockRepository(db_session)
     with db_session.begin():
@@ -919,6 +920,8 @@ def test_execution_block_round_trip_postgresql(db_session, seeded_job):
         assert repo.get_execution_block(case.ticket_id) is None
         assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
         block = _manual_block(db_session)
+        if delayed:
+            block = block.model_copy(update={"not_before": block.created_at + timedelta(minutes=5)})
         assert repo.set_execution_block(case.ticket_id, block) == block
         assert tuple(_read_block_columns(db_session, case.ticket_id)) == (
             block.model_dump(mode="json"), False,

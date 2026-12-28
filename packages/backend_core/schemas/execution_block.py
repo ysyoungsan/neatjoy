@@ -1,12 +1,11 @@
 """Durable Ticket-level execution block; independent of State.data."""
 
-from datetime import datetime, timezone
-
-from pydantic import AwareDatetime, ConfigDict, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from .errors import ErrorData
 from .recovery import RecoveryPolicy
 from .state import RecordId
+from .timestamps import UtcTimestamp
 from .workflow import Contract, Key
 
 
@@ -26,7 +25,8 @@ class ExecutionBlock(Contract):
     execute or the original pinned RecoveryConfig. Retry holds normal
     execution while awaiting authorised recovery; exhausted budgets require
     manual resolution. A block never authorises a retry, reconciliation claim,
-    or business effect. Those decisions belong to the recovery service.
+    or business effect. not_before delays recovery. Reaching it does not
+    clear the block or grant permission to execute.
 
     This validates shape only, not database existence, reference ownership,
     lease validity or evidence. Revalidate before persisting or resolving;
@@ -44,7 +44,9 @@ class ExecutionBlock(Contract):
     source_step_run_id: RecordId | None = None
     error: ErrorData
     policy: RecoveryPolicy = "manual"
-    created_at: AwareDatetime
+    created_at: UtcTimestamp
+    # Preserve the exact JSON of existing blocks for locked comparisons.
+    not_before: UtcTimestamp | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("error", mode="before")
     @classmethod
@@ -56,27 +58,11 @@ class ExecutionBlock(Contract):
             return ErrorData.model_validate(value.model_dump(mode="python"))
         return value
 
-    @field_validator("created_at", mode="before")
-    @classmethod
-    def parse_created_at(cls, value):
-        # JSONB is read back as a Python dict containing ISO datetime strings.
-        # Do not permit numeric epoch timestamps or implicit current times.
-        if isinstance(value, str):
-            try:
-                return datetime.fromisoformat(value)
-            except ValueError as exc:
-                raise ValueError("created_at must be an ISO datetime") from exc
-        if not isinstance(value, datetime):
-            raise ValueError("created_at must be a datetime or ISO datetime string")
-        return value
-
-    @field_validator("created_at")
-    @classmethod
-    def normalise_created_at(cls, value: datetime) -> datetime:
-        return value.astimezone(timezone.utc)
-
     @model_validator(mode="after")
     def validate_scope(self):
+        if self.not_before is not None and self.not_before < self.created_at:
+            raise ValueError("not_before cannot precede created_at")
+
         if self.step_key is not None and self.job_id is None:
             raise ValueError("step_key requires job_id")
 

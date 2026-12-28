@@ -20,6 +20,7 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
+from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import StateData
 
 if __package__:
@@ -291,21 +292,25 @@ def test_execution_error_json_invalid_postgresql(db_session, execution_record, s
                    f"ck_{table.name}_error_json")
 
 
-@pytest.mark.parametrize("decision", ["expired_ownership_released", "confirmed_completed"])
+@pytest.mark.parametrize("decision", [
+    "expired_ownership_released", "step_retry_allowed", "confirmed_completed",
+])
 def test_job_attempt_recovery_preserves_failure_postgresql(db_session, seeded_job, decision):
     table = JobAttempt.__table__
     attempt_id = seeded_job.attempt_id
     failed = _accept_update(db_session, table, attempt_id, _execution_values("failed", ERROR_DETAILS))
     assert failed["recovery_json"] is None
-    resolution = {
-        "resolution": decision,
-        "resolved_at": failed["ended_at"].isoformat(),
-        "resolved_by": "system",
-    }
-    if decision == "confirmed_completed":
-        resolution.update(source_step_run_id=str(uuid4()), reconciliation_ticket_id=str(uuid4()))
-    saved = _accept_update(db_session, table, attempt_id, {"recovery_json": resolution})
-    assert saved["recovery_json"] == resolution
+    resolution = RecoveryResolution(
+        resolution=decision,
+        resolved_at=failed["ended_at"],
+        resolved_by="system",
+        source_step_run_id=None if decision == "expired_ownership_released" else uuid4(),
+        reconciliation_ticket_id=uuid4() if decision == "confirmed_completed" else None,
+    )
+    payload = resolution.model_dump(mode="json")
+    saved = _accept_update(db_session, table, attempt_id, {"recovery_json": payload})
+    assert saved["recovery_json"] == payload
+    assert RecoveryResolution.model_validate(saved["recovery_json"]) == resolution
     for field in ("status", "ended_at", "error_json"):
         assert saved[field] == failed[field]
 

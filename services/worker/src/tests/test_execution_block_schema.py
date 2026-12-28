@@ -180,6 +180,34 @@ def test_created_at_normalised_to_utc(block_data, value):
     assert block.model_dump(mode="json")["created_at"] == "2026-12-23T02:00:00Z"
 
 
+@pytest.mark.parametrize("policy", ["retry", "reconcile", "manual"])
+@pytest.mark.parametrize("seconds", [0, 30])
+def test_not_before_round_trip(block_data, policy, seconds):
+    block_data.update(policy=policy, not_before=f"2026-12-23T13:00:{seconds:02d}+11:00")
+    block = ExecutionBlock.model_validate(block_data)
+    assert block.not_before == block.created_at + timedelta(seconds=seconds)
+    saved = block.model_dump(mode="json")
+    assert saved["not_before"] == f"2026-12-23T02:00:{seconds:02d}Z"
+    assert ExecutionBlock.model_validate(saved) == block
+    assert ExecutionBlock.model_validate_json(block.model_dump_json()) == block
+
+
+def test_no_delay_preserves_legacy_json(block_data):
+    original = ExecutionBlock.model_validate(block_data)
+    assert original.not_before is None
+    assert original.model_dump(mode="json") == block_data
+    assert ExecutionBlock(**block_data, not_before=None).model_dump(mode="json") == block_data
+
+
+@pytest.mark.parametrize("value", [
+    "2026-12-23T12:59:59+11:00", "2026-12-23T02:00:00", "2026-12-23",
+    "invalid", "1797991200", 1797991200, True, datetime(2026, 12, 23, 2),
+])
+def test_invalid_not_before(block_data, value):
+    with pytest.raises(ValidationError, match="not_before"):
+        ExecutionBlock(**block_data, not_before=value)
+
+
 @pytest.mark.parametrize("field", ["status", "retryable", "retry_count", "reason_code", "state_data"])
 def test_unknown_fields_not_allowed(block_data, field):
     block_data[field] = True

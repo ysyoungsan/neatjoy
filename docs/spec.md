@@ -649,13 +649,13 @@ Only the first three rows require structural changes. The 22 entities in section
 | [JobAttempt](../packages/backend_core/db/models/job_attempt.py) | Revision `2f5169d95e06` adds nullable JSONB `recovery_json`. Revision `8482c6e65778` removes `purpose` and `ck_job_attempts_purpose`. Deploy after retiring the Worker's purpose checks. Downgrade restores `reconciliation` for linked RecoveryAction targets and defaults all other attempts to `execution`. |
 | [State](../packages/backend_core/db/models/state.py) | Revision `3472726fb279` replaces `uq_states_ticket_id` with `uq_states_ticket_version` on `(ticket_id, version)`. The JSON shape stays unchanged. The Worker changes in section 6 are pending. |
 | RecoveryAction | The model is retired. [Revision `636df00f59ee`](../migrations/database/versions/636df00f59ee_drop_recovery_actions.py) drops `neatjoy.recovery_actions` only when empty. Downgrade recreates the empty table with its original constraints, indexes, grants and access policy. |
-| [Ticket](../packages/backend_core/db/models/ticket.py) | Keep existing columns. Allow an optional timestamp `not_before` inside `execution_block` for delayed recovery. Use `request_json` and unique `request_key` for reconciliation. |
+| [Ticket](../packages/backend_core/db/models/ticket.py) | [ExecutionBlock](../packages/backend_core/schemas/execution_block.py) accepts an optional `not_before` at or after `created_at`. Omit it when there is no delay. Reaching that time leaves the Ticket blocked until recovery clears it. Use `request_json` and unique `request_key` for reconciliation. |
 | [TicketType](../packages/backend_core/db/models/ticket_type.py) and [Workflow](../packages/backend_core/db/models/workflow.py) | Configure the reconciliation Ticket type, Job plan and pinned Workflow as data. Use the same definition for automatic and owner requests. |
 | Job, [StepRun](../packages/backend_core/db/models/step_run.py) and [JobOutput](../packages/backend_core/db/models/job_output.py) | Keep their structures. Update history and output validation for the verified completion in section 9.4. |
 
 #### Where recovery history lives
 
-**Direct repair.** RecoveryService records the final decision on the interrupted Attempt. For example, this is the proposed `recovery_json` after a lease expires between Steps.
+**Direct repair.** Store one [RecoveryResolution](../packages/backend_core/schemas/recovery_resolution.py) on the original failed Attempt. Leave `recovery_json` SQL NULL until the issue is resolved. For example, releasing an expired lease between Steps requires no StepRun or reconciliation Ticket.
 
 ```json
 {
@@ -665,7 +665,7 @@ Only the first three rows require structural changes. The 22 entities in section
 }
 ```
 
-Include `source_step_run_id` for a Step resolution such as `step_retry_allowed` or `confirmed_completed`. Include `reconciliation_ticket_id` whenever an investigation supplied the evidence. Preserve `error_json`. Log unsuccessful internal repair attempts separately. The proposed database check permits SQL NULL on any Attempt and a JSON object only on a failed Attempt.
+Both `step_retry_allowed` and `confirmed_completed` require `source_step_run_id`. Include `reconciliation_ticket_id` for an investigated retry and always for confirmed completion. A finding of `confirmed_no_effect` still requires the retry checks in section 9.4. Use a nonblank `resolved_by` and a timezone-aware `resolved_at`. Both JSON contracts store timestamps in UTC. Preserve `error_json` and log unsuccessful internal repair attempts separately.
 
 **Reconciliation.** The original Ticket T1 stays blocked while the reconciliation Ticket T2 investigates. Store the original Ticket, Job, Attempt, StepRun, exact block ID and initiator in T2's request. Deduplicate requests using a stable key such as `reconciliation:<block_id>`. T2 uses normal execution and has its own State, JobAttempts, StepRuns and evidence. A manual block requires an authorised owner request. Reuse T2 for additional evidence and escalate unresolved failures without spawning a chain of Tickets.
 

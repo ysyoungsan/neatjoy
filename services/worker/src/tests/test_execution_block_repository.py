@@ -209,6 +209,18 @@ def test_clear_requires_existing_block(case):
     assert_no_write(case, None)
 
 
+@pytest.mark.parametrize("new_time", [None, "2026-12-23T00:01:00Z"])
+def test_clear_rejects_removed_or_changed_schedule(case, new_time):
+    expected = case.block.model_copy(update={"not_before": case.block.created_at + timedelta(seconds=30)})
+    actual = case.block.model_dump(mode="json")
+    if new_time is not None:
+        actual["not_before"] = new_time
+    save_block(case, actual)
+    with pytest.raises(ValueError, match="Ticket execution block has changed"):
+        case.repository.clear_execution_block(case.ticket_id, expected)
+    assert_no_write(case, actual)
+
+
 @pytest.mark.parametrize("change", ["id", "missing_id", "created_at", "error_code", "error_message", "job_id", "new_field", "missing_field", "policy", "empty", "json_null"])
 def test_clear_rejects_changed_or_invalid_block(case, change):
     before = case.block.model_dump(mode="json")
