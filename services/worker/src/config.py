@@ -36,32 +36,56 @@ class RecoveryBudgetConfig:
         return cls(**values)
 
 
+_TIMING_FIELDS = (
+    "poll_interval_seconds",
+    "lease_duration_seconds",
+    "renewal_interval_seconds",
+    "database_timeout_seconds",
+    "lifecycle_timeout_seconds",
+)
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
 
     openai_api_key: str = field(repr=False)
     poll_interval_seconds: int = 30
     recovery_budget: RecoveryBudgetConfig = field(default_factory=RecoveryBudgetConfig)
+    lease_duration_seconds: int = 60
+    renewal_interval_seconds: int = 15
+    database_timeout_seconds: int = 5
+    lifecycle_timeout_seconds: int = 10
+
+    def __post_init__(self) -> None:
+        for name in _TIMING_FIELDS:
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"WORKER_{name.upper()} must be positive whole seconds")
+        if self.renewal_interval_seconds + self.database_timeout_seconds >= self.lease_duration_seconds:
+            raise ValueError(
+                "WORKER_LEASE_DURATION_SECONDS must exceed the sum of "
+                "WORKER_RENEWAL_INTERVAL_SECONDS and WORKER_DATABASE_TIMEOUT_SECONDS"
+            )
 
     @classmethod
-    def from_env(cls) -> "WorkerConfig":
-
+    def from_env(cls, *, require_openai_key: bool = True) -> "WorkerConfig":
         openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
 
-        if not openai_api_key:
+        if require_openai_key and not openai_api_key:
             raise RuntimeError("OPENAI_API_KEY is required")
 
-        poll_interval_seconds = int(
-            os.getenv("WORKER_POLL_INTERVAL_SECONDS", "30")
-        )
-
-        if poll_interval_seconds <= 0:
-            raise ValueError(
-                "WORKER_POLL_INTERVAL_SECONDS must be positive"
-            )
+        overrides = {}
+        for name in _TIMING_FIELDS:
+            env_name = f"WORKER_{name.upper()}"
+            value = os.getenv(env_name)
+            if value is not None:
+                try:
+                    overrides[name] = int(value)
+                except ValueError:
+                    raise ValueError(f"{env_name} must be positive whole seconds") from None
 
         return cls(
             openai_api_key=openai_api_key,
-            poll_interval_seconds=poll_interval_seconds,
             recovery_budget=RecoveryBudgetConfig.from_env(),
+            **overrides,
         )

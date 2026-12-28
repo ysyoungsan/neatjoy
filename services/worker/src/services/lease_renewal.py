@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
+from config import WorkerConfig
 
 
 class LeaseRenewalError(RuntimeError):
@@ -37,34 +38,20 @@ class LeaseRenewalService:
         session_factory: Callable[[], Session],
         claim: ClaimedJobAttempt,
         *,
-        lease_duration_seconds: int = 60,
-        renewal_interval_seconds: int = 15,
-        database_timeout_seconds: int = 5,
-        lifecycle_timeout_seconds: int = 10,
+        config: WorkerConfig,
     ):
-        for name, value in (
-            ("lease_duration_seconds", lease_duration_seconds),
-            ("renewal_interval_seconds", renewal_interval_seconds),
-            ("database_timeout_seconds", database_timeout_seconds),
-            ("lifecycle_timeout_seconds", lifecycle_timeout_seconds),
-        ):
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        if renewal_interval_seconds + database_timeout_seconds >= lease_duration_seconds:
-            raise ValueError("Lease duration must exceed renewal interval plus database timeout")
-
         self._session_factory = session_factory
         self._claim_args = dict(
             ticket_id=claim.state_data.ticket.id,
             job_id=claim.job_id,
             job_attempt_id=claim.job_attempt_id,
             lease_token=claim.lease_token,
-            lease_duration_seconds=lease_duration_seconds,
+            lease_duration_seconds=config.lease_duration_seconds,
         )
-        self._duration = lease_duration_seconds
-        self._interval = renewal_interval_seconds
-        self._db_timeout = f"{database_timeout_seconds * 1000}ms"
-        self._lifecycle_timeout = lifecycle_timeout_seconds
+        self._duration = config.lease_duration_seconds
+        self._interval = config.renewal_interval_seconds
+        self._db_timeout = f"{config.database_timeout_seconds * 1000}ms"
+        self._lifecycle_timeout = config.lifecycle_timeout_seconds
 
         self._lock = Lock()
         self._stop = Event()

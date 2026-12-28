@@ -13,6 +13,7 @@ from backend_core.db.models.input_request import InputRequest
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.schemas.workflow import StepResult
+from config import WorkerConfig
 from executors.step_executor import MISSING_INPUT
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
@@ -38,7 +39,9 @@ def _manager(factory, first, second, *, retry_safe=False, **kwargs):
     registry = HandlerRegistry()
     registry.register("validate_request", first, retry_safe=retry_safe)
     registry.register("generate_quote", second)
-    return JobFlowManager(factory, registry, worker_id="manager-test", **kwargs)
+    return JobFlowManager(
+        factory, registry, worker_id="manager-test", config=WorkerConfig(openai_api_key=""), **kwargs,
+    )
 
 
 def _run(manager, case, version=1, **kwargs):

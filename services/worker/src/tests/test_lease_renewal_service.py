@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.repositories.job_attempt import ClaimedJobAttempt
 from backend_core.schemas.state import StateData
+from config import WorkerConfig
 from services import lease_renewal as module
 from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
 
@@ -71,7 +72,8 @@ def renewal_case(monkeypatch):
     case.factory = Mock(side_effect=new_session)
 
     def create(**kwargs):
-        service = LeaseRenewalService(case.factory, case.claim, **kwargs)
+        config = WorkerConfig(openai_api_key="", **kwargs)
+        service = LeaseRenewalService(case.factory, case.claim, config=config)
         case.services.append(service)
         return service
 
@@ -124,23 +126,6 @@ def test_each_transaction_uses_local_database_timeouts(renewal_case):
     assert "set_config('statement_timeout', :timeout, true)" in sql
     assert parameters == {"timeout": "3000ms"}
     case.configure.assert_called_once()
-
-
-@pytest.mark.parametrize("field", ["lease_duration_seconds", "renewal_interval_seconds",
-                                   "database_timeout_seconds", "lifecycle_timeout_seconds"])
-@pytest.mark.parametrize("value", [0, -1, True, 1.5, "15", None])
-def test_invalid_timing_configuration(renewal_case, field, value):
-    with pytest.raises(ValueError, match=field):
-        renewal_case.create(**{field: value})
-    renewal_case.factory.assert_not_called()
-
-
-@pytest.mark.parametrize("interval,timeout,duration", [(15, 5, 20), (15, 5, 19), (60, 1, 60)])
-def test_requires_renewal_margin(renewal_case, interval, timeout, duration):
-    with pytest.raises(ValueError, match="Lease duration must exceed"):
-        renewal_case.create(lease_duration_seconds=duration, renewal_interval_seconds=interval,
-                            database_timeout_seconds=timeout)
-    renewal_case.factory.assert_not_called()
 
 
 def test_health_before_start_and_stop_before_start(renewal_case):

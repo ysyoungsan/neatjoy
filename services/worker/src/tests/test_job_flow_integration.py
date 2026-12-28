@@ -288,7 +288,12 @@ def test_unconfirmed_result_stops_with_running_record(db_session, unclaimed_job,
     os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
     reason="Real commits require the disposable PostgreSQL cluster",
 )
-def test_handlers_observe_committed_progress_without_execution_locks(postgres_engine):
+def test_handlers_observe_committed_progress_without_execution_locks(postgres_engine, monkeypatch):
+    monkeypatch.setenv("WORKER_LEASE_DURATION_SECONDS", "90")
+    monkeypatch.setenv("WORKER_RENEWAL_INTERVAL_SECONDS", "20")
+    monkeypatch.setenv("WORKER_DATABASE_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("WORKER_LIFECYCLE_TIMEOUT_SECONDS", "8")
+
     def factory():
         return Session(postgres_engine)
 
@@ -303,7 +308,7 @@ def test_handlers_observe_committed_progress_without_execution_locks(postgres_en
             reader.execute(select(Ticket.id).where(Ticket.id == case.ticket_id).with_for_update(nowait=True))
             rows = _read_execution_rows(reader, case.ticket_id)
             attempt, = rows["job_attempts"]
-            original_expiry = attempt["started_at"] + timedelta(seconds=JobFlowManager.LEASE_DURATION_SECONDS)
+            original_expiry = attempt["started_at"] + timedelta(seconds=90)
             observations.append((
                 rows["states"][-1]["version"],
                 attempt["status"],

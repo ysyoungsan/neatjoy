@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from config import WorkerConfig
 from handlers.registry import HandlerRegistry
 from managers import job_flow_manager as module
 from managers.job_flow_manager import JobAttemptCommitError, JobFlowManager
@@ -72,7 +73,9 @@ def lifecycle(monkeypatch):
     monkeypatch.setattr(module, "JobFlow", constructor)
     handlers = HandlerRegistry()
     verifier = Mock()
-    manager = JobFlowManager(factory, handlers, worker_id="worker", verify_reconciliation=verifier)
+    config = WorkerConfig(openai_api_key="", lease_duration_seconds=87, renewal_interval_seconds=11,
+                          database_timeout_seconds=4, lifecycle_timeout_seconds=7)
+    manager = JobFlowManager(factory, handlers, worker_id="worker", config=config, verify_reconciliation=verifier)
 
     def run(**kwargs):
         return manager.run_job(
@@ -82,8 +85,18 @@ def lifecycle(monkeypatch):
     return SimpleNamespace(
         events=events, run=run, repo=repo, repository=repository, flow=flow, constructor=constructor,
         heartbeat=heartbeat, renewal=renewal, commit=commit, close=close, sessions=sessions,
-        handlers=handlers, verifier=verifier,
+        handlers=handlers, verifier=verifier, config=config,
     )
+
+
+def test_manager_rejects_unsafe_configuration_before_claim(monkeypatch):
+    monkeypatch.setenv("WORKER_LEASE_DURATION_SECONDS", "60")
+    monkeypatch.setenv("WORKER_RENEWAL_INTERVAL_SECONDS", "15")
+    monkeypatch.setenv("WORKER_DATABASE_TIMEOUT_SECONDS", "45")
+    factory = Mock()
+    with pytest.raises(ValueError, match="WORKER_LEASE_DURATION_SECONDS must exceed"):
+        JobFlowManager(factory, HandlerRegistry(), worker_id="worker")
+    factory.assert_not_called()
 
 
 def test_commit_then_renew_then_run_then_stop_then_release(lifecycle):
@@ -100,7 +113,8 @@ def test_commit_then_renew_then_run_then_stop_then_release(lifecycle):
     claim = c.repo.claim_job.call_args.kwargs
     assert claim["expected_state_version"] == 1
     assert claim["job_attempt_id"] != claim["lease_token"]
-    assert claim["lease_duration_seconds"] == c.renewal.call_args.kwargs["lease_duration_seconds"]
+    assert claim["lease_duration_seconds"] == c.config.lease_duration_seconds
+    assert c.renewal.call_args.kwargs["config"] is c.config
     assert c.renewal.call_args.args[1].job_attempt_id == claim["job_attempt_id"]
     ownership = {k: claim[k] for k in ("job_attempt_id", "job_id", "ticket_id", "lease_token")}
     c.repo.finalise_attempt.assert_called_once_with(**ownership, expected_state_version=6, error=None)

@@ -10,6 +10,7 @@ from backend_core.repositories.claim import VerifyReconciliation
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import InputSource
+from config import WorkerConfig
 from executors.step_executor import InputResolver, StepExecutor
 from flows.job_flow import JobFlow
 from handlers.registry import HandlerRegistry
@@ -30,19 +31,19 @@ class JobAttemptCommitError(RuntimeError):
 class JobFlowManager:
     """Run one candidate. Discovery, recovery and successor selection belong to the caller."""
 
-    LEASE_DURATION_SECONDS = 60
-
     def __init__(
         self,
         session_factory: Callable[[], Session],
         handlers: HandlerRegistry,
         *,
         worker_id: str,
+        config: WorkerConfig | None = None,
         input_resolvers: Mapping[InputSource, InputResolver] | None = None,
         verify_reconciliation: VerifyReconciliation | None = None,
     ):
         self._session_factory = session_factory
         self._worker_id = worker_id
+        self._config = config if config is not None else WorkerConfig.from_env(require_openai_key=False)
         self._handlers = handlers
         self._executor = StepExecutor(handlers, input_resolvers)
         self._verify_reconciliation = verify_reconciliation
@@ -73,7 +74,7 @@ class JobFlowManager:
                 expected_state_version=expected_state_version,
                 expected_previous_attempt_id=expected_previous_attempt_id,
                 wait_response_id=wait_response_id,
-                lease_duration_seconds=self.LEASE_DURATION_SECONDS,
+                lease_duration_seconds=self._config.lease_duration_seconds,
             )
 
         result = self._execute(claim)
@@ -96,9 +97,7 @@ class JobFlowManager:
         return result
 
     def _execute(self, claim: ClaimedJobAttempt) -> JobResult:
-        heartbeat = LeaseRenewalService(
-            self._session_factory, claim, lease_duration_seconds=self.LEASE_DURATION_SECONDS,
-        )
+        heartbeat = LeaseRenewalService(self._session_factory, claim, config=self._config)
         try:
             # start() waits for a confirmed renewal in an independent session.
             heartbeat.start()

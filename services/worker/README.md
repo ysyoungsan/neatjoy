@@ -1,10 +1,25 @@
 # NeatJoy Worker
 
-The Worker runs one deterministic CrewAI startup Flow. It checks its PostgreSQL connection and exits. The check needs a database connection and runs without OpenAI credentials.
+The startup command validates [WorkerConfig](src/config.py) and exits. It runs without a database connection or OpenAI credentials. Job discovery and dispatch are separate from this check.
+
+## JobAttempt lease settings
+
+For Docker Compose, set these variables in `services/worker/.env` using the [example](.env.example). For direct Python runs, set them in the shell environment. Restart the Worker to apply changes.
+
+| Environment variable | Default in seconds | Purpose |
+| --- | ---: | --- |
+| `WORKER_LEASE_DURATION_SECONDS` | 60 | Lease duration for the initial claim and every renewal |
+| `WORKER_RENEWAL_INTERVAL_SECONDS` | 15 | Time between renewal starts |
+| `WORKER_DATABASE_TIMEOUT_SECONDS` | 5 | Lock and statement timeouts for each renewal transaction |
+| `WORKER_LIFECYCLE_TIMEOUT_SECONDS` | 10 | Maximum wait for heartbeat startup or shutdown |
+
+All four values must be positive whole seconds. The lease duration must exceed the renewal interval plus the database timeout. With the default interval and database timeout, the shortest valid lease is 21 seconds.
 
 ## Run locally
 
-Use Python 3.13 to match the [Docker image](Dockerfile). Start the [local database](../../infra/local/README.md) and set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file. Run these commands from the repository root.
+Use Python 3.13 to match the [Docker image](Dockerfile). Run these commands from the repository root.
+
+When running Jobs against the [local database](../../infra/local/README.md), set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file.
 
 ### Windows PowerShell
 
@@ -38,10 +53,10 @@ docker compose -f infra/local/docker-compose.yml run --build --rm worker
 A successful run prints the following message and exits with code `0`.
 
 ```text
-Worker startup flow completed successfully. PostgreSQL connection verified.
+Worker configuration validated.
 ```
 
-If the database check fails, the Worker exits with code `1`. Immediately after the Worker command returns, enter `$LASTEXITCODE` in PowerShell or `echo $?` in a macOS or Linux shell to see the exit code.
+Invalid settings produce an error naming the affected variables and exit code `1`. Immediately after the Worker command returns, enter `$LASTEXITCODE` in PowerShell or `echo $?` in a macOS or Linux shell to see the exit code.
 
 ## Run the full Worker test suite
 
