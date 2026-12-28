@@ -1,14 +1,17 @@
 """Caller-transaction-owned normal JobAttempt lifecycle operations."""
 
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
+from backend_core.db.models.job_output import JobOutput
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
@@ -17,6 +20,7 @@ from backend_core.schemas.state import StateData
 from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
 
+from .claim import VerifyReconciliation, check_history, check_wait_response, entry_step
 from .state import StateRepository
 
 
@@ -29,6 +33,7 @@ class ClaimedJobAttempt:
     lease_expires_at: datetime
     state_version: int
     state_data: StateData
+    wait_response_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,7 @@ class FinalisedJobAttempt:
 class JobAttemptRepository:
     """Manage durable JobAttempt ownership.
 
-    Supports first execution claims on an initialised, in-progress Ticket,
+    Supports first execution and resumption on an in-progress Ticket,
     normal lease renewal, and normal finalisation after StepRunRepository
     has persisted logical Job progress. Renewal and finalisation do not
     advance State.
@@ -54,8 +59,14 @@ class JobAttemptRepository:
     and token before taking further action (future recovery service).
     """
 
-    def __init__(self, session: Session):
+    def __init__(
+        self, session: Session, *,
+        supports_retry: Callable[[str], bool] | None = None,
+        verify_reconciliation: VerifyReconciliation | None = None,
+    ):
         self._session = session
+        self._supports_retry = supports_retry
+        self._verify_reconciliation = verify_reconciliation
         self._states = StateRepository(session)
 
     def claim_job(
@@ -68,8 +79,14 @@ class JobAttemptRepository:
         worker_id: str,
         expected_state_version: int,
         lease_duration_seconds: int,
+        expected_previous_attempt_id: UUID | None = None,
+        wait_response_id: UUID | None = None,
     ) -> ClaimedJobAttempt:
-        """Claim a Job for its first normal execution; flush, never commit.
+        """Claim a first execution or resume the exact observed Attempt.
+
+        A business wait also requires the matching persisted response ID.
+        A claim after repair keeps the current State version. The expected
+        Attempt guards against a stale claim at that same version.
 
         The caller must generate fresh UUIDs for job_attempt_id and
         lease_token before submission and retain them to investigate an
@@ -82,6 +99,10 @@ class JobAttemptRepository:
 
         if not isinstance(job_id, UUID):
             raise TypeError("job_id must be a UUID")
+        for field, value in (("expected_previous_attempt_id", expected_previous_attempt_id),
+                             ("wait_response_id", wait_response_id)):
+            if value is not None and not isinstance(value, UUID):
+                raise TypeError(f"{field} must be a UUID")
         duration = self.validate_claim_request(
             ticket_id=ticket_id, job_attempt_id=job_attempt_id, lease_token=lease_token,
             worker_id=worker_id, expected_state_version=expected_state_version,
@@ -116,9 +137,15 @@ class JobAttemptRepository:
             raise ValueError("Previous Jobs are not completed")
         if any(item.outcome == "declined" for item in progress.jobs[:index]):
             raise ValueError("Previous Job has declined outcome")
-        if job.status != "idle":
-            raise ValueError("Job is not idle; recovery or resumption may be required")
-        if any(step.status != "idle" for step in job.steps):
+        if job.status != "idle" and expected_previous_attempt_id is None:
+            raise ValueError("Job is not idle; resumption requires the previous JobAttempt ID")
+        if job.status not in ("idle", "waiting", "running"):
+            raise ValueError("Job is terminal")
+        if job.status == "idle" and expected_previous_attempt_id is not None:
+            raise ValueError("Idle Job cannot be resumed")
+        if job.status == "waiting" and wait_response_id is None:
+            raise ValueError("A waiting Job requires a response ID")
+        if job.status == "idle" and any(step.status != "idle" for step in job.steps):
             raise ValueError("First claim requires all Job Steps to be idle")
         if any(step.status in ("running", "waiting", "failed")
                for item in progress.jobs[:index] for step in item.steps):
@@ -137,62 +164,134 @@ class JobAttemptRepository:
         ).all()
         if dict(records) != {item.id: item.workflow_id for item in progress.jobs}:
             raise ValueError("Persisted Jobs do not match State")
-        workflow_record = session.get(Workflow, job.workflow_id, populate_existing=True)
-        if workflow_record is None:
+        workflow_ids = {item.workflow_id for item in progress.jobs}
+        workflows = {
+            key: WorkflowDefinition.model_validate(definition)
+            for key, definition in session.execute(
+                select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
+            ).all()
+        }
+        if workflows.keys() != workflow_ids:
             raise LookupError("Workflow not found")
-        workflow = WorkflowDefinition.model_validate(workflow_record.definition)
-        if [step.key for step in workflow.steps] != [step.key for step in job.steps]:
-            raise ValueError("Workflow and State steps do not match")
-        # For an untouched Job the validated, forward-only definition always
-        # starts at its first Step. JobFlow handles later routing.
+        entries = {item.id: entry_step(workflows[item.workflow_id], item) for item in progress.jobs}
+        step = entries[job_id]
+        if step is None:
+            raise ValueError("Job has no eligible Step")
 
-        # 3. Inspect conflicting Attempts across the whole Ticket. Lock in
-        # stable order. Expired running Attempts are still conflicts; do not
-        # take over or reinterpret them as safe retries. Any history on an
-        # idle current/future Job requires recovery or consistency review.
+        # 3. Serialise ownership across all Jobs. An expired live row still
+        # blocks a claim, even if the last Step already saved its result.
         job_ids = [item.id for item in progress.jobs]
-        unstarted_ids = [item.id for item in progress.jobs[index:]]
-        conflicts = session.execute(
-            select(JobAttempt.id, JobAttempt.job_id, JobAttempt.status, JobAttempt.ended_at)
-            .where(JobAttempt.job_id.in_(job_ids), or_(
-                JobAttempt.status == "running", JobAttempt.ended_at.is_(None),
-                JobAttempt.job_id.in_(unstarted_ids),
-            ))
+        attempts = session.scalars(
+            select(JobAttempt).where(JobAttempt.job_id.in_(job_ids))
             .order_by(JobAttempt.id).with_for_update(of=JobAttempt)
+            .execution_options(populate_existing=True)
         ).all()
-        if any(status == "running" or ended_at is None for _, _, status, ended_at in conflicts):
+        if any(a.status == "running" or a.ended_at is None for a in attempts):
             raise ValueError("Ticket has an unfinished JobAttempt; recovery required")
-        if conflicts:
-            raise ValueError("Idle Job has existing attempt history; recovery required")
+        history = defaultdict(list)
+        for attempt in attempts:
+            if attempt.id == job_attempt_id or attempt.lease_token == lease_token:
+                raise ValueError("A fresh JobAttempt ID and lease token are required")
+            history[attempt.job_id].append(attempt)
+        for item in progress.jobs:
+            prior = history[item.id]
+            if item.status == "idle" and prior:
+                raise ValueError("Idle Job has existing attempt history; recovery required")
+            if item.status != "idle" and not prior:
+                raise ValueError("Missing JobAttempt history")
+            prior.sort(key=lambda a: a.attempt_no)
+            if any(a.attempt_no != number for number, a in enumerate(prior, 1)):
+                raise ValueError("Inconsistent JobAttempt numbering")
+            if any(a.status == "completed" or a.ended_at > b.started_at for a, b in zip(prior, prior[1:])):
+                raise ValueError("Inconsistent JobAttempt history")
+            if item.status == "completed" and prior[-1].status not in ("completed", "failed"):
+                raise ValueError("Previous Job has no completed result")
 
-        # Defence against a running StepRun under an already-ended Attempt.
-        # This is inconsistent history, not permission for a new claim.
-        unfinished_run_id = session.scalar(
-            select(StepRun.id)
-            .join(JobAttempt, StepRun.job_attempt_id == JobAttempt.id)
-            .where(JobAttempt.job_id.in_(job_ids), or_(
-                StepRun.status == "running", StepRun.ended_at.is_(None),
-            ))
-            .order_by(StepRun.id).limit(1).with_for_update(of=StepRun)
-        )
-        if unfinished_run_id is not None:
+        previous = history[job_id][-1] if history[job_id] else None
+        if previous is not None:
+            if previous.id != expected_previous_attempt_id:
+                raise ValueError("Previous JobAttempt mismatch")
+            if job.status == "running" and (previous.status != "failed" or previous.recovery_json is None):
+                raise ValueError("Missing recovery resolution")
+
+        runs = session.scalars(
+            select(StepRun).join(JobAttempt, StepRun.job_attempt_id == JobAttempt.id)
+            .where(JobAttempt.job_id.in_(job_ids))
+            .order_by(StepRun.id).with_for_update(of=StepRun)
+            .execution_options(populate_existing=True)
+        ).all()
+        if any(run.status == "running" or run.ended_at is None for run in runs):
             raise ValueError("Ticket has an unfinished StepRun; recovery required")
-
-        # 4. Use database time after all checks. Only the first claim is
-        # supported here, so attempt_no is 1, not an inferred retry count.
+        outputs = session.scalars(
+            select(JobOutput).where(JobOutput.job_id.in_(job_ids), JobOutput.id.in_(progress.outputs.values()))
+            .execution_options(populate_existing=True)
+        ).all() if progress.outputs else []
         now = session.scalar(select(func.clock_timestamp()))
-        data = progress.model_dump(mode="json")
-        data["jobs"][index]["status"] = "running"
-        updated = StateData.model_validate(data)
-        snapshot = self._states.stage_next(state, updated)
-
-        claim = self._stage_attempt(
-            job_id=job_id, job_attempt_id=job_attempt_id, attempt_no=1,
-            lease_token=lease_token, worker_id=worker_id, now=now, duration=duration,
-            state_version=snapshot.version, progress=updated,
+        reserved_run_id = check_history(
+            session, progress, workflows, attempts, runs, outputs, entries, now,
+            self._supports_retry, self._verify_reconciliation,
         )
+
+        # 4. Reserve the response by advancing only the selected wait to
+        # running/idle. Preserve the yielded run and original output IDs.
+        wait_id = None
+        if job.status == "waiting":
+            wait_id = next(s.step_run_id for s in job.steps if s.key == step.key)
+            if (previous.status not in ("yielded", "failed") or previous.recovery_json is not None
+                    or not any(r.id == wait_id and r.job_attempt_id == previous.id for r in runs)):
+                raise ValueError("Wait does not belong to the previous JobAttempt")
+        elif reserved_run_id is not None:
+            # Crash after accepting a response but before starting its Step.
+            # Only the original reservation can be resumed at this version.
+            before = self._states.at_version(ticket_id, state.version - 1)
+            prior = StateData.model_validate(before.data) if before is not None else None
+            if (prior is None or self._activate(prior, index, reserved_run_id) != progress):
+                raise ValueError("Missing prior wait reservation")
+            wait_id = reserved_run_id
+
+        if wait_id is not None:
+            if wait_response_id is None:
+                raise ValueError("Missing reserved response ID")
+            check_wait_response(session, ticket_id, step, wait_id, wait_response_id, outputs)
+        elif wait_response_id is not None:
+            raise ValueError("Unexpected wait response ID")
+
+        if job.status != "running":
+            progress = self._activate(progress, index, wait_id)
+            state = self._states.stage_next(state, progress)
+
+        # Resumption checks may have waited on business records. Grant the
+        # full lease from fresh database time, after all checks have passed.
+        if previous is not None:
+            now = session.scalar(select(func.clock_timestamp()))
+        attempt_no = previous.attempt_no + 1 if previous else 1
+        expires_at = now + duration
+        session.add(JobAttempt(
+            id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
+            status="running", started_at=now, ended_at=None,
+            worker_id=worker_id, lease_token=lease_token,
+            lease_expires_at=expires_at, error_json=None,
+        ))
         session.flush()
-        return claim
+        return ClaimedJobAttempt(
+            job_attempt_id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
+            lease_token=lease_token, lease_expires_at=expires_at,
+            state_version=state.version, state_data=progress, wait_response_id=wait_response_id,
+        )
+
+    @staticmethod
+    def _activate(progress: StateData, index: int, wait_id: UUID | None) -> StateData:
+        data = progress.model_dump(mode="json")
+        if index >= len(progress.jobs):
+            raise ValueError("Missing prior wait reservation")
+        job = data["jobs"][index]
+        if wait_id is not None:
+            selected = next((s for s in job["steps"] if s["step_run_id"] == str(wait_id)), None)
+            if job["status"] != "waiting" or not selected or selected["status"] != "waiting":
+                raise ValueError("Missing prior wait reservation")
+            selected.update(status="idle", step_run_id=None, outcome=None)
+        job["status"] = "running"
+        return StateData.model_validate(data)
 
     @staticmethod
     def validate_claim_request(
@@ -213,25 +312,6 @@ class JobAttemptRepository:
         if type(lease_duration_seconds) is not int or lease_duration_seconds < 1:
             raise ValueError("lease_duration_seconds must be a positive integer")
         return timedelta(seconds=lease_duration_seconds)
-
-    def _stage_attempt(
-        self, *, job_id: UUID, job_attempt_id: UUID, attempt_no: int,
-        lease_token: UUID, worker_id: str, now: datetime, duration: timedelta,
-        state_version: int, progress: StateData,
-    ) -> ClaimedJobAttempt:
-        """Construct and add ownership after the operation-specific checks."""
-        expires_at = now + duration
-        self._session.add(JobAttempt(
-            id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
-            status="running", started_at=now, ended_at=None,
-            worker_id=worker_id, lease_token=lease_token,
-            lease_expires_at=expires_at, error_json=None,
-        ))
-        return ClaimedJobAttempt(
-            job_attempt_id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
-            lease_token=lease_token, lease_expires_at=expires_at,
-            state_version=state_version, state_data=progress,
-        )
 
     def renew_lease(
         self,

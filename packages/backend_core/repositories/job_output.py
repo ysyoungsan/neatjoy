@@ -89,7 +89,7 @@ class JobOutputRepository:
                 raise ValueError(f"Undeclared output: {key}")
 
             value_identity = self._json_identity(value)
-            self._validate_reference_shape(definition, value)
+            self.validate_reference_shape(definition, value)
             previous_id = staged.state_data.outputs.get(key)
 
             if previous_id is not None:
@@ -190,7 +190,7 @@ class JobOutputRepository:
         return previous, producer
 
     @staticmethod
-    def _validate_reference_shape(definition: StepOutput, value: Any) -> None:
+    def validate_reference_shape(definition: StepOutput, value: Any) -> None:
         # Defence in depth: StepExecutor also validates these shapes.
         # Existence and business scope checks belong to the entity/file layer.
         if definition.type == "reference":

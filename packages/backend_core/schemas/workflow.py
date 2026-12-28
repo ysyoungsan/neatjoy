@@ -243,6 +243,29 @@ class WorkflowDefinition(Contract):
 
         return self
 
+    def resolve_transition(self, step_key: str, outcome: str | None = None) -> str:
+        """Use the same pinned transition for routing and replaying saved progress."""
+        for index, step in enumerate(self.steps):
+            if step.key == step_key:
+                break
+        else:
+            raise ValueError(f"Unknown step: {step_key}")
+
+        if step.transitions is not None:
+            if outcome is None or outcome not in step.transitions:
+                raise ValueError(f"{step_key}: missing or unknown outcome {outcome!r}")
+            target = step.transitions[outcome]
+        else:
+            if outcome is not None:
+                raise ValueError(f"{step_key}: unexpected outcome {outcome!r}")
+            target = step.next or "$next"
+
+        if target != "$next":
+            return target
+        if index + 1 < len(self.steps):
+            return self.steps[index + 1].key
+        return "$completed"
+
 
 class StepResult(Contract):
     """Represents the actual result of a Step execution."""

@@ -293,7 +293,7 @@ Each Ticket has one logical State represented by immutable versions. The Worker 
 - `outputs` references JobOutput IDs, never Approval/Quote/etc. IDs directly. Keep the actual reusable contents and business records in their own tables.
 - Use `outcome` only for conditional routing. A completed branching Step records the routing result. Normal completion also records it on the StepRun. A verified correction preserves the original failed StepRun and its null outcome (section 9.4).
 
-**Implementation status.** The [State model](../packages/backend_core/db/models/state.py) and [migration 3472726fb279](../migrations/database/versions/3472726fb279_version_immutable_ticket_states.py) implement immutable versions. PostgreSQL locks the Ticket and checks that each insert supplies the next version. It rejects updates, deletes and truncation. Normal execution and [recovery](../packages/backend_core/repositories/recovery.py) use the [State repository](../packages/backend_core/repositories/state.py) to read the latest snapshot under the Ticket lock. First claim, Step start and Step finalisation each append a snapshot in the same transaction as their execution records. Lease renewal and Attempt finalisation preserve the current version.
+**Implementation status.** The [State model](../packages/backend_core/db/models/state.py) and [migration 3472726fb279](../migrations/database/versions/3472726fb279_version_immutable_ticket_states.py) implement immutable versions. PostgreSQL locks the Ticket and checks that each insert supplies the next version. It rejects updates, deletes and truncation. Normal execution and [recovery](../packages/backend_core/repositories/recovery.py) use the [State repository](../packages/backend_core/repositories/state.py) to read the latest snapshot under the Ticket lock. First claim, acceptance of a wait response, Step start and Step finalisation each append a snapshot in the same transaction as their execution records. Claiming an already repaired running Job, lease renewal and Attempt finalisation preserve the current version.
 
 ### 6.1 Example State while waiting for quote acceptance
 
@@ -578,7 +578,13 @@ StepExecutionService checks the live execution lease and token, absence of a blo
 
 On `waiting`, `completed` or definitive `failed` progress, end the Attempt as `yielded`, `completed` or `failed` respectively. Only consider a successor after a successful result and confirmed release. If ownership is lost, stop new work and leave unfinished execution for recovery.
 
-**Implementation status.** The current [claim implementation](../packages/backend_core/repositories/job_attempt.py) supports first execution only. The [JobFlow router](../services/worker/src/flows/job_flow.py) currently stops at a waiting Step, so the resume path still needs integration.
+**Current claim implementation.** [JobAttemptRepository.claim_job](../packages/backend_core/repositories/job_attempt.py) accepts the expected State version for every claim. Resumption also requires `expected_previous_attempt_id`. The [claim checks](../packages/backend_core/repositories/claim.py) replay the pinned route and verify the execution history under the Ticket lock.
+
+- A first claim creates Attempt 1 and changes the Job to `running`.
+- A business wait requires `wait_response_id`. Supported evidence includes the recorded decision for the current Quote, a response to the selected InputRequest and a successful charge for the selected Payment and Appointment. The claim reserves that response by creating the next Attempt and appending a snapshot with the Job `running` and only the waiting Step reset to `idle`. The prior snapshot preserves the yielded StepRun ID. The [JobFlow router](../services/worker/src/flows/job_flow.py) can then select the same Step through normal routing. If the new Attempt expires before Step start, the next claim must verify the original reservation and response again after ownership repair.
+- An already repaired Job requires a verified resolution on the latest interrupted Attempt. The claim preserves its State version. Automatic retries require the pinned policy, delay, remaining Step budget and the registered handler's retry capability. Claims relying on a reconciliation Ticket stay blocked until the caller provides a trusted verifier for its evidence.
+
+The repository flushes the Attempt and any new snapshot together. The caller owns commit and rollback. Worker discovery, orchestration, automated repair decisions and the reconciliation Ticket workflow remain separate work.
 
 ### 9.2 Consistency and recovery requirements
 

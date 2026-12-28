@@ -17,7 +17,6 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
-from backend_core.db.models.workflow import Workflow
 from backend_core.repositories.job_attempt import (
     ClaimedJobAttempt, FinalisedJobAttempt, JobAttemptRepository,
 )
@@ -32,36 +31,47 @@ def claim_case():
     workflow = WorkflowDefinition.model_validate({
         "schema_version": 2,
         "steps": [
-            {"key": "validate_request", "type": "function", "handler": "validate_request"},
+            {"key": "validate_request", "type": "function", "handler": "validate_request",
+             "transitions": {"done": "$completed", "valid": "generate_quote"}},
             {"key": "generate_quote", "type": "function", "handler": "generate_quote"},
         ],
     })
     steps = [{"key": s.key, "status": "idle"} for s in workflow.steps]
+    prior_run_id = uuid4()
     state = SimpleNamespace(ticket_id=ticket_id, version=5, data={
         "ticket": {"id": str(ticket_id), "type": "booking", "status": "in_progress"},
         "jobs": [
             {"id": str(previous_id), "workflow_id": str(workflow_id), "status": "completed",
-             "steps": [{"key": "prior", "status": "completed", "step_run_id": str(uuid4())}]},
+             "steps": [{"key": "validate_request", "status": "completed", "step_run_id": str(prior_run_id), "outcome": "done"},
+                       {"key": "generate_quote", "status": "skipped"}]},
             {"id": str(job_id), "workflow_id": str(workflow_id), "status": "idle", "steps": deepcopy(steps)},
             {"id": str(future_id), "workflow_id": str(workflow_id), "status": "idle", "steps": deepcopy(steps)},
         ],
-        "outputs": {"previous_output": str(uuid4())},
+        "outputs": {},
     })
     now = datetime(2026, 12, 23, tzinfo=timezone.utc)
     plan = Mock()
     plan.all.return_value = [(previous_id, workflow_id), (job_id, workflow_id), (future_id, workflow_id)]
+    previous = SimpleNamespace(id=uuid4(), job_id=previous_id, attempt_no=1, lease_token=uuid4(),
+                               status="completed", started_at=now, ended_at=now, recovery_json=None)
+    run = SimpleNamespace(id=prior_run_id, job_attempt_id=previous.id, status="completed",
+                          step_key="validate_request", operation_key=f"{previous_id}:validate_request",
+                          started_at=now, ended_at=now, outcome="done")
     conflicts = Mock()
-    conflicts.all.return_value = []
-    workflow_record = SimpleNamespace(definition=workflow.model_dump(mode="json"))
+    conflicts.all.return_value = [previous]
+    runs = Mock()
+    runs.all.return_value = [run]
+    definitions = Mock()
+    definitions.all.return_value = [(workflow_id, workflow.model_dump(mode="json"))]
     session = Mock(spec=Session)
     session.in_transaction.return_value = True
-    session.scalar.side_effect = [False, state, None, now]
-    session.execute.side_effect = [plan, conflicts]
-    session.get.return_value = workflow_record
+    session.scalar.side_effect = [False, state, now]
+    session.execute.side_effect = [plan, definitions]
+    session.scalars.side_effect = [conflicts, runs]
     return SimpleNamespace(
         repository=JobAttemptRepository(session), session=session, state=state,
-        workflow=workflow, workflow_record=workflow_record, now=now,
-        plan=plan, conflicts=conflicts, previous_id=previous_id, future_id=future_id,
+        workflow=workflow, definitions=definitions, now=now,
+        plan=plan, conflicts=conflicts, runs=runs, previous_id=previous_id, future_id=future_id,
         args={"ticket_id": ticket_id, "job_id": job_id, "job_attempt_id": uuid4(),
               "lease_token": uuid4(), "worker_id": "pytest-worker", "expected_state_version": 5,
               "lease_duration_seconds": 60},
@@ -92,7 +102,8 @@ def test_claim_job(claim_case, first_job):
         # Remove the completed predecessor from both State and the DB plan.
         case.state.data["jobs"].pop(0)
         case.plan.all.return_value.pop(0)
-        case.state.data["outputs"] = {}
+        case.conflicts.all.return_value = []
+        case.runs.all.return_value = []
     before = StateData.model_validate(case.state.data)
     result = case.repository.claim_job(**case.args)
     assert isinstance(result, ClaimedJobAttempt)
@@ -121,7 +132,7 @@ def test_claim_job(claim_case, first_job):
     assert all(step.status == "idle" for step in result.state_data.jobs[index].steps)
     assert result.state_data.ticket == before.ticket
     assert result.state_data.outputs == before.outputs
-    case.session.get.assert_called_once_with(Workflow, before.jobs[index].workflow_id, populate_existing=True)
+    case.definitions.all.assert_called_once_with()
     case.session.flush.assert_called_once_with()
     case.session.commit.assert_not_called()
     case.session.rollback.assert_not_called()
@@ -131,9 +142,10 @@ def test_claim_uses_ticket_state_attempt_run_lock_order(claim_case):
     case = claim_case
     case.repository.claim_job(**case.args)
     reads = [(call[0], call.args[0]) for call in case.session.mock_calls
-             if call[0] in ("scalar", "execute")]
-    assert len(reads) == 6
-    ticket, state, jobs, attempts, runs, clock = [sql(query) for _, query in reads]
+             if call[0] in ("scalar", "execute", "scalars")]
+    assert len(reads) == 7
+    ticket, state, jobs, workflows, attempts, runs, clock = [sql(query) for _, query in reads]
+    assert "NEATJOY.WORKFLOWS" in workflows
     assert "NEATJOY.TICKETS.EXECUTION_BLOCK IS NOT NULL" in ticket
     assert "FOR UPDATE" in ticket
     assert "ORDER BY NEATJOY.STATES.VERSION DESC" in state
@@ -145,7 +157,7 @@ def test_claim_uses_ticket_state_attempt_run_lock_order(claim_case):
     assert "CLOCK_TIMESTAMP()" in clock
     # Both conflict queries span all planned Jobs, not only the selected Job.
     all_ids = {case.previous_id, case.args["job_id"], case.future_id}
-    for query in (reads[3][1], reads[4][1]):
+    for query in (reads[4][1], reads[5][1]):
         params = query.compile(dialect=postgresql.dialect()).params
         assert any(isinstance(value, list) and set(value) == all_ids for value in params.values())
     assert reads[1][1].get_execution_options()["populate_existing"] is True
@@ -235,7 +247,7 @@ def test_claim_rejects_previous_decline(claim_case):
 
 
 @pytest.mark.parametrize("status", ["running", "waiting", "completed", "failed"])
-def test_claim_does_not_resume_or_recover(claim_case, status):
+def test_claim_without_previous_attempt_requires_idle_job(claim_case, status):
     claim_case.state.data["jobs"][1]["status"] = status
     reject(claim_case, ValueError, "Job is not idle")
 
@@ -249,7 +261,7 @@ def test_claim_requires_untouched_steps(claim_case, status):
 
 
 def test_claim_rejects_unresolved_previous_step(claim_case):
-    claim_case.state.data["jobs"][0]["steps"][0]["status"] = "running"
+    claim_case.state.data["jobs"][0]["steps"][0].update(status="running", outcome=None)
     reject(claim_case, ValueError, "Previous Job has unresolved Step progress")
 
 
@@ -277,12 +289,12 @@ def test_claim_validates_persisted_job_plan(claim_case, problem):
 
 
 def test_claim_requires_pinned_workflow(claim_case):
-    claim_case.session.get.return_value = None
+    claim_case.definitions.all.return_value = []
     reject(claim_case, LookupError, "Workflow not found")
 
 
 def test_claim_rejects_invalid_pinned_workflow(claim_case):
-    claim_case.workflow_record.definition = {"schema_version": 999, "steps": []}
+    claim_case.definitions.all.return_value[0][1].update(schema_version=999, steps=[])
     reject(claim_case, ValidationError, "schema_version")
 
 
@@ -297,7 +309,9 @@ def test_claim_rejects_workflow_step_mismatch(claim_case):
 def test_claim_rejects_unfinished_attempt_anywhere_on_ticket(claim_case, job_scope, status, ended):
     job_id = {"previous": claim_case.previous_id, "selected": claim_case.args["job_id"],
               "future": claim_case.future_id}[job_scope]
-    claim_case.conflicts.all.return_value = [(uuid4(), job_id, status, claim_case.now if ended else None)]
+    claim_case.conflicts.all.return_value.append(SimpleNamespace(
+        status=status, ended_at=claim_case.now if ended else None, job_id=job_id,
+    ))
     # No lease-expiry exception: any unfinished attempt is a conflict.
     reject(claim_case, ValueError, "unfinished JobAttempt")
     assert claim_case.session.scalar.call_count == 2
@@ -306,12 +320,14 @@ def test_claim_rejects_unfinished_attempt_anywhere_on_ticket(claim_case, job_sco
 @pytest.mark.parametrize("job_scope", ["selected", "future"])
 def test_claim_rejects_ended_attempt_history_on_idle_job(claim_case, job_scope):
     job_id = claim_case.args["job_id"] if job_scope == "selected" else claim_case.future_id
-    claim_case.conflicts.all.return_value = [(uuid4(), job_id, "failed", claim_case.now)]
+    claim_case.conflicts.all.return_value.append(SimpleNamespace(
+        id=uuid4(), job_id=job_id, status="failed", ended_at=claim_case.now, lease_token=uuid4(),
+    ))
     reject(claim_case, ValueError, "existing attempt history")
 
 
 def test_claim_rejects_unfinished_step_run(claim_case):
-    claim_case.session.scalar.side_effect = [False, claim_case.state, uuid4()]
+    claim_case.runs.all.return_value.append(SimpleNamespace(status="running", ended_at=None))
     reject(claim_case, ValueError, "unfinished StepRun")
 
 

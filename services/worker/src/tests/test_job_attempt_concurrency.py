@@ -325,3 +325,34 @@ def test_finalise_serialises_renewal_postgresql(postgres_engine, committed_uncla
             assert attempt["status"] == "yielded" and attempt["ended_at"] == ended.ended_at
             assert attempt["lease_expires_at"] == expected_expiry
             assert attempt["lease_token"] == case.lease_token
+
+@pytest.mark.parametrize("mode", ["wait", "repair"])
+def test_competing_resumptions_postgresql(postgres_engine, mode):
+    from .test_job_resumption import _custom_case, _input_wait, _next, _repair, _resume
+
+    with Session(postgres_engine) as a, Session(postgres_engine) as b:
+        with a.begin():
+            _configure_transaction(a)
+            case = _custom_case(a, {"type": "input_request"})
+            if mode == "wait":
+                response, version = _input_wait(a, case), 4
+            else:
+                _claim(a, case)
+                _repair(a, case)
+                response, version = None, 2
+        winner, contender = _next(case), _next(case)
+        with a.begin():
+            _configure_transaction(a)
+            claim = _resume(a, winner, case.attempt_id, version, response)
+            assert claim.attempt_no == 2
+            _assert_conflict(b, lambda: _resume(b, contender, case.attempt_id, version, response))
+        expected = "State version mismatch" if mode == "wait" else "unfinished JobAttempt"
+        with pytest.raises(ValueError, match=expected):
+            with b.begin():
+                _configure_transaction(b)
+                _resume(b, contender, case.attempt_id, version, response)
+        with b.begin():
+            rows = _read_execution_rows(b, case.ticket_id)
+            assert len(rows["states"]) == (5 if mode == "wait" else 2)
+            assert len(rows["job_attempts"]) == 2
+            assert [r["id"] for r in rows["job_attempts"] if r["status"] == "running"] == [winner.attempt_id]

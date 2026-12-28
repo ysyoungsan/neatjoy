@@ -295,41 +295,7 @@ class JobFlow(Flow[JobFlowState]):
         outcome: str | None = None,
     ) -> str:
 
-        for index, step in enumerate(workflow.steps):
-            if step.key == step_key:
-                break
-        else:
-            raise ValueError(f"Unknown step: {step_key}")
-
-        if step.transitions is not None:
-
-            if outcome is None or outcome not in step.transitions:
-                raise ValueError(
-                    f"{step_key}: missing or unknown outcome {outcome!r}"
-                )
-
-            target = step.transitions[outcome]
-
-        else:
-
-            if outcome is not None:
-                raise ValueError(
-                    f"{step_key}: unexpected outcome {outcome!r}"
-                )
-
-            target = step.next or "$next"
-
-        if target == "$next":
-
-            next_index = index + 1
-
-            if next_index < len(workflow.steps):
-                return workflow.steps[next_index].key
-
-            return "$completed"
-
-        return target
-    
+        return workflow.resolve_transition(step_key, outcome)
 
     def determine_eligible_step(
         self,

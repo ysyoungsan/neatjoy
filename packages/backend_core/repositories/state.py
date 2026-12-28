@@ -28,6 +28,13 @@ class StateRepository:
             .execution_options(populate_existing=True)
         )
 
+    def at_version(self, ticket_id: UUID, version: int) -> State | None:
+        """Read historical evidence, never use it as the current version guard."""
+        return self._session.scalar(
+            select(State).where(State.ticket_id == ticket_id, State.version == version)
+            .execution_options(populate_existing=True)
+        )
+
     def require_current(self, ticket_id: UUID, expected_version: int) -> State:
         """Compare against the latest snapshot, even if an older version exists."""
         if type(expected_version) is not int or expected_version < 1:
