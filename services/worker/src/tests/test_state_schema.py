@@ -337,18 +337,26 @@ def test_job_result_status_contract(state_data, status):
     )
     job = state_schema.JobProgress.model_validate(job_data)
 
-    result = JobResult(status=status, job=job)
+    result = JobResult(state_version=3, status=status, job=job)
 
     assert result.status == status
+    assert result.state_version == 3
     assert result.job == job
     assert JobResult.model_validate(result.model_dump(mode="json")) == result
+
+
+@pytest.mark.parametrize("version", [0, -1, None])
+def test_job_result_requires_a_positive_state_version(state_data, version):
+    job = StateData.model_validate(state_data).jobs[0]
+    with pytest.raises(ValidationError, match="state_version"):
+        JobResult(state_version=version, status="recovery_required", job=job)
 
 
 def test_job_result_does_not_accept_execution_history_status(state_data):
     state = StateData.model_validate(state_data)
 
     with pytest.raises(ValidationError, match="status"):
-        JobResult(status="yielded", job=state.jobs[0])
+        JobResult(state_version=3, status="yielded", job=state.jobs[0])
 
 
 # Ticket closure and Job business outcome
@@ -396,7 +404,7 @@ def test_completed_job_can_have_declined_outcome(state_data):
     job["steps"][-1].update(status="completed", outcome="declined")
 
     state = StateData.model_validate(state_data)
-    result = JobResult(status="completed", job=state.jobs[0])
+    result = JobResult(state_version=3, status="completed", job=state.jobs[0])
 
     assert state.ticket.closure_reason == "declined"
     assert result.job.status == "completed"
@@ -425,11 +433,11 @@ def test_old_declined_job_result_status_not_accepted(state_data):
     state = StateData.model_validate(state_data)
 
     with pytest.raises(ValidationError, match="status"):
-        JobResult(status="declined", job=state.jobs[0])
+        JobResult(state_version=3, status="declined", job=state.jobs[0])
 
 
 def test_job_result_cannot_disagree_with_job_progress(state_data):
     state = StateData.model_validate(state_data)
 
     with pytest.raises(ValidationError, match="must match the Job progress status"):
-        JobResult(status="completed", job=state.jobs[0])
+        JobResult(state_version=3, status="completed", job=state.jobs[0])

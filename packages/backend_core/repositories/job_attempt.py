@@ -16,7 +16,7 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.errors import ErrorData
-from backend_core.schemas.state import StateData
+from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
 
@@ -111,15 +111,7 @@ class JobAttemptRepository:
 
         # 1. Ticket first. A SQL predicate distinguishes absent row, SQL NULL
         # and any non-null block without depending on JSON or State parsing.
-        has_block = session.scalar(
-            select(Ticket.execution_block.is_not(None))
-            .where(Ticket.id == ticket_id)
-            .with_for_update()
-        )
-        if has_block is None:
-            raise LookupError("Ticket not found")
-        if has_block:
-            raise ValueError("Ticket execution is blocked")
+        self._lock_unblocked_ticket(ticket_id)
 
         # 2. State and the caller's optimistic snapshot.
         state = self._states.require_current(ticket_id, expected_state_version)
@@ -313,6 +305,90 @@ class JobAttemptRepository:
             raise ValueError("lease_duration_seconds must be a positive integer")
         return timedelta(seconds=lease_duration_seconds)
 
+    def _lock_unblocked_ticket(self, ticket_id: UUID) -> None:
+        has_block = self._session.scalar(
+            select(Ticket.execution_block.is_not(None))
+            .where(Ticket.id == ticket_id)
+            .with_for_update()
+        )
+        if has_block is None:
+            raise LookupError("Ticket not found")
+        if has_block:
+            raise ValueError("Ticket execution is blocked")
+
+    def _lock_owned_attempt(
+        self, ticket_id: UUID, job_id: UUID, job_attempt_id: UUID, lease_token: UUID,
+    ) -> JobAttempt:
+        # Scope the locked Attempt to its actual persisted Job and Ticket.
+        # Do not lock an unrelated Attempt while holding this Ticket's lock.
+        # Job ownership is immutable after initialisation. Refresh a cached
+        # ORM instance so old status, token or expiry cannot win.
+        attempt = self._session.scalar(
+            select(JobAttempt)
+            .join(Job, Job.id == JobAttempt.job_id)
+            .where(
+                JobAttempt.id == job_attempt_id,
+                JobAttempt.job_id == job_id,
+                Job.ticket_id == ticket_id,
+            )
+            .with_for_update(of=JobAttempt)
+            .execution_options(populate_existing=True)
+        )
+        if attempt is None:
+            raise LookupError("JobAttempt not found for Ticket and Job")
+        self.validate_lease_owner(attempt, lease_token=lease_token)
+        return attempt
+
+    def load_execution(self, claim: ClaimedJobAttempt) -> tuple[WorkflowDefinition, JobProgress, int]:
+        """Read the pinned Workflow and current progress for a committed live claim.
+
+        A fresh JobFlow can attach between Steps of the same Attempt. Never
+        fall back to the original claim snapshot or silently adopt a new owner.
+        """
+        session = self._session
+        if not session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        ticket_id = claim.state_data.ticket.id
+        self._lock_unblocked_ticket(ticket_id)
+        state = self._states.latest(ticket_id)
+        if state is None:
+            raise LookupError("State not found")
+        if state.version < claim.state_version:
+            raise ValueError("State precedes the claim")
+        progress = StateData.model_validate(state.data)
+        if progress.ticket.id != ticket_id or progress.ticket.status != "in_progress":
+            raise ValueError("Invalid Ticket progress for execution")
+        job = next((item for item in progress.jobs if item.id == claim.job_id), None)
+        if job is None or job.status == "idle":
+            raise ValueError("Claimed Job is missing or idle")
+
+        attempt = self._lock_owned_attempt(ticket_id, claim.job_id, claim.job_attempt_id, claim.lease_token)
+        if attempt.attempt_no != claim.attempt_no:
+            raise ValueError("JobAttempt number mismatch")
+
+        # A newer snapshot must never hide work already started on this
+        # Attempt. Earlier Attempts were checked when the Job was claimed.
+        selected = {s.key: (s.step_run_id, s.status, s.outcome) for s in job.steps}
+        runs = session.execute(
+            select(StepRun.step_key, StepRun.id, StepRun.status, StepRun.outcome)
+            .where(StepRun.job_attempt_id == attempt.id)
+        )
+        for key, run_id, status, outcome in runs:
+            logical_status = "waiting" if status == "yielded" else status
+            if selected.get(key) != (run_id, logical_status, outcome):
+                raise ValueError("State does not match this Attempt's StepRuns")
+
+        definition = session.scalar(
+            select(Workflow.definition)
+            .join(Job, Job.workflow_id == Workflow.id)
+            .where(Job.ticket_id == ticket_id, Job.id == job.id, Workflow.id == job.workflow_id)
+        )
+        if definition is None:
+            raise LookupError("Pinned Workflow not found for Job")
+        workflow = WorkflowDefinition.model_validate(definition)
+        self.require_live_lease(attempt, session.scalar(select(func.clock_timestamp())))
+        return workflow, job, state.version
+
     def renew_lease(
         self,
         *,
@@ -350,34 +426,9 @@ class JobAttemptRepository:
         duration = timedelta(seconds=lease_duration_seconds)
 
         # 1. The Ticket row serialises renewal, blocking and recovery.
-        has_block = session.scalar(
-            select(Ticket.execution_block.is_not(None))
-            .where(Ticket.id == ticket_id)
-            .with_for_update()
-        )
-        if has_block is None:
-            raise LookupError("Ticket not found")
-        if has_block:
-            raise ValueError("Ticket execution is blocked")
+        self._lock_unblocked_ticket(ticket_id)
 
-        # 2. Scope the locked Attempt to its actual persisted Job and Ticket.
-        # Do not lock an unrelated Attempt while holding this Ticket's lock.
-        # Job ownership is immutable after initialisation. Refresh a cached
-        # ORM instance so old status, token or expiry cannot win.
-        attempt = session.scalar(
-            select(JobAttempt)
-            .join(Job, Job.id == JobAttempt.job_id)
-            .where(
-                JobAttempt.id == job_attempt_id,
-                JobAttempt.job_id == job_id,
-                Job.ticket_id == ticket_id,
-            )
-            .with_for_update(of=JobAttempt)
-            .execution_options(populate_existing=True)
-        )
-        if attempt is None:
-            raise LookupError("JobAttempt not found for Ticket and Job")
-        self.validate_lease_owner(attempt, lease_token=lease_token)
+        attempt = self._lock_owned_attempt(ticket_id, job_id, job_attempt_id, lease_token)
 
         # Recheck expiry with database time after the locks, including equality.
         now = session.scalar(select(func.clock_timestamp()))
@@ -461,15 +512,7 @@ class JobAttemptRepository:
             ).model_dump(mode="json")
 
         # 1. Ticket first: only SQL NULL means there is no block.
-        has_block = session.scalar(
-            select(Ticket.execution_block.is_not(None))
-            .where(Ticket.id == ticket_id)
-            .with_for_update()
-        )
-        if has_block is None:
-            raise LookupError("Ticket not found")
-        if has_block:
-            raise ValueError("Ticket execution is blocked")
+        self._lock_unblocked_ticket(ticket_id)
 
         # 2. Refresh and validate the persistent State snapshot.
         state = self._states.require_current(ticket_id, expected_state_version)

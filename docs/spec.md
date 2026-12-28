@@ -584,7 +584,11 @@ On `waiting`, `completed` or definitive `failed` progress, end the Attempt as `y
 - A business wait requires `wait_response_id`. Supported evidence includes the recorded decision for the current Quote, a response to the selected InputRequest and a successful charge for the selected Payment and Appointment. The claim reserves that response by creating the next Attempt and appending a snapshot with the Job `running` and only the waiting Step reset to `idle`. The prior snapshot preserves the yielded StepRun ID. The [JobFlow router](../services/worker/src/flows/job_flow.py) can then select the same Step through normal routing. If the new Attempt expires before Step start, the next claim must verify the original reservation and response again after ownership repair.
 - An already repaired Job requires a verified resolution on the latest interrupted Attempt. The claim preserves its State version. Automatic retries require the pinned policy, delay, remaining Step budget and the registered handler's retry capability. Claims relying on a reconciliation Ticket stay blocked until the caller provides a trusted verifier for its evidence.
 
-The repository flushes the Attempt and any new snapshot together. The caller owns commit and rollback. Worker discovery, orchestration, automated repair decisions and the reconciliation Ticket workflow remain separate work.
+The repository flushes the Attempt and any new snapshot together. The caller owns commit and rollback.
+
+**Current JobFlow implementation.** [JobFlow](../services/worker/src/flows/job_flow.py) starts from a committed claim. [StepExecutionService](../services/worker/src/services/step_execution.py) reloads the pinned Workflow and latest State for that live Attempt, commits each StepRun start before invoking the handler and returns the committed result snapshot for routing. A fresh Flow can continue between Steps without repeating completed work. A Step still marked `running` requires recovery. The returned `JobResult.state_version` identifies the snapshot to check when ending the Attempt.
+
+The caller starts and stops lease renewal and finalises the Attempt. Worker discovery, manager orchestration, automated repair decisions and the reconciliation Ticket workflow remain separate work.
 
 ### 9.2 Consistency and recovery requirements
 

@@ -18,8 +18,7 @@ from backend_core.schemas.state import (
 
 
 # Worker-only result status. Recovery-required is a runtime disposition,
-# not a persisted Job status. Retain the result shape for the coordinated
-# JobFlow refactor; a business decline is a completed Job with an outcome.
+# not a persisted Job status. A business decline is a completed Job with an outcome.
 JobResultStatus = Literal[
     StepResultStatus,
     "recovery_required",
@@ -31,6 +30,7 @@ class JobResult(Contract):
 
     status: JobResultStatus
     job: JobProgress
+    state_version: int = Field(ge=1)
 
     @model_validator(mode="after")
     def validate_result(self):
@@ -54,6 +54,8 @@ class StepExecutionContext(Contract):
     job_id: RecordId
     job_attempt_id: RecordId
     lease_token: RecordId
+    wait_response_id: RecordId | None = None
+    operation_key: str | None = None
 
     @model_validator(mode="after")
     def validate_job(self):
