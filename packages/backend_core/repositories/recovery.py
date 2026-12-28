@@ -16,6 +16,7 @@ from backend_core.schemas.execution_block import ExecutionBlock
 
 from .execution_block import ExecutionBlockRepository
 from .job_attempt import FinalisedJobAttempt
+from .state import StateRepository
 
 
 class RecoveryRepository:
@@ -32,11 +33,7 @@ class RecoveryRepository:
         self._session = session
 
     def load_plan(self, ticket_id: UUID) -> tuple[State | None, dict[UUID, UUID]]:
-        state = self._session.scalar(
-            select(State).where(State.ticket_id == ticket_id)
-            .order_by(State.version.desc()).limit(1)
-            .execution_options(populate_existing=True)
-        )
+        state = StateRepository(self._session).latest(ticket_id)
         jobs = dict(self._session.execute(
             select(Job.id, Job.workflow_id).where(Job.ticket_id == ticket_id)
         ).all())

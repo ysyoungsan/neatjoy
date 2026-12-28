@@ -16,6 +16,7 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
 from .job_output import JobOutputRepository
+from .state import StateRepository
 
 from backend_core.schemas.state import (
     StateData,
@@ -71,6 +72,7 @@ class StepRunRepository:
 
     def __init__(self, session: Session):
         self._session = session
+        self._states = StateRepository(session)
 
     def _lock_unblocked_ticket(self, ticket_id: UUID) -> None:
         """Lock the Ticket and reject normal execution while a block exists.
@@ -113,19 +115,8 @@ class StepRunRepository:
         # 1. Lock Ticket.
         self._lock_unblocked_ticket(ticket_id)
 
-        # 2. Lock State and validate its version.
-        state = session.scalar(
-            select(State)
-            .where(State.ticket_id == ticket_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-
-        if state is None:
-            raise LookupError("State not found")
-
-        if state.version != expected_state_version:
-            raise ValueError("State version mismatch")
+        # 2. Read current progress under the Ticket lock.
+        state = self._states.require_current(ticket_id, expected_state_version)
 
         # 3. Lock JobAttempt and verify ownership.
         attempt = session.scalar(
@@ -252,7 +243,6 @@ class StepRunRepository:
             raise ValueError("Execution lease has expired")
 
         # 7. Insert the running StepRun and select it in State.
-        new_version = state.version + 1
         run = StepRun(
             job_attempt_id=job_attempt_id, step_key=step.key,
             status="running", outcome=None, operation_key=f"{job_id}:{step.key}",
@@ -265,10 +255,9 @@ class StepRunRepository:
             status="running", step_run_id=str(run.id), outcome=None,
         )
         updated = StateData.model_validate(data)
-        state.data = updated.model_dump(mode="json")
-        state.version = new_version
+        snapshot = self._states.stage_next(state, updated)
         session.flush()
-        return StartedStepRun(run.id, run.operation_key, new_version, updated)
+        return StartedStepRun(run.id, run.operation_key, snapshot.version, updated)
 
     def finalise_step_run(
         self,
@@ -312,17 +301,15 @@ class StepRunRepository:
             staged
         )
 
-        # 3. Update logical State progress.
-        updated_state = self._stage_state_update(
-            staged,
-            output_ids,
-        )
+        # 3. Append logical progress with the selected output IDs.
+        updated_state = self._build_next_state(staged, output_ids)
+        snapshot = self._states.stage_next(staged.state, updated_state)
 
         # 4. Flush all remaining database changes.
         self._session.flush()
 
         return FinalisedStepRun(
-            state_version=staged.state.version,
+            state_version=snapshot.version,
             state_data=updated_state,
         )
 
@@ -386,19 +373,8 @@ class StepRunRepository:
         # 2. Lock Ticket.
         self._lock_unblocked_ticket(ticket_id)
 
-        # 3. Lock State and verify version.
-        state = session.scalar(
-            select(State)
-            .where(State.ticket_id == ticket_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-
-        if state is None:
-            raise LookupError("State not found")
-
-        if state.version != expected_state_version:
-            raise ValueError("State version mismatch")
+        # 3. Read current progress under the Ticket lock.
+        state = self._states.require_current(ticket_id, expected_state_version)
 
         # 4. Verify JobAttempt ownership.
         attempt = session.scalar(
@@ -587,12 +563,12 @@ class StepRunRepository:
         )
 
 
-    def _stage_state_update(
+    def _build_next_state(
         self,
         staged: StagedStepRun,
         output_ids: dict[str, UUID],
     ) -> StateData:
-        """Stage logical progress and output selections without committing."""
+        """Build the next complete snapshot without changing the source."""
 
         if not self._session.in_transaction():
             raise RuntimeError(
@@ -737,14 +713,4 @@ class StepRunRepository:
         })
 
         # 8. Validate the entire updated State.
-        updated_state = StateData.model_validate(data)
-
-        updated_data = updated_state.model_dump(
-            mode="json"
-        )
-
-        # 9. Stage database changes.
-        state.data = updated_data
-        state.version += 1
-
-        return updated_state
+        return StateData.model_validate(data)

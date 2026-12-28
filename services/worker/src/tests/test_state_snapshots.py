@@ -1,10 +1,15 @@
 """PostgreSQL checks for immutable per-Ticket State history."""
 
+from uuid import uuid4
+
 import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from backend_core.db.models.state import State
+from backend_core.db.models.ticket import Ticket
+from backend_core.repositories.state import StateRepository
+from backend_core.schemas.state import StateData
 
 if __package__:
     from .test_execution_constraints import constraint_step_run_id
@@ -25,6 +30,22 @@ def test_state_defaults_to_version_one(db_session, seeded_job):
         db_session.flush()
         assert snapshot.version == 1
         assert snapshot.created_at is not None
+
+
+def test_state_rejects_another_tickets_progress(db_session, seeded_job):
+    ticket_id = seeded_job.ticket_id
+    states = StateRepository(db_session)
+    data = seeded_job.initial_state.model_dump(mode="json")
+    other_ticket_id = uuid4()
+    data["ticket"]["id"] = str(other_ticket_id)
+    with db_session.begin():
+        db_session.scalar(select(Ticket.id).where(Ticket.id == ticket_id).with_for_update())
+        current = states.require_current(ticket_id, 1)
+        with pytest.raises(ValueError, match="State Ticket mismatch"):
+            states.stage_next(current, StateData.model_validate(data))
+        db_session.flush()
+        assert states.latest(ticket_id).id == current.id
+        assert states.latest(other_ticket_id) is None
 
 
 def test_state_appends_without_changing_prior_snapshot(db_session, seeded_job, constraint_step_run_id):

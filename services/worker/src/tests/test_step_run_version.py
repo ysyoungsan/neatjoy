@@ -75,9 +75,10 @@ def _snapshot(session, case):
     run_table = StepRun.__table__
     output_table = JobOutput.__table__
 
-    state = session.execute(
+    states = session.execute(
         select(state_table).where(state_table.c.ticket_id == case.ticket_id)
-    ).mappings().one()
+        .order_by(state_table.c.version)
+    ).mappings().all()
     attempts = session.execute(
         select(attempt_table)
         .where(attempt_table.c.job_id == case.job_id)
@@ -100,7 +101,7 @@ def _snapshot(session, case):
     ).mappings().all()
 
     return deepcopy({
-        "state": dict(state),
+        "states": [dict(row) for row in states],
         "attempts": [dict(row) for row in attempts],
         "runs": [dict(row) for row in runs],
         "outputs": [dict(row) for row in outputs],
@@ -126,7 +127,7 @@ def _prepare(session, case, flow, phase):
         assert finalised.state_version == 3
 
     before = _read_snapshot(session, case)
-    progress = StateData.model_validate(before["state"]["data"])
+    progress = StateData.model_validate(before["states"][-1]["data"])
     attempt = before["attempts"][0]
     assert attempt["lease_token"] == case.lease_token
     assert attempt["status"] == "running"
@@ -142,7 +143,7 @@ def _prepare(session, case, flow, phase):
     assert progress.jobs[0].steps[1].status == "idle"
 
     if phase == "start":
-        assert before["state"]["version"] == 3
+        assert before["states"][-1]["version"] == 3
         assert progress == finalised.state_data
         assert before["runs"][0]["status"] == "completed"
         assert len(before["outputs"]) == 1
@@ -153,7 +154,7 @@ def _prepare(session, case, flow, phase):
         assert decision.step.key == "generate_quote"
     else:
         assert phase == "finalise"
-        assert before["state"]["version"] == 2
+        assert before["states"][-1]["version"] == 2
         assert progress == started.state_data
         assert before["runs"][0]["status"] == "running"
         assert before["runs"][0]["outcome"] is None
@@ -190,10 +191,11 @@ def _assert_version_rejected(session, case, operation, before):
 
 def _assert_success(session, case, phase, result, before):
     after = _read_snapshot(session, case)
-    old = StateData.model_validate(before["state"]["data"])
-    saved = StateData.model_validate(after["state"]["data"])
-    assert after["state"]["version"] == result.state_version
-    assert result.state_version == before["state"]["version"] + 1
+    assert after["states"][:-1] == before["states"]
+    old = StateData.model_validate(before["states"][-1]["data"])
+    saved = StateData.model_validate(after["states"][-1]["data"])
+    assert after["states"][-1]["version"] == result.state_version
+    assert result.state_version == before["states"][-1]["version"] + 1
     assert saved == result.state_data
     assert saved.ticket == old.ticket
     assert saved.jobs[0].id == case.job_id
@@ -250,7 +252,7 @@ def test_step_run_state_version_postgresql(
     case = seeded_job
     flow = JobFlow()
     started, before = _prepare(db_session, case, flow, phase)
-    expected_version = before["state"]["version"] + version_offset
+    expected_version = before["states"][-1]["version"] + version_offset
 
     def operation():
         return _operate(db_session, case, flow, phase, started, expected_version)
@@ -273,7 +275,7 @@ def test_reload_state_and_retry_postgresql(db_session, seeded_job):
     # finalisation has advanced State to version 3.
     stale_version = first_started.state_version
     assert stale_version == 2
-    assert before["state"]["version"] == 3
+    assert before["states"][-1]["version"] == 3
     _assert_version_rejected(
         db_session,
         case,
@@ -287,6 +289,7 @@ def test_reload_state_and_retry_postgresql(db_session, seeded_job):
     with db_session.begin():
         version, data = db_session.execute(
             select(State.version, State.data).where(State.ticket_id == case.ticket_id)
+            .order_by(State.version.desc()).limit(1)
         ).one()
         assert version == 3
         progress = StateData.model_validate(data)

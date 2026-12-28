@@ -1,12 +1,7 @@
-"""Real PostgreSQL concurrency tests for StepRunRepository.
+"""Opt-in StepRun concurrency tests on a disposable PostgreSQL cluster.
 
-Reuses postgres_engine from tests/conftest.py, NOT db_session.
-These tests commit unique local test records and delete only those records
-in a finally block using the separate migration-role connection.
-All seeding and repository execution use neatjoy_app.
-Run with the local Worker and API stopped.
-
-Opt in: NEATJOY_RUN_CONCURRENCY_TESTS=1
+NEATJOY_RUN_CONCURRENCY_TESTS=1 permits real commits from independent
+neatjoy_app sessions. The session fixture discards the entire cluster.
 """
 
 import os
@@ -15,7 +10,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -135,36 +130,6 @@ def _configure_transaction(session: Session) -> None:
     session.execute(text("SET LOCAL statement_timeout = '15s'"))
 
 
-def _check_cleanup_permissions(session: Session) -> None:
-    # Only check tables this fixture writes. No GRANT or schema changes.
-    # RLS can hide rows from DELETE even when a table grant exists, so
-    # reject active RLS for this committed-data fixture on the shared DB.
-    for model in (StepRun, State, JobAttempt, Job, Ticket, TicketType, Workflow):
-        table_name = model.__table__.fullname
-        can_select, can_delete, rls_active = session.execute(
-            text("""
-                SELECT
-                    has_table_privilege(
-                        current_user, CAST(:table_name AS regclass), 'SELECT'
-                    ),
-                    has_table_privilege(
-                        current_user, CAST(:table_name AS regclass), 'DELETE'
-                    ),
-                    row_security_active(CAST(:table_name AS regclass))
-            """),
-            {"table_name": table_name},
-        ).one()
-
-        if not can_select or not can_delete or rls_active:
-            pytest.fail(
-                f"Cannot guarantee cleanup of {table_name}: "
-                f"SELECT={can_select}, DELETE={can_delete}, active RLS={rls_active}. "
-                "No seed records have been inserted. "
-                "Use an isolated test database or an authorised cleanup "
-                "connection; do not expand production permissions for tests."
-            )
-
-
 def _seed_job(session: Session, case: CommittedJob) -> None:
     session.add(Workflow(
         id=case.workflow_id,
@@ -243,99 +208,15 @@ def _seed_job(session: Session, case: CommittedJob) -> None:
     session.flush()
 
 
-def _delete_job(session: Session, case: CommittedJob) -> None:
-    # These tests only start Steps; they never create JobOutputs.
-    # Delete in FK dependency order, using only fixture-generated IDs.
-    predicates = (
-        (StepRun, StepRun.job_attempt_id == case.attempt_id),
-        (State, State.id == case.state_id),
-        (JobAttempt, JobAttempt.id == case.attempt_id),
-        (Job, Job.id == case.job_id),
-        (Ticket, Ticket.id == case.ticket_id),
-        (TicketType, TicketType.id == case.ticket_type_id),
-        (Workflow, Workflow.id == case.workflow_id),
-    )
-    for model, predicate in predicates:
-        session.execute(delete(model).where(predicate))
-
-    # Confirm no test-owned records remain visible in the transaction.
-    for model, predicate in predicates:
-        assert session.scalar(
-            select(func.count()).select_from(model).where(predicate)
-        ) == 0, f"Cleanup failed for {model.__tablename__}"
-
-
 @pytest.fixture
-def committed_jobs(postgres_engine, concurrency_cleanup_engine):
-    """Two independent, committed Tickets, visible to both test sessions."""
-    url = postgres_engine.url
-    if (
-        url.get_backend_name() != "postgresql"
-        or url.host not in ("127.0.0.1", "localhost")
-        or url.port != 55322
-        or url.database != "postgres"
-        or url.username != "neatjoy_app"
-    ):
-        pytest.fail("Expected the local NeatJoy PostgreSQL app connection")
-
-    # Preflight both roles before inserting any committed test records.
+def committed_jobs(postgres_engine):
+    """Two independent, committed Tickets visible to both test sessions."""
+    cases = (_new_job(), _new_job())
     with Session(postgres_engine) as session, session.begin():
         _configure_transaction(session)
-        role, login, database = session.execute(
-            text("SELECT current_user, session_user, current_database()")
-        ).one()
-        assert role == login == "neatjoy_app"
-        assert database == "postgres"
-
-    with Session(concurrency_cleanup_engine) as session, session.begin():
-        _configure_transaction(session)
-        role, login, database = session.execute(
-            text("SELECT current_user, session_user, current_database()")
-        ).one()
-        assert role == login == "neatjoy_migrator"
-        assert database == "postgres"
-        _check_cleanup_permissions(session)
-
-    cases = (_new_job(), _new_job())
-
-    # UUIDs and prefixes make any interrupted run easy to identify.
-    # Run with pytest -s to see the identifiers immediately.
-    for case in cases:
-        print(
-            f"Concurrency fixture: {case.suffix}, "
-            f"ticket_id={case.ticket_id}",
-            flush=True,
-        )
-
-    try:
-        with Session(postgres_engine) as session, session.begin():
-            _configure_transaction(session)
-            for case in cases:
-                _seed_job(session, case)
-        # Real commit: both independent sessions can now see the seeds.
-        yield cases
-    finally:
-        # Test sessions have been closed before pytest tears down this
-        # fixture. Cleanup uses a fresh transaction under the table owner.
-        with Session(concurrency_cleanup_engine) as session, session.begin():
-            _configure_transaction(session)
-            for case in reversed(cases):
-                _delete_job(session, case)
-        # Verify cleanup after commit without application RLS hiding rows.
-        with Session(concurrency_cleanup_engine) as session, session.begin():
-            _configure_transaction(session)
-            for case in cases:
-                assert session.get(Ticket, case.ticket_id) is None
-                assert session.get(State, case.state_id) is None
-                assert session.get(Job, case.job_id) is None
-                assert session.get(JobAttempt, case.attempt_id) is None
-                assert session.get(TicketType, case.ticket_type_id) is None
-                assert session.get(Workflow, case.workflow_id) is None
-                assert session.scalar(
-                    select(func.count()).select_from(StepRun).where(
-                        StepRun.job_attempt_id == case.attempt_id
-                    )
-                ) == 0
+        for case in cases:
+            _seed_job(session, case)
+    return cases
 
 
 def _start(session: Session, case: CommittedJob, version: int = 1):
@@ -358,10 +239,10 @@ def _start(session: Session, case: CommittedJob, version: int = 1):
     )
 
 
-def _lock_state_nowait(session: Session, case: CommittedJob) -> UUID:
+def _lock_ticket_nowait(session: Session, case: CommittedJob) -> UUID:
     return session.scalar(
-        select(State.id)
-        .where(State.id == case.state_id)
+        select(Ticket.id)
+        .where(Ticket.id == case.ticket_id)
         .with_for_update(nowait=True)
     )
 
@@ -380,8 +261,13 @@ def _assert_saved(
     *,
     step_run_id: UUID | None = None,
 ) -> None:
-    state = session.get(State, case.state_id, populate_existing=True)
-    assert state is not None
+    history = session.scalars(
+        select(State).where(State.ticket_id == case.ticket_id).order_by(State.version)
+    ).all()
+    assert len(history) == (1 if step_run_id is None else 2)
+    assert history[0].id == case.state_id
+    assert StateData.model_validate(history[0].data) == case.initial_state
+    state = history[-1]
     saved = StateData.model_validate(state.data)
     runs = session.scalars(
         select(StepRun).where(StepRun.job_attempt_id == case.attempt_id)
@@ -415,9 +301,9 @@ def _assert_saved(
     assert runs[0].ended_at is None
 
 
-# Test 1: Verify the repository acquires a real State row lock.
+# Test 1: Verify the repository acquires a real Ticket row lock.
 
-def test_state_row_lock_postgresql(postgres_engine, committed_jobs):
+def test_ticket_row_lock_postgresql(postgres_engine, committed_jobs):
     first, second = committed_jobs
 
     with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
@@ -435,12 +321,12 @@ def test_state_row_lock_postgresql(postgres_engine, committed_jobs):
                 assert pid_a != pid_b
                 _assert_saved(worker_b, first)
 
-            # Test the State row directly, not just the Ticket lock.
+            # Probe the Ticket that serialises all snapshot writers.
             # NOWAIT must fail while Worker A holds the transaction open.
             with pytest.raises(DBAPIError) as blocked:
                 with worker_b.begin():
                     _configure_transaction(worker_b)
-                    _lock_state_nowait(worker_b, first)
+                    _lock_ticket_nowait(worker_b, first)
             _assert_lock_not_available(blocked.value)
 
             # A different Ticket can still start a Step while A is locked.
@@ -458,7 +344,7 @@ def test_state_row_lock_postgresql(postgres_engine, committed_jobs):
 
 # Test 2: Two repository calls cannot start the same Step concurrently.
 
-def test_concurrent_state_lock_postgresql(postgres_engine, committed_jobs):
+def test_concurrent_step_start_postgresql(postgres_engine, committed_jobs):
     case, _ = committed_jobs
 
     with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
@@ -468,7 +354,7 @@ def test_concurrent_state_lock_postgresql(postgres_engine, committed_jobs):
 
             # Same lease and snapshot deliberately isolate concurrency
             # from invalid-token errors. B waits at most one second for
-            # the repository's first conflicting row lock (Ticket/State).
+            # the repository's Ticket lock.
             with pytest.raises(DBAPIError) as blocked:
                 with worker_b.begin():
                     _configure_transaction(worker_b)
@@ -495,7 +381,7 @@ def test_concurrent_state_lock_postgresql(postgres_engine, committed_jobs):
 # Test 3: Row locks are released after both commit and rollback.
 
 @pytest.mark.parametrize("release", ["commit", "rollback"])
-def test_state_lock_released_postgresql(postgres_engine, committed_jobs, release):
+def test_ticket_lock_released_postgresql(postgres_engine, committed_jobs, release):
     case, _ = committed_jobs
 
     with Session(postgres_engine) as worker_a, Session(postgres_engine) as worker_b:
@@ -512,10 +398,10 @@ def test_state_lock_released_postgresql(postgres_engine, committed_jobs, release
             if transaction.is_active:
                 transaction.rollback()
 
-        # B can now acquire the exact same State row lock without waiting.
+        # B can now acquire the same Ticket row lock without waiting.
         with worker_b.begin():
             _configure_transaction(worker_b)
-            assert _lock_state_nowait(worker_b, case) == case.state_id
+            assert _lock_ticket_nowait(worker_b, case) == case.ticket_id
             _assert_saved(
                 worker_b,
                 case,
@@ -538,7 +424,7 @@ def test_state_lock_released_postgresql(postgres_engine, committed_jobs, release
 
 
 # ExecutionBlock concurrency checks. Use the same committed fixtures, app
-# role, bounded lock timeouts and migrator-only cleanup as the original tests.
+# role and bounded lock timeouts as the original tests.
 # No business effects or JobOutputs are created by these tests.
 
 

@@ -16,6 +16,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.job_attempt import JobAttempt
+from backend_core.db.models.state import State
 from backend_core.db.models.workflow import Workflow
 from backend_core.repositories.job_attempt import (
     ClaimedJobAttempt, FinalisedJobAttempt, JobAttemptRepository,
@@ -36,7 +37,7 @@ def claim_case():
         ],
     })
     steps = [{"key": s.key, "status": "idle"} for s in workflow.steps]
-    state = SimpleNamespace(version=5, data={
+    state = SimpleNamespace(ticket_id=ticket_id, version=5, data={
         "ticket": {"id": str(ticket_id), "type": "booking", "status": "in_progress"},
         "jobs": [
             {"id": str(previous_id), "workflow_id": str(workflow_id), "status": "completed",
@@ -95,8 +96,9 @@ def test_claim_job(claim_case, first_job):
     before = StateData.model_validate(case.state.data)
     result = case.repository.claim_job(**case.args)
     assert isinstance(result, ClaimedJobAttempt)
-    case.session.add.assert_called_once()
-    attempt = case.session.add.call_args.args[0]
+    snapshot, attempt = (call.args[0] for call in case.session.add.call_args_list)
+    assert isinstance(snapshot, State)
+    assert snapshot.ticket_id == case.args["ticket_id"]
     assert isinstance(attempt, JobAttempt)
     assert attempt.id == result.job_attempt_id == case.args["job_attempt_id"]
     assert attempt.job_id == result.job_id == case.args["job_id"]
@@ -108,12 +110,14 @@ def test_claim_job(claim_case, first_job):
     assert attempt.lease_token == result.lease_token == case.args["lease_token"]
     assert attempt.lease_expires_at == result.lease_expires_at == case.now + timedelta(seconds=60)
     assert attempt.error_json is None
-    assert result.state_version == case.state.version == 6
+    assert result.state_version == snapshot.version == 6
+    assert case.state.version == 5
     expected = before.model_dump(mode="json")
     index = 0 if first_job else 1
     expected["jobs"][index]["status"] = "running"
     assert result.state_data == StateData.model_validate(expected)
-    assert result.state_data == StateData.model_validate(case.state.data)
+    assert result.state_data == StateData.model_validate(snapshot.data)
+    assert StateData.model_validate(case.state.data) == before
     assert all(step.status == "idle" for step in result.state_data.jobs[index].steps)
     assert result.state_data.ticket == before.ticket
     assert result.state_data.outputs == before.outputs
@@ -132,7 +136,8 @@ def test_claim_uses_ticket_state_attempt_run_lock_order(claim_case):
     ticket, state, jobs, attempts, runs, clock = [sql(query) for _, query in reads]
     assert "NEATJOY.TICKETS.EXECUTION_BLOCK IS NOT NULL" in ticket
     assert "FOR UPDATE" in ticket
-    assert "NEATJOY.STATES" in state and "FOR UPDATE" in state
+    assert "ORDER BY NEATJOY.STATES.VERSION DESC" in state
+    assert "LIMIT" in state and "FOR UPDATE" not in state
     assert "NEATJOY.JOBS" in jobs
     assert "NEATJOY.JOB_ATTEMPTS" in attempts and "FOR UPDATE OF JOB_ATTEMPTS" in attempts.replace("NEATJOY.", "")
     assert "ORDER BY NEATJOY.JOB_ATTEMPTS.ID" in attempts
@@ -636,7 +641,8 @@ def test_finalisation_uses_scoped_locks_and_database_clock(finalisation_case):
     assert [name for name, _ in reads] == ["scalar", "scalar", "scalar", "execute", "scalar"]
     ticket, state, attempt, runs, clock = [sql(query) for _, query in reads]
     assert "NEATJOY.TICKETS.EXECUTION_BLOCK IS NOT NULL" in ticket and "FOR UPDATE" in ticket
-    assert "NEATJOY.STATES" in state and "FOR UPDATE" in state
+    assert "ORDER BY NEATJOY.STATES.VERSION DESC" in state
+    assert "LIMIT" in state and "FOR UPDATE" not in state
     assert reads[1][1].get_execution_options()["populate_existing"] is True
     assert "JOIN NEATJOY.JOBS ON NEATJOY.JOBS.ID = NEATJOY.JOB_ATTEMPTS.JOB_ID" in attempt
     assert "NEATJOY.JOBS.TICKET_ID =" in attempt and "NEATJOY.JOBS.WORKFLOW_ID =" in attempt

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.job_output import JobOutput
+from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
 from backend_core.repositories.job_output import JobOutputRepository
@@ -50,7 +51,7 @@ def repository_case():
     })
 
     state = SimpleNamespace(
-        version=5,
+        ticket_id=ticket_id, version=5,
         data={
             "ticket": {
                 "id": str(ticket_id),
@@ -115,7 +116,12 @@ def repository_case():
     session.get.side_effect = [job_record, workflow_record]
 
     created_runs = []
-    session.add.side_effect = created_runs.append
+
+    def record_run(row):
+        if isinstance(row, StepRun):
+            created_runs.append(row)
+
+    session.add.side_effect = record_run
 
     # Simulate the database/ORM assigning an ID on flush.
     def flush():
@@ -169,6 +175,18 @@ def assert_rejected(case, error_type, message):
     case.session.rollback.assert_not_called()
 
 
+def assert_execution_locks(case, count):
+    queries = case.session.scalar.call_args_list[:count]
+    assert len(queries) == count
+    for index, call in enumerate(queries):
+        sql = str(call.args[0].compile(dialect=postgresql.dialect())).upper()
+        if index == 1:
+            assert "ORDER BY NEATJOY.STATES.VERSION DESC" in sql
+            assert "LIMIT" in sql and "FOR UPDATE" not in sql
+        else:
+            assert "FOR UPDATE" in sql
+
+
 # Test 1: Successful StepRun creation
 
 def test_start_step_run(repository_case):
@@ -177,7 +195,9 @@ def test_start_step_run(repository_case):
 
     started = case.repository.start_step_run(**case.kwargs)
 
-    case.session.add.assert_called_once()
+    assert case.session.add.call_count == 2
+    snapshot = case.session.add.call_args.args[0]
+    assert isinstance(snapshot, State) and snapshot.ticket_id == case.kwargs["ticket_id"]
     assert len(case.created_runs) == 1
     run = case.created_runs[0]
 
@@ -195,9 +215,10 @@ def test_start_step_run(repository_case):
     )
     assert started.operation_key == run.operation_key
 
-    assert case.state.version == 6
-    assert started.state_version == 6
-    saved = StateData.model_validate(case.state.data)
+    assert case.state.version == 5
+    assert StateData.model_validate(case.state.data) == original
+    assert started.state_version == snapshot.version == 6
+    saved = StateData.model_validate(snapshot.data)
     assert started.state_data == saved
 
     current_job = saved.jobs[1]
@@ -219,11 +240,7 @@ def test_start_step_run(repository_case):
 
     # Verify SQL generation only (not actual database locking).
     assert_ticket_guard_query(case)
-    for query_call in case.session.scalar.call_args_list[:3]:
-        sql = str(query_call.args[0].compile(
-            dialect=postgresql.dialect(),
-        ))
-        assert "FOR UPDATE" in sql.upper()
+    assert_execution_locks(case, 3)
 
     assert case.session.flush.call_count == 2
     case.session.commit.assert_not_called()
@@ -384,6 +401,7 @@ def prepare_finalisation_case(case):
     # Create the real ORM StepRun through the existing start operation.
     started = case.repository.start_step_run(**case.kwargs)
     run = case.created_runs[0]
+    case.state = case.session.add.call_args.args[0]
 
     case.session.reset_mock()
     case.finalised_at = case.now + timedelta(seconds=5)
@@ -462,9 +480,7 @@ def test_stage_step_run_result(
     assert case.state.data == original_data
     assert case.state.version == 6
     assert_ticket_guard_query(case)
-    for query_call in case.session.scalar.call_args_list[:4]:
-        sql = str(query_call.args[0].compile(dialect=postgresql.dialect()))
-        assert "FOR UPDATE" in sql.upper()
+    assert_execution_locks(case, 4)
     case.session.add.assert_not_called()
     case.session.flush.assert_not_called()
     case.session.commit.assert_not_called()
@@ -677,7 +693,7 @@ def assert_state_update_rejected(case, error_type, message):
     original_data = deepcopy(case.state.data)
     original_version = case.state.version
     with pytest.raises(error_type, match=message):
-        case.repository._stage_state_update(case.staged, case.output_ids)
+        case.repository._build_next_state(case.staged, case.output_ids)
     assert case.state.data == original_data
     assert case.state.version == original_version
     case.session.flush.assert_not_called()
@@ -702,9 +718,10 @@ def test_stage_state_result(state_update_case, status, outcome, target, job_stat
     case = state_update_case
     set_state_update_result(case, status, outcome, target)
     original = case.staged.state_data.model_copy(deep=True)
-    updated = case.repository._stage_state_update(case.staged, case.output_ids)
-    assert updated == StateData.model_validate(case.state.data)
-    assert case.state.version == 7
+    updated = case.repository._build_next_state(case.staged, case.output_ids)
+    assert original == StateData.model_validate(case.state.data)
+    assert case.state.version == 6
+    case.session.add.assert_not_called()
     assert updated.ticket == original.ticket
     assert updated.jobs[0] == original.jobs[0]
     assert updated.jobs[2] == original.jobs[2]
@@ -733,9 +750,9 @@ def test_stage_state_result(state_update_case, status, outcome, target, job_stat
 def test_state_reuses_output_selection(state_update_case):
     case = state_update_case
     case.output_ids = {"assessment": case.staged.state_data.outputs["assessment"]}
-    updated = case.repository._stage_state_update(case.staged, case.output_ids)
+    updated = case.repository._build_next_state(case.staged, case.output_ids)
     assert updated.outputs == case.staged.state_data.outputs
-    assert case.state.version == 7
+    assert case.state.version == 6
 
 
 # Test 19: Reject invalid or unresolved transition destinations.
@@ -806,13 +823,15 @@ def test_state_update_transaction_required(state_update_case):
     assert_state_update_rejected(case, RuntimeError, "An active transaction is required")
 
 
-# Test 24: Reapplying the same staged update must not increment the version twice.
-def test_state_update_cannot_be_applied_twice(state_update_case):
+# Test 24: Computing the next snapshot is repeatable and never writes it.
+def test_building_next_state_preserves_source(state_update_case):
     case = state_update_case
-    case.repository._stage_state_update(case.staged, case.output_ids)
-    assert case.state.version == 7
-    assert_state_update_rejected(case, ValueError, "Staged State snapshot mismatch")
-    assert case.state.version == 7
+    original = deepcopy(case.state.data)
+    first = case.repository._build_next_state(case.staged, case.output_ids)
+    assert case.repository._build_next_state(case.staged, case.output_ids) == first
+    assert case.state.data == original
+    assert case.state.version == 6
+    case.session.add.assert_not_called()
 
 
 # Test 25: Staged execution must still agree with the saved running Step.
@@ -895,8 +914,13 @@ def test_complete_finalisation(
     finalised = case.repository.finalise_step_run(**case.finalisation_kwargs)
 
     assert isinstance(finalised, FinalisedStepRun)
-    assert finalised.state_version == case.state.version == 7
-    assert finalised.state_data == StateData.model_validate(case.state.data)
+    case.session.add.assert_called_once()
+    snapshot = case.session.add.call_args.args[0]
+    assert isinstance(snapshot, State) and snapshot.ticket_id == before.ticket.id
+    assert finalised.state_version == snapshot.version == 7
+    assert finalised.state_data == StateData.model_validate(snapshot.data)
+    assert case.state.version == 6
+    assert StateData.model_validate(case.state.data) == before
     assert case.run.status == run_status
     assert case.run.outcome == outcome
     assert case.run.ended_at == case.finalised_at
@@ -980,7 +1004,7 @@ def test_finalisation_stage_order(complete_finalisation_case, monkeypatch):
     events = []
     stage_run = case.repository._stage_step_run_finalisation
     stage_outputs = JobOutputRepository.stage_outputs
-    stage_state = case.repository._stage_state_update
+    stage_state = case.repository._build_next_state
     flush = case.session.flush.side_effect
 
     def record_run(**kwargs):
@@ -1002,7 +1026,7 @@ def test_finalisation_stage_order(complete_finalisation_case, monkeypatch):
 
     monkeypatch.setattr(case.repository, "_stage_step_run_finalisation", record_run)
     monkeypatch.setattr(JobOutputRepository, "stage_outputs", record_outputs)
-    monkeypatch.setattr(case.repository, "_stage_state_update", record_state)
+    monkeypatch.setattr(case.repository, "_build_next_state", record_state)
     case.session.flush.side_effect = record_flush
 
     case.repository.finalise_step_run(**case.finalisation_kwargs)
@@ -1029,7 +1053,7 @@ def test_complete_finalisation_rejects_invalid_start(
     output_stage = Mock()
     state_stage = Mock()
     monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
-    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    monkeypatch.setattr(case.repository, "_build_next_state", state_stage)
     if problem == "no_transaction":
         case.session.in_transaction.return_value = False
     elif problem == "stale_version":
@@ -1056,7 +1080,7 @@ def test_complete_finalisation_output_error(complete_finalisation_case, monkeypa
     case = complete_finalisation_case
     original = deepcopy(case.state.data)
     state_stage = Mock()
-    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    monkeypatch.setattr(case.repository, "_build_next_state", state_stage)
     case.finalisation_kwargs["result"] = StepResult(
         status="completed", outcome="valid", outputs={"undeclared": True},
     )
@@ -1097,7 +1121,7 @@ def test_complete_finalisation_flush_error(complete_finalisation_case):
     flush_outputs = case.session.flush.side_effect
 
     def flush():
-        if case.state.version == 7:
+        if case.session.add.called:
             raise RuntimeError("Final flush failed")
         flush_outputs()
 
@@ -1249,7 +1273,7 @@ def test_finalise_rejects_invalid_error_data(
     output_stage = Mock()
     state_stage = Mock()
     monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
-    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    monkeypatch.setattr(case.repository, "_build_next_state", state_stage)
     case.finalisation_kwargs.update(
         result=StepResult(status=status), **error_kwargs,
     )
@@ -1372,7 +1396,7 @@ def test_finalise_blocks_before_reading_state(
     output_stage = Mock()
     state_stage = Mock()
     monkeypatch.setattr(JobOutputRepository, "stage_outputs", output_stage)
-    monkeypatch.setattr(case.repository, "_stage_state_update", state_stage)
+    monkeypatch.setattr(case.repository, "_build_next_state", state_stage)
 
     with pytest.raises(ValueError, match="Ticket execution is blocked"):
         case.repository.finalise_step_run(**case.finalisation_kwargs)

@@ -225,7 +225,9 @@ def test_claim_job_postgresql(db_session, unclaimed_job):
     assert attempt["worker_id"] == f"pytest-{case.suffix}"
     assert attempt["status"] == "running"
     assert attempt["ended_at"] is None and attempt["error_json"] is None
-    saved, = after["states"]
+    original, saved = after["states"]
+    assert [original] == before["states"]
+    assert original["id"] == case.state_id != saved["id"]
     assert saved["version"] == claimed.state_version == 2
     expected = case.initial_state.model_dump(mode="json")
     expected["jobs"][0]["status"] = "running"
@@ -251,7 +253,7 @@ def test_claim_rollback_postgresql(db_session, unclaimed_job):
             claimed = _claim(db_session, case)
             rows = _read_execution_rows(db_session, case.ticket_id)
             assert rows["job_attempts"][0]["id"] == claimed.job_attempt_id
-            assert rows["states"][0]["version"] == 2
+            assert rows["states"][-1]["version"] == 2
             raise RuntimeError("injected rollback")
     assert _snapshot(db_session, case) == before
     # Reuse preallocated IDs only after a known rollback, not an ambiguous commit.
@@ -397,6 +399,14 @@ def test_finalise_attempt_postgresql(db_session, unclaimed_job, stopping, logica
     assert job.status == logical
     assert job.outcome == ("declined" if stopping == "declined" else None)
     assert finalised.state_version == (6 if stopping == "completed" else 4)
+    history = before["states"]
+    assert [row["version"] for row in history] == list(range(1, finalised.state_version + 1))
+    assert len({row["id"] for row in history}) == len(history)
+    assert StateData.model_validate(history[0]["data"]) == case.initial_state
+    assert StateData.model_validate(history[1]["data"]) == claimed.state_data
+    assert StateData.model_validate(history[-1]["data"]) == finalised.state_data
+    assert history[2]["data"]["jobs"][0]["steps"][0]["status"] == "running"
+    assert history[2]["data"]["outputs"] == {}
     assert len(before["step_runs"]) == (2 if stopping == "completed" else 1)
     last = next(step for step in reversed(job.steps) if step.step_run_id is not None)
     run = next(row for row in before["step_runs"] if row["id"] == last.step_run_id)
@@ -459,12 +469,11 @@ def test_finalise_rejects_unfinished_run_postgresql(db_session, unclaimed_job):
         started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, claimed.state_version))
         # Inject valid JSON with an inconsistent stopping point, without
         # ending the actual running StepRun. The history guard must catch it.
-        state = db_session.get(State, case.state_id)
-        data = deepcopy(state.data)
+        data = started.state_data.model_dump(mode="json")
         data["jobs"][0]["status"] = data["jobs"][0]["steps"][0]["status"] = "waiting"
-        state.data = StateData.model_validate(data).model_dump(mode="json")
-        state.version += 1
-        version = state.version
+        version = started.state_version + 1
+        db_session.add(State(ticket_id=case.ticket_id, version=version,
+                             data=StateData.model_validate(data).model_dump(mode="json")))
         db_session.flush()
         assert db_session.get(StepRun, started.step_run_id).status == "running"
     _assert_rejected(db_session, case, lambda: _end(db_session, case, version), "unfinished StepRun")
@@ -501,7 +510,7 @@ def test_step_and_attempt_finalisation_rollback_together_postgresql(db_session, 
             rows = _read_execution_rows(db_session, case.ticket_id)
             assert rows["job_attempts"][0]["status"] == rows["step_runs"][0]["status"] == "completed"
             assert len(rows["job_outputs"]) == 1
-            assert rows["states"][0]["version"] == started.state_version + 1
+            assert rows["states"][-1]["version"] == started.state_version + 1
             raise RuntimeError("injected rollback")
     assert _snapshot(db_session, case) == before
 

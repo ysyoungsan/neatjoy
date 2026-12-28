@@ -81,9 +81,10 @@ def _snapshot(session, case):
     run_table = StepRun.__table__
     output_table = JobOutput.__table__
 
-    state = session.execute(
+    states = session.execute(
         select(state_table).where(state_table.c.ticket_id == case.ticket_id)
-    ).mappings().one()
+        .order_by(state_table.c.version)
+    ).mappings().all()
 
     attempts = session.execute(
         select(attempt_table)
@@ -108,7 +109,7 @@ def _snapshot(session, case):
     ).mappings().all()
 
     return deepcopy({
-        "state": dict(state),
+        "states": [dict(row) for row in states],
         "attempts": [dict(row) for row in attempts],
         "runs": [dict(row) for row in runs],
         "outputs": [dict(row) for row in outputs],
@@ -190,9 +191,9 @@ def test_step_run_rejects_invalid_lease_postgresql(
 
     with db_session.begin():
         before = _snapshot(db_session, case)
-        assert before["state"]["version"] == (1 if phase == "start" else 2)
+        assert before["states"][-1]["version"] == (1 if phase == "start" else 2)
         assert before["outputs"] == []
-        saved = StateData.model_validate(before["state"]["data"])
+        saved = StateData.model_validate(before["states"][-1]["data"])
         assert saved.outputs == {}
         if phase == "start":
             assert saved == case.initial_state
@@ -270,7 +271,7 @@ def test_current_lease_allows_start_and_finalise_postgresql(db_session, seeded_j
     db_session.expunge_all()
     with db_session.begin():
         saved = _snapshot(db_session, case)
-        assert saved["state"]["version"] == finalised.state_version == 3
+        assert saved["states"][-1]["version"] == finalised.state_version == 3
         assert len(saved["runs"]) == 1
         run = saved["runs"][0]
         assert run["id"] == started.step_run_id
@@ -283,7 +284,7 @@ def test_current_lease_allows_start_and_finalise_postgresql(db_session, seeded_j
         assert output["key"] == "validation_result"
         assert output["value_json"] == result.outputs["validation_result"]
 
-        progress = StateData.model_validate(saved["state"]["data"])
+        progress = StateData.model_validate(saved["states"][-1]["data"])
         assert progress == finalised.state_data
         assert progress.outputs == {"validation_result": output["id"]}
         assert progress.jobs[0].steps[0].status == "completed"

@@ -1,50 +1,21 @@
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
-
-load_dotenv(
-    PROJECT_ROOT / "infra" / "local" / ".env"
-)
-
-
-def test_postgresql_connection():
-    database_url = os.environ["LOCAL_SUPABASE_DB_PASSWORD"]
-
-    engine = create_engine(database_url)
-
-    try:
-        with engine.connect() as connection:
-            connection.execute(
-                text("SET TRANSACTION READ ONLY")
-            )
-
-            assert connection.scalar(
-                text("SELECT current_database()")
-            ) == "postgres"
-
-            tables = inspect(connection).get_table_names(
-                schema="neatjoy"
-            )
-
-            required_tables = {
-                "tickets",
-                "states",
-                "workflows",
-                "jobs",
-                "job_attempts",
-                "step_runs",
-                "job_outputs",
-            }
-
-            assert required_tables.issubset(tables)
-
-    finally:
-        engine.dispose()
+def test_postgresql_connection(postgres_engine):
+    with postgres_engine.connect() as connection:
+        connection.execute(text("SET TRANSACTION READ ONLY"))
+        assert connection.scalar(text("SELECT current_database()")) == "postgres"
+        tables = inspect(connection).get_table_names(schema="neatjoy")
+        required_tables = {
+            "tickets",
+            "states",
+            "workflows",
+            "jobs",
+            "job_attempts",
+            "step_runs",
+            "job_outputs",
+        }
+        assert required_tables.issubset(tables)
 
 
 def test_database_permissions(db_session):
@@ -68,8 +39,15 @@ def test_database_permissions(db_session):
                         current_user,
                         'neatjoy.workflows',
                         'INSERT'
-                    ) AS can_insert
+                    ) AS can_insert,
+                    has_table_privilege(current_user, 'neatjoy.states', 'SELECT') AS read_state,
+                    has_table_privilege(current_user, 'neatjoy.states', 'INSERT') AS append_state,
+                    has_table_privilege(current_user, 'neatjoy.states', 'UPDATE, DELETE, TRUNCATE')
+                        AS change_history
             """)
         ).mappings().one()
 
-        print(dict(result))
+        assert result["current_user"] == result["session_user"] == "neatjoy_app"
+        assert result["schema_usage"] and result["can_select"] and result["can_insert"]
+        assert result["read_state"] and result["append_state"]
+        assert not result["change_history"]

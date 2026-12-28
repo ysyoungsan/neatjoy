@@ -17,6 +17,7 @@ from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.job_output import JobOutput
 from backend_core.db.models.state import State
+from backend_core.repositories.state import StateRepository
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.ticket_type import TicketType
@@ -237,9 +238,7 @@ def test_start_step_run_postgresql(db_session, seeded_job):
 
     with db_session.begin():
         run = db_session.get(StepRun, started.step_run_id)
-        state = db_session.scalar(
-            select(State).where(State.ticket_id == case.ticket_id)
-        )
+        state = StateRepository(db_session).latest(case.ticket_id)
 
         assert run is not None
         assert state is not None
@@ -346,9 +345,7 @@ def test_finalise_step_run_postgresql(db_session, seeded_job):
 
     with db_session.begin():
         run = db_session.get(StepRun, started.step_run_id)
-        state = db_session.scalar(
-            select(State).where(State.ticket_id == case.ticket_id)
-        )
+        state = StateRepository(db_session).latest(case.ticket_id)
         outputs = db_session.scalars(
             select(JobOutput).where(JobOutput.job_id == case.job_id)
         ).all()
@@ -467,7 +464,7 @@ def test_finalise_step_run_rollback_postgresql(
     state_query = select(
         State.version,
         State.data,
-    ).where(State.ticket_id == case.ticket_id)
+    ).where(State.ticket_id == case.ticket_id).order_by(State.version.desc()).limit(1)
 
     output_query = select(JobOutput.id).where(
         JobOutput.job_id == case.job_id
@@ -507,16 +504,17 @@ def test_finalise_step_run_rollback_postgresql(
     class InjectedFinalisationError(RuntimeError):
         """Intentional failure after real database writes."""
 
-    original_stage_state_update = StepRunRepository._stage_state_update
+    stage_next = StateRepository.stage_next
     injected_output_ids = []
 
-    def fail_during_state_update(repository, staged, output_ids):
+    def fail_during_state_update(repository, current, progress):
         assert repository._session is db_session
+        output_ids = progress.outputs
         assert set(output_ids) == {"validation_result"}
         injected_output_ids.append(output_ids["validation_result"])
 
         if failure_point == "after_state_update":
-            original_stage_state_update(repository, staged, output_ids)
+            stage_next(repository, current, progress)
 
         # Send pending SQL writes to PostgreSQL without committing.
         db_session.flush()
@@ -543,8 +541,8 @@ def test_finalise_step_run_rollback_postgresql(
     # leave session.begin() so SQLAlchemy rolls back the savepoint.
     with monkeypatch.context() as patch:
         patch.setattr(
-            StepRunRepository,
-            "_stage_state_update",
+            StateRepository,
+            "stage_next",
             fail_during_state_update,
         )
 
@@ -669,7 +667,9 @@ def _read_execution_rows(session, ticket_id):
     )
     return deepcopy({
         table.name: [dict(row) for row in session.execute(
-            select(table).where(predicate).order_by(table.c.id)
+            select(table).where(predicate).order_by(
+                table.c.version if table is State.__table__ else table.c.id
+            )
         ).mappings()]
         for table, predicate in tables
     })
@@ -696,6 +696,30 @@ def _assert_guard_rejects(session, ticket_id, operation, message):
         assert _read_execution_rows(session, ticket_id) == before
 
 
+def test_duplicate_finalisation_preserves_history_and_output(db_session, seeded_job):
+    case = seeded_job
+    repository = StepRunRepository(db_session)
+    with db_session.begin():
+        started = repository.start_step_run(**_start_arguments(case, 1))
+
+    def finalise(version):
+        return repository.finalise_step_run(**_finalise_arguments(
+            case, version, started.step_run_id, _validation_result(),
+        ))
+
+    with db_session.begin():
+        result = finalise(started.state_version)
+        rows = _read_execution_rows(db_session, case.ticket_id)
+        assert [row["version"] for row in rows["states"]] == [1, 2, 3]
+        assert len(rows["job_outputs"]) == 1
+        assert result.state_data.outputs == {"validation_result": rows["job_outputs"][0]["id"]}
+
+    _assert_guard_rejects(db_session, case.ticket_id,
+                          lambda: finalise(started.state_version), "State version mismatch")
+    _assert_guard_rejects(db_session, case.ticket_id,
+                          lambda: finalise(result.state_version), "StepRun is not running")
+
+
 def _complete_declined_job(session, case):
     with session.begin():
         started = StepRunRepository(session).start_step_run(
@@ -717,7 +741,7 @@ def test_terminal_decline_postgresql(db_session, seeded_job):
     db_session.expunge_all()
 
     with db_session.begin():
-        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        state = StateRepository(db_session).latest(case.ticket_id)
         run = db_session.get(StepRun, started.step_run_id)
         output = db_session.scalar(select(JobOutput).where(JobOutput.job_id == case.job_id))
         attempt = db_session.get(JobAttempt, case.attempt_id)
@@ -770,15 +794,15 @@ def test_ticket_lifecycle_guard_postgresql(db_session, seeded_job, phase, ticket
     # Deliberately simulate a stale/inconsistent lifecycle while keeping the
     # attempt lease, Job status, Step references and version guard valid.
     with db_session.begin():
-        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        state = StateRepository(db_session).latest(case.ticket_id)
         data = deepcopy(state.data)
         data["ticket"].update(
             status=ticket_status,
             closure_reason="cancelled" if ticket_status == "closed" else None,
         )
-        state.data = StateData.model_validate(data).model_dump(mode="json")
-        state.version += 1
-        version = state.version
+        version = state.version + 1
+        db_session.add(State(ticket_id=case.ticket_id, version=version,
+                             data=StateData.model_validate(data).model_dump(mode="json")))
         db_session.flush()
 
     def operation():
@@ -814,7 +838,7 @@ def test_previous_declined_job_guard_postgresql(db_session, seeded_job, phase):
     )
     successor_run_id = None
     with db_session.begin():
-        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        state = StateRepository(db_session).latest(case.ticket_id)
         now = db_session.scalar(select(func.clock_timestamp()))
         previous_attempt = db_session.get(JobAttempt, case.attempt_id)
         previous_attempt.status = "completed"
@@ -858,9 +882,9 @@ def test_previous_declined_job_guard_postgresql(db_session, seeded_job, phase):
             data["jobs"][1]["steps"][0].update(
                 status="running", step_run_id=str(successor_run_id),
             )
-        state.data = StateData.model_validate(data).model_dump(mode="json")
-        state.version += 1
-        version = state.version
+        version = state.version + 1
+        db_session.add(State(ticket_id=case.ticket_id, version=version,
+                             data=StateData.model_validate(data).model_dump(mode="json")))
         db_session.flush()
 
     def operation():
@@ -995,12 +1019,10 @@ def test_execution_block_rollback_postgresql(db_session, seeded_job, operation):
                 assert tuple(_read_block_columns(db_session, case.ticket_id)) == (None, True)
             # Stage a related State version update as well. The caller's
             # rollback must undo both flushed writes, not only the block.
-            state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
-            state.version += 1
+            state = StateRepository(db_session).latest(case.ticket_id)
+            db_session.add(State(ticket_id=case.ticket_id, version=2, data=state.data))
             db_session.flush()
-            assert state.version == 2
-            assert db_session.scalar(select(State.version).where(
-                State.ticket_id == case.ticket_id)) == 2
+            assert StateRepository(db_session).latest(case.ticket_id).version == 2
             raise InjectedBlockError()
 
     assert not db_session.in_transaction()
@@ -1039,10 +1061,12 @@ def test_execution_block_guard_postgresql(db_session, seeded_job, state_conditio
                 started = StepRunRepository(db_session).start_step_run(**_start_arguments(case, 1))
                 version, run_id = started.state_version, started.step_run_id
 
-        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        state = StateRepository(db_session).latest(case.ticket_id)
         if state_condition == "invalid":
             # SQL CHECK accepts objects, but this is not a valid StateData.
-            state.data = {}
+            version = state.version + 1
+            state = State(ticket_id=case.ticket_id, version=version, data={})
+            db_session.add(state)
             db_session.flush()
             with pytest.raises(ValidationError):
                 StateData.model_validate(state.data)
@@ -1126,7 +1150,7 @@ def test_execution_continues_after_fixture_clearance_postgresql(db_session, seed
         finalised = StepRunRepository(db_session).finalise_step_run(**args)
     db_session.expunge_all()
     with db_session.begin():
-        state = db_session.scalar(select(State).where(State.ticket_id == case.ticket_id))
+        state = StateRepository(db_session).latest(case.ticket_id)
         run = db_session.get(StepRun, started.step_run_id)
         output = db_session.scalar(select(JobOutput).where(JobOutput.job_id == case.job_id))
         assert state.version == finalised.state_version == 3

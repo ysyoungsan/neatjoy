@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
-from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
@@ -17,6 +16,8 @@ from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.state import StateData
 from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
+
+from .state import StateRepository
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class JobAttemptRepository:
 
     def __init__(self, session: Session):
         self._session = session
+        self._states = StateRepository(session)
 
     def claim_job(
         self,
@@ -99,14 +101,7 @@ class JobAttemptRepository:
             raise ValueError("Ticket execution is blocked")
 
         # 2. State and the caller's optimistic snapshot.
-        state = session.scalar(
-            select(State).where(State.ticket_id == ticket_id)
-            .with_for_update().execution_options(populate_existing=True)
-        )
-        if state is None:
-            raise LookupError("State not found")
-        if state.version != expected_state_version:
-            raise ValueError("State version mismatch")
+        state = self._states.require_current(ticket_id, expected_state_version)
         progress = StateData.model_validate(state.data)
         if progress.ticket.id != ticket_id:
             raise ValueError("State Ticket mismatch")
@@ -189,16 +184,13 @@ class JobAttemptRepository:
         data = progress.model_dump(mode="json")
         data["jobs"][index]["status"] = "running"
         updated = StateData.model_validate(data)
-        updated_data = updated.model_dump(mode="json")
-        version = state.version + 1
+        snapshot = self._states.stage_next(state, updated)
 
         claim = self._stage_attempt(
             job_id=job_id, job_attempt_id=job_attempt_id, attempt_no=1,
             lease_token=lease_token, worker_id=worker_id, now=now, duration=duration,
-            state_version=version, progress=updated,
+            state_version=snapshot.version, progress=updated,
         )
-        state.data = updated_data
-        state.version = version
         session.flush()
         return claim
 
@@ -359,7 +351,7 @@ class JobAttemptRepository:
         This is not a recovery operation and cannot close expired ownership,
         bypass a block or resolve an uncertain external effect.
 
-        Lock Ticket, State, scoped Attempt, then its StepRuns. Use database
+        Lock the Ticket, scoped Attempt, then its StepRuns. Use database
         time after locking. Do not modify State, release/rotate the token,
         alter StepRun history, or commit. The caller must roll back on error
         and commit before treating the attempt as ended. If interrupted after
@@ -400,14 +392,7 @@ class JobAttemptRepository:
             raise ValueError("Ticket execution is blocked")
 
         # 2. Refresh and validate the persistent State snapshot.
-        state = session.scalar(
-            select(State).where(State.ticket_id == ticket_id)
-            .with_for_update().execution_options(populate_existing=True)
-        )
-        if state is None:
-            raise LookupError("State not found")
-        if state.version != expected_state_version:
-            raise ValueError("State version mismatch")
+        state = self._states.require_current(ticket_id, expected_state_version)
         progress = StateData.model_validate(state.data)
         if progress.ticket.id != ticket_id:
             raise ValueError("State Ticket mismatch")
