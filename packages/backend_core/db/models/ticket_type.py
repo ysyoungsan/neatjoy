@@ -17,21 +17,13 @@ from ..mixins import UUIDMixin, TimestampMixin
 
 class TicketType(UUIDMixin, TimestampMixin, Base):
     """
-    Example job_plan
-    [
-        {
-            "key": "prepare_quote",
-            "workflow_id": "WF1"
-        },
-        {
-            "key": "arrange_booking",
-            "workflow_id": "WF2"
-        },
-        {
-            "key": "finalise_service",
-            "workflow_id": "WF3"
-        }
-    ]
+    Example job_plan with ordered, version-specific Workflow IDs:
+    {
+        "jobs": [
+            {"name": "Prepare quote", "workflow_id": "ddcb3194-395b-4895-8832-539ad3d615bc"},
+            {"name": "Arrange booking", "workflow_id": "81a50ed0-1624-48a7-b676-ec594e18ac57"}
+        ]
+    }
     """
 
     __tablename__ = "ticket_types"

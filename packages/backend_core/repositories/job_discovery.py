@@ -1,11 +1,11 @@
-"""Read-only, paged discovery for normal Job claims."""
+"""Read-only, paged discovery for Ticket lifecycle work and normal Job claims."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TypedDict
+from typing import Literal, TypedDict
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from backend_core.db.models.job import Job
@@ -16,12 +16,14 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.state import StateData
+from backend_core.schemas.statuses import TicketClosureReason
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 
 from .claim import (
     PendingWait, VerifyReconciliation, check_attempts, check_history, check_job_order,
     entry_step, selected_wait, wait_responses,
 )
+from .ticket import automatic_closure
 
 
 class JobCandidate(TypedDict):
@@ -40,13 +42,28 @@ class JobDiscoveryPage:
     next_after_ticket_id: UUID | None
 
 
+@dataclass(frozen=True)
+class TicketCandidate:
+    ticket_id: UUID
+    action: Literal["initialise", "execute", "finalise"]
+    expected_state_version: int | None = None
+    job: JobCandidate | None = None
+    closure_reason: TicketClosureReason | None = None
+
+
+@dataclass(frozen=True)
+class TicketDiscoveryPage:
+    candidates: tuple[TicketCandidate, ...]
+    next_after_ticket_id: UUID | None
+
+
 @dataclass
 class _TicketEvidence:
     """Batch-loaded records for one Ticket. Only claim arguments leave the transaction."""
 
     version: int
     progress: StateData
-    index: int
+    index: int | None
     prior: dict | None
     plan: dict[UUID, UUID] = field(default_factory=dict)
     definitions: dict[UUID, dict] = field(default_factory=dict)
@@ -70,6 +87,17 @@ class JobDiscoveryRepository:
         self._verify_reconciliation = verify_reconciliation
 
     def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
+        """Return only executable Jobs, preserving the Job-only polling interface."""
+        page = self._discover(limit, after_ticket_id, lifecycle=False)
+        return JobDiscoveryPage(
+            tuple(item.job for item in page.candidates if item.job is not None), page.next_after_ticket_id,
+        )
+
+    def discover_tickets(self, *, limit: int, after_ticket_id: UUID | None = None) -> TicketDiscoveryPage:
+        """Include initialisation and pending closure even when no Job can be claimed."""
+        return self._discover(limit, after_ticket_id, lifecycle=True)
+
+    def _discover(self, limit: int, after_ticket_id: UUID | None, *, lifecycle: bool) -> TicketDiscoveryPage:
         """Limit Tickets inspected, including those with no actionable response.
 
         Advance the cursor even on an empty page. Start each new sweep at None.
@@ -82,16 +110,14 @@ class JobDiscoveryRepository:
         if not session.in_transaction():
             raise RuntimeError("An active transaction is required")
 
-        snapshots, cursor = self._read_snapshots(limit, after_ticket_id)
+        snapshots, candidates, cursor = self._read_snapshots(limit, after_ticket_id, lifecycle)
         if not snapshots:
-            return JobDiscoveryPage((), cursor)
+            return TicketDiscoveryPage(tuple(candidates.values()), cursor)
         self._load_evidence(snapshots)
         now = session.scalar(select(func.clock_timestamp()))
-        candidates: dict[UUID, JobCandidate] = {}
         waits: dict[UUID, PendingWait] = {}
         for ticket, evidence in snapshots.items():
             progress, index = evidence.progress, evidence.index
-            job = progress.jobs[index]
             if evidence.plan != {j.id: j.workflow_id for j in progress.jobs}:
                 continue
             if any(run.ended_at is None for run in evidence.runs):
@@ -99,13 +125,13 @@ class JobDiscoveryRepository:
             try:
                 workflows = {key: WorkflowDefinition.model_validate(data)
                              for key, data in evidence.definitions.items()}
-                entries = {j.id: entry_step(workflows[j.workflow_id], j) for j in progress.jobs}
-                step = entries[job.id]
-                if step is None:
-                    continue
+                entries = {
+                    j.id: entry_step(workflows[j.workflow_id], j, closing=index is None) for j in progress.jobs
+                }
+                job = progress.jobs[index] if index is not None else None
                 # A claim can run multiple Steps before it yields. Leave the
                 # Job for a capable Worker if any remaining handler is missing.
-                if self._supports_step is not None and any(
+                if job is not None and self._supports_step is not None and any(
                     not self._supports_step(definition)
                     for definition, saved in zip(workflows[job.workflow_id].steps, job.steps)
                     if saved.status in ("idle", "waiting")
@@ -116,6 +142,14 @@ class JobDiscoveryRepository:
                     session, progress, workflows, evidence.attempts, evidence.runs, evidence.outputs,
                     entries, now, self._supports_retry, self._verify_reconciliation,
                 )
+                if job is None:
+                    candidates[ticket] = TicketCandidate(
+                        ticket, "finalise", evidence.version, closure_reason=automatic_closure(progress),
+                    )
+                    continue
+                step = entries[job.id]
+                if step is None:
+                    continue
                 wait_id = selected_wait(
                     progress, index, step, previous, evidence.runs, reserved, evidence.prior,
                 )
@@ -124,22 +158,25 @@ class JobDiscoveryRepository:
                 continue
             if wait_id is not None:
                 waits[ticket] = PendingWait(step, wait_id, evidence.outputs)
-            candidates[ticket] = JobCandidate(
+            candidate = JobCandidate(
                 ticket_id=ticket, job_id=job.id, expected_state_version=evidence.version,
                 expected_previous_attempt_id=previous.id if previous else None, wait_response_id=None,
             )
+            candidates[ticket] = TicketCandidate(ticket, "execute", evidence.version, job=candidate)
 
         responses = wait_responses(session, waits)
         for ticket in waits:
             if ticket in responses:
-                candidates[ticket]["wait_response_id"] = responses[ticket]
+                candidate = candidates[ticket].job
+                assert candidate is not None
+                candidate["wait_response_id"] = responses[ticket]
             else:
                 del candidates[ticket]
-        return JobDiscoveryPage(tuple(candidates.values()), cursor)
+        return TicketDiscoveryPage(tuple(candidates[key] for key in sorted(candidates)), cursor)
 
     def _read_snapshots(
-        self, limit: int, after_ticket_id: UUID | None,
-    ) -> tuple[dict[UUID, _TicketEvidence], UUID | None]:
+        self, limit: int, after_ticket_id: UUID | None, lifecycle: bool,
+    ) -> tuple[dict[UUID, _TicketEvidence], dict[UUID, TicketCandidate], UUID | None]:
         session = self._session
         latest = (
             select(State.id).where(State.ticket_id == Ticket.id)
@@ -149,14 +186,17 @@ class JobDiscoveryRepository:
             select(Job.id).join(JobAttempt, JobAttempt.job_id == Job.id)
             .where(Job.ticket_id == Ticket.id, JobAttempt.ended_at.is_(None)).exists()
         )
+        eligible = State.data["ticket"]["status"].as_string().in_(("open", "in_progress"))
+        if lifecycle:
+            has_jobs = select(Job.id).where(Job.ticket_id == Ticket.id).exists()
+            eligible = or_(eligible, State.id.is_(None) & ~has_jobs)
         # The prior snapshot is evidence only for an interrupted wait reservation.
         before = aliased(State)
         query = (
             select(Ticket.id, State.version, State.data, before.data)
-            .select_from(Ticket).join(State, State.id == latest)
+            .select_from(Ticket).join(State, State.id == latest, isouter=lifecycle)
             .outerjoin(before, (before.ticket_id == Ticket.id) & (before.version == State.version - 1))
-            .where(Ticket.execution_block.is_(None), ~occupied,
-                   State.data["ticket"]["status"].as_string() == "in_progress")
+            .where(Ticket.execution_block.is_(None), ~occupied, eligible)
             .order_by(Ticket.id).limit(limit + 1)
         )
         if after_ticket_id is not None:
@@ -164,19 +204,27 @@ class JobDiscoveryRepository:
         rows = session.execute(query).all()
         cursor = rows[limit - 1][0] if len(rows) > limit else None
         snapshots = {}
+        candidates = {}
         for ticket, version, data, previous in rows[:limit]:
+            if version is None:
+                candidates[ticket] = TicketCandidate(ticket, "initialise")
+                continue
             try:
                 progress = StateData.model_validate(data)
-                index = next((i for i, job in enumerate(progress.jobs) if job.status != "completed"), None)
-                if (progress.ticket.id != ticket or index is None
-                        or progress.jobs[index].status not in ("idle", "waiting", "running")):
+                if progress.ticket.id != ticket:
                     continue
-                check_job_order(progress, index)
+                if lifecycle and automatic_closure(progress):
+                    snapshots[ticket] = _TicketEvidence(version, progress, None, previous)
+                    continue
+                index = next((i for i, job in enumerate(progress.jobs) if job.status != "completed"), None)
+                if index is None or progress.jobs[index].status not in ("idle", "waiting", "running"):
+                    continue
+                check_job_order(progress, index, version)
                 snapshots[ticket] = _TicketEvidence(version, progress, index, previous)
             except ValueError:
                 # Bad progress belongs to recovery. Do not stall unrelated Tickets.
                 continue
-        return snapshots, cursor
+        return snapshots, candidates, cursor
 
     def _load_evidence(self, snapshots: dict[UUID, _TicketEvidence]) -> None:
         session = self._session

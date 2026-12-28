@@ -17,6 +17,7 @@ from backend_core.db.models.job_output import JobOutput
 from backend_core.db.models.payment import Payment
 from backend_core.db.models.quote import Quote
 from backend_core.db.models.step_run import StepRun
+from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
@@ -29,7 +30,13 @@ from .job_output import JobOutputRepository
 VerifyReconciliation = Callable[[Session, UUID, JobAttempt, StepRun, RecoveryResolution], bool]
 
 
-def check_job_order(progress: StateData, index: int) -> None:
+def check_job_order(progress: StateData, index: int, version: int) -> None:
+    if progress.ticket.status == "open":
+        if version != 1 or index != 0:
+            raise ValueError("Only the first Job may start an open Ticket at version 1")
+        progress.require_initial()
+    elif progress.ticket.status != "in_progress":
+        raise ValueError("Ticket is not in_progress")
     job = progress.jobs[index]
     if any(item.status != "completed" for item in progress.jobs[:index]):
         raise ValueError("Previous Jobs are not completed")
@@ -46,8 +53,47 @@ def check_job_order(progress: StateData, index: int) -> None:
         raise ValueError("Later Jobs are not untouched and idle")
 
 
+def load_workflows(session: Session, workflow_ids: set[UUID]) -> dict[UUID, WorkflowDefinition]:
+    workflows = {
+        key: WorkflowDefinition.model_validate(definition)
+        for key, definition in session.execute(
+            select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
+        ).all()
+    }
+    if workflows.keys() != workflow_ids:
+        raise LookupError("Workflow not found")
+    return workflows
+
+
+def lock_attempts(session: Session, progress: StateData) -> list[JobAttempt]:
+    """Call only after locking the Ticket and verifying its Job IDs."""
+    job_ids = [item.id for item in progress.jobs]
+    return list(session.scalars(
+        select(JobAttempt).where(JobAttempt.job_id.in_(job_ids))
+        .order_by(JobAttempt.id).with_for_update(of=JobAttempt)
+        .execution_options(populate_existing=True)
+    ).all())
+
+
+def lock_runs_and_outputs(session: Session, progress: StateData) -> tuple[list[StepRun], list[JobOutput]]:
+    job_ids = [item.id for item in progress.jobs]
+    runs = session.scalars(
+        select(StepRun).join(JobAttempt, StepRun.job_attempt_id == JobAttempt.id)
+        .where(JobAttempt.job_id.in_(job_ids))
+        .order_by(StepRun.id).with_for_update(of=StepRun)
+        .execution_options(populate_existing=True)
+    ).all()
+    if any(run.status == "running" or run.ended_at is None for run in runs):
+        raise ValueError("Ticket has an unfinished StepRun; recovery required")
+    outputs = session.scalars(
+        select(JobOutput).where(JobOutput.job_id.in_(job_ids), JobOutput.id.in_(progress.outputs.values()))
+        .execution_options(populate_existing=True)
+    ).all() if progress.outputs else []
+    return list(runs), list(outputs)
+
+
 def check_attempts(
-    progress: StateData, job: JobProgress, attempts: list[JobAttempt],
+    progress: StateData, job: JobProgress | None, attempts: list[JobAttempt],
 ) -> JobAttempt | None:
     if any(a.status == "running" or a.ended_at is None for a in attempts):
         raise ValueError("Ticket has an unfinished JobAttempt; recovery required")
@@ -68,6 +114,8 @@ def check_attempts(
         if item.status == "completed" and prior[-1].status not in ("completed", "failed"):
             raise ValueError("Previous Job has no completed result")
 
+    if job is None:
+        return None
     previous = history[job.id][-1] if history[job.id] else None
     if job.status == "running" and (
         previous is None or previous.status != "failed" or previous.recovery_json is None
@@ -78,6 +126,8 @@ def check_attempts(
 
 def activate_job(progress: StateData, index: int, wait_id: UUID | None) -> StateData:
     data = progress.model_dump(mode="json")
+    if progress.ticket.status == "open":
+        data["ticket"]["status"] = "in_progress"
     if index >= len(progress.jobs):
         raise ValueError("Missing prior wait reservation")
     job = data["jobs"][index]
@@ -111,13 +161,17 @@ def selected_wait(
     return wait_id
 
 
-def entry_step(workflow: WorkflowDefinition, job: JobProgress) -> StepDefinition | None:
+def entry_step(
+    workflow: WorkflowDefinition, job: JobProgress, *, closing: bool = False,
+) -> StepDefinition | None:
     """Replay the pinned route, including skips, instead of trusting the Job summary."""
     if [s.key for s in workflow.steps] != [s.key for s in job.steps]:
         raise ValueError("Workflow and State steps do not match")
 
     target = workflow.steps[0].key
     for index, (definition, saved) in enumerate(zip(workflow.steps, job.steps)):
+        if closing and target == "$declined" and saved.status in ("idle", "skipped"):
+            continue
         if saved.key != target:
             if saved.status != "skipped":
                 raise ValueError("Saved Step does not match pinned route")
@@ -126,11 +180,15 @@ def entry_step(workflow: WorkflowDefinition, job: JobProgress) -> StepDefinition
             target = workflow.resolve_transition(saved.key, saved.outcome)
             continue
         expected = "waiting" if job.status == "waiting" else "idle"
+        if closing and job.status == "failed":
+            expected = "failed"
         if (job.status == "completed" or saved.status != expected
                 or any(s.status != "idle" for s in job.steps[index + 1:])):
             raise ValueError("Job has no eligible Step on the pinned route")
         return definition
 
+    if closing and target == "$declined" and job.status == "completed" and job.outcome == "declined":
+        return None
     if job.status != "completed" or target != "$completed" or job.outcome is not None:
         raise ValueError("Job completion does not match pinned route")
     return None
@@ -174,12 +232,18 @@ def check_history(
             if sum(r.status == "yielded" for r in own) != 1 or any(r.status == "failed" for r in own):
                 raise ValueError("Invalid yielded JobAttempt")
             continue
+        # Only an explicit closure decision can reach this case. A definitive
+        # failure is never an entry point for another normal claim.
+        job = jobs[attempt.job_id]
+        if (job.status == "failed" and attempt.status == "failed" and attempt.recovery_json is None
+                and any(r.status == "failed" and r.id == s.step_run_id
+                        for r in own for s in job.steps if s.status == "failed")):
+            continue
         if (attempt.lease_expires_at > attempt.ended_at
                 or (attempt.error_json or {}).get("code") != "lease_expired"):
             raise ValueError("Failed JobAttempt requires investigation")
         if attempt.recovery_json is None:
             # Expiry after a saved wait/completion only releases ownership.
-            job = jobs[attempt.job_id]
             if ((sum(r.status == "yielded" for r in own) == 1 and all(r.status != "failed" for r in own)) or
                     (job.status == "completed" and own and all(r.status == "completed" for r in own))):
                 continue
@@ -245,7 +309,8 @@ def check_history(
                 continue
 
             status = "completed" if last.id in confirmed else last.status
-            if (last.id != saved.step_run_id or status != {"waiting": "yielded", "completed": "completed"}.get(saved.status)
+            expected_status = {"waiting": "yielded", "completed": "completed", "failed": "failed"}
+            if (last.id != saved.step_run_id or status != expected_status.get(saved.status)
                     or (last.id not in confirmed and last.outcome != saved.outcome)):
                 raise ValueError("Selected StepRun does not match State")
 

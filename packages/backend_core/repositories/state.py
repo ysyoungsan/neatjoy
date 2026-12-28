@@ -46,6 +46,15 @@ class StateRepository:
             raise ValueError("State version mismatch")
         return current
 
+    def stage_initial(self, progress: StateData) -> State:
+        """Stage version 1 under the Ticket lock together with its planned Jobs."""
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        progress.require_initial()
+        snapshot = State(ticket_id=progress.ticket.id, version=1, data=progress.model_dump(mode="json"))
+        self._session.add(snapshot)
+        return snapshot
+
     def stage_next(self, current: State, progress: StateData) -> State:
         """Stage a complete snapshot alongside the caller's execution changes."""
         if not self._session.in_transaction():

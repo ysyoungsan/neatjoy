@@ -119,6 +119,14 @@ class StateData(Contract):
         default_factory=dict
     )
 
+    def require_initial(self) -> None:
+        if self.ticket.status != "open" or self.outputs or any(
+            job.status != "idle" or job.job_context_id is not None
+            or any(step.status != "idle" for step in job.steps)
+            for job in self.jobs
+        ):
+            raise ValueError("Initial State requires an open Ticket and untouched Jobs")
+
     @model_validator(mode="after")
     def validate_jobs(self):
         ids = [job.id for job in self.jobs]

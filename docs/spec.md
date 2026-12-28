@@ -376,7 +376,7 @@ A StepRun can produce zero, one or many JobOutputs. Output types are `value` (st
 
 ### 7.4 Step and Job transitions
 
-**Job transitions (agreed):** TicketFlow executes Jobs sequentially in `State.data.jobs` order. Run the first unfinished Job only if its predecessors succeeded. A waiting, interrupted, failed or declined Job cannot activate the next Job. All required Jobs must succeed for successful Ticket completion. There is no separate Job transition configuration. The exact method of creating and ordering the initial Job plan is open.
+**Job transitions (agreed):** TicketFlow executes Jobs sequentially in `State.data.jobs` order. Run the first unfinished Job only if its predecessors succeeded. A waiting, interrupted, failed or declined Job cannot activate the next Job. All required Jobs must succeed for successful Ticket completion. There is no separate Job transition configuration. The pinned TicketType supplies the ordered Job plan at initialisation.
 
 **Step transitions (agreed):** JobFlow follows `Workflow.definition.steps` order by default. Ordinary successful completion moves to the next Step. A conditional Step can have a `transitions` map. A waiting Step pauses; technical failures follow a bounded recovery policy (details open). Complete the Job only after the required Steps and business success conditions are satisfied.
 
@@ -549,9 +549,16 @@ The automatic generation process is expected to integrate with the existing Tick
 
 TicketFlow considers Jobs in saved order. JobFlowManager can claim a new execution Attempt only when **all common checks pass and exactly one entry condition matches**. Eligibility is a decision made from current facts. It can change while the State version stays the same.
 
+#### Ticket creation and lifecycle
+
+- [TicketService.create_ticket](../packages/backend_core/services/ticket_service.py) saves an authorised request in the caller's transaction. The caller selects the permitted type and supplies trusted references and a scoped request key. Matching retries return the original Ticket, even after a type version changes. A conflicting use of the same key fails.
+- [TicketRepository.initialise_ticket](../packages/backend_core/repositories/ticket.py) locks the unblocked Ticket and validates the pinned [Job plan](../packages/backend_core/schemas/ticket.py). Each item in `job_plan.jobs` has a name and an exact Workflow UUID. The repository creates all Jobs in array order with keys `plan:0`, `plan:1` and so on, together with open State version 1. Jobs and Steps start idle. Repeating initialisation returns the current snapshot.
+- [JobDiscoveryRepository.discover_tickets](../packages/backend_core/repositories/job_discovery.py) returns candidates for initialisation, execution and finalisation. The caller must confirm each action in a fresh transaction. No Ticket lease is needed.
+- After confirmed release of the last Attempt, `finalise_ticket` verifies the saved route and history before appending one closed snapshot. A successful sequence closes as `completed`. A terminal business decline closes as `declined` and leaves later Jobs idle. Cancellation and inability to complete require a trusted decision check under the Ticket lock. A technical failure alone never closes the Ticket.
+
 #### Common checks for a new Attempt
 
-1. Lock the Ticket and read its latest committed State. Require the expected version, Ticket status `in_progress` and `Ticket.execution_block` equal to SQL NULL. Initialise a new Ticket before assessing its Jobs. Stop on partial initialisation or invalid State.
+1. Lock the Ticket and read its latest committed State. Require the expected version and `Ticket.execution_block` equal to SQL NULL. Only the first Job of an untouched `open` Ticket at version 1 can start before the Ticket is `in_progress`. Initialise a new Ticket before assessing its Jobs. Stop on partial initialisation or invalid State.
 2. Validate the ordered Jobs, pinned Workflows, saved outcomes and selected StepRuns and outputs against the persisted records. Consider only the first unfinished Job. Every predecessor must have succeeded and released ownership. A completed Job with outcome `declined` ends the sequence. Later Jobs must remain untouched.
 3. Check execution history across the entire Ticket. No JobAttempt or StepRun may remain unfinished. A live owner keeps control. Expired ownership requires cleanup, including when a stopping result is already saved. Inconsistent history requires investigation.
 4. Confirm the pinned route has work that is safe to perform. Recheck any business conditions required for entry, including the exact decision, input or payment associated with a wait. An unresolved external effect prevents replay.
@@ -578,13 +585,13 @@ StepExecutionService checks the live execution lease and token, absence of a blo
 
 On `waiting`, `completed` or definitive `failed` progress, end the Attempt as `yielded`, `completed` or `failed` respectively. Only consider a successor after a successful result and confirmed release. If ownership is lost, stop new work and leave unfinished execution for recovery.
 
-**Current Job discovery.** [JobFlowManager.discover_jobs](../services/worker/src/managers/job_flow_manager.py) reads a consistent, read-only [page of Tickets](../packages/backend_core/repositories/job_discovery.py) in Ticket ID order. It considers the first unfinished Job in the latest State of each unblocked, in-progress Ticket. Active and expired unfinished Attempts both prevent discovery. A business wait needs a matching response. A repaired Job needs the latest resolution and the same evidence, retry policy and timing checks used by claiming.
+**Current Job discovery.** [JobFlowManager.discover_jobs](../services/worker/src/managers/job_flow_manager.py) reads a consistent, read-only [page of Tickets](../packages/backend_core/repositories/job_discovery.py) in Ticket ID order. It considers the first unfinished Job in the latest State of each unblocked `open` or `in_progress` Ticket. Active and expired unfinished Attempts both prevent discovery. A business wait needs a matching response. A repaired Job needs the latest resolution and the same evidence, retry policy and timing checks used by claiming.
 
 Call `manager.discover_jobs(limit=50, after_ticket_id=cursor)` with an initial cursor of `None`. The limit counts Tickets inspected. Continue with `page.next_after_ticket_id` even if `page.candidates` is empty, until the cursor is `None`. Each candidate contains the arguments for `manager.run_job(**candidate)`. Discovery ends its transaction before returning and reserves nothing. If a claim is stale, rediscover current progress.
 
 **Current claim implementation.** [JobAttemptRepository.claim_job](../packages/backend_core/repositories/job_attempt.py) accepts the expected State version for every claim. Resumption also requires `expected_previous_attempt_id`. The [claim checks](../packages/backend_core/repositories/claim.py) replay the pinned route and verify the execution history under the Ticket lock.
 
-- A first claim creates Attempt 1 and changes the Job to `running`.
+- A first claim creates Attempt 1 and changes the Job to `running`. When starting an open Ticket, this same transaction changes its status to `in_progress` in State version 2.
 - A business wait requires `wait_response_id`. Supported evidence includes the recorded decision for the current Quote, a response to the selected InputRequest and a successful charge for the selected Payment and Appointment. The claim reserves that response by creating the next Attempt and appending a snapshot with the Job `running` and only the waiting Step reset to `idle`. The prior snapshot preserves the yielded StepRun ID. The [JobFlow router](../services/worker/src/flows/job_flow.py) can then select the same Step through normal routing. If the new Attempt expires before Step start, the next claim must verify the original reservation and response again after ownership repair.
 - An already repaired Job requires a verified resolution on the latest interrupted Attempt. The claim preserves its State version. Automatic retries require the pinned policy, delay, remaining Step budget and the registered handler's retry capability. Claims relying on a reconciliation Ticket stay blocked until the caller provides a trusted verifier for its evidence.
 
@@ -596,7 +603,7 @@ The repository flushes the Attempt and any new snapshot together. The caller own
 
 If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself.
 
-**Current polling implementation.** The [Worker](../services/worker/src/worker.py) scans all pages and passes each eligible candidate to the manager in sequence. It skips stale claims, continues with unrelated Jobs after execution errors and looks for successors in the next sweep. Shutdown allows the active Job to finish. The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Discovery skips Jobs whose remaining Steps lack registered handlers or input resolvers. Production handler registration, Ticket initialisation, automated repair and the reconciliation Ticket workflow remain separate work.
+**Current polling implementation.** The [Worker](../services/worker/src/worker.py) scans all pages and passes each eligible candidate to the manager in sequence. It skips stale claims, continues with unrelated Jobs after execution errors and looks for successors in the next sweep. Shutdown allows the active Job to finish. The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Discovery skips Jobs whose remaining Steps lack registered handlers or input resolvers. Wiring Ticket discovery and lifecycle operations into TicketFlow and Worker polling, production handler registration, automated repair and the reconciliation Ticket workflow remain separate work.
 
 ### 9.2 Consistency and recovery requirements
 
@@ -777,7 +784,7 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 
 | Topic | Decision needed |
 | --- | --- |
-| Initial Job planning | Where ordered Jobs and pinned Workflow versions come from (code or versioned configuration); who creates them; how their order persists before initial State exists; whether Jobs can be appended later. |
+| Initial Job planning | Whether an initialised plan can ever be extended. Current execution uses the saved plan unchanged. |
 | Final schema | Reconcile all 22 entities against latest ERD, including optional links, generic output target validation, Complaint/Feedback relationships, Appointment/Quote references, constraints and indexes. |
 | State and execution | Exact status enums, claim/lease design, work discovery, retry limits, version checks, outcome recording and unsuccessful Ticket endings. |
 | Provisioning and outputs | Context selection/versioning, exact resolver keys and validation, multiple expected outputs and output key namespaces. |

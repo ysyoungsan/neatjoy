@@ -68,7 +68,7 @@ def test_successor_requires_saved_success_and_release(db_session, unclaimed_job,
 
 
 @pytest.mark.parametrize("reason", [
-    "open", "closed", "wrong_ticket", "wrong_plan", "bad_state", "blocked",
+    "reopened", "closed", "wrong_ticket", "wrong_plan", "bad_state", "blocked",
     "live_attempt", "expired_attempt", "missing_resolution", "unowned_running",
 ])
 def test_ineligible_latest_progress_cannot_fall_back_to_idle(db_session, unclaimed_job, reason):
@@ -85,7 +85,7 @@ def test_ineligible_latest_progress_cannot_fall_back_to_idle(db_session, unclaim
                 db_session.get(JobAttempt, case.attempt_id).recovery_json = None
         else:
             data = case.initial_state.model_dump(mode="json")
-            if reason == "open":
+            if reason == "reopened":
                 data["ticket"]["status"] = "open"
             elif reason == "closed":
                 data["ticket"].update(status="closed", closure_reason="cancelled")

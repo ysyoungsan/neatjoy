@@ -224,10 +224,14 @@ def test_claim_rejects_wrong_ticket(claim_case):
     reject(claim_case, ValueError, "State Ticket mismatch")
 
 
-@pytest.mark.parametrize("status", ["open", "closed"])
-def test_claim_requires_in_progress_ticket(claim_case, status):
-    claim_case.state.data["ticket"].update(status=status, closure_reason="cancelled" if status == "closed" else None)
+def test_claim_rejects_closed_ticket(claim_case):
+    claim_case.state.data["ticket"].update(status="closed", closure_reason="cancelled")
     reject(claim_case, ValueError, "Ticket is not in_progress")
+
+
+def test_claim_cannot_start_a_later_job_on_an_open_ticket(claim_case):
+    claim_case.state.data["ticket"]["status"] = "open"
+    reject(claim_case, ValueError, "Only the first Job")
 
 
 def test_claim_requires_job_in_state(claim_case):

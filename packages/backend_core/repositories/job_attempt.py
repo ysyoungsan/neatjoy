@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
-from backend_core.db.models.job_output import JobOutput
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
@@ -21,7 +20,8 @@ from backend_core.schemas.workflow import WorkflowDefinition
 
 from .claim import (
     PendingWait, VerifyReconciliation, activate_job, check_attempts, check_history,
-    check_job_order, entry_step, selected_wait, wait_responses,
+    check_job_order, entry_step, load_workflows, lock_attempts, lock_runs_and_outputs,
+    selected_wait, wait_responses,
 )
 from .state import StateRepository
 
@@ -49,7 +49,7 @@ class FinalisedJobAttempt:
 class JobAttemptRepository:
     """Manage durable JobAttempt ownership.
 
-    Supports first execution and resumption on an in-progress Ticket,
+    Supports first execution on an open Ticket, resumption on an in-progress Ticket,
     normal lease renewal, and normal finalisation after StepRunRepository
     has persisted logical Job progress. Renewal and finalisation do not
     advance State.
@@ -93,7 +93,7 @@ class JobAttemptRepository:
         The caller must generate fresh UUIDs for job_attempt_id and
         lease_token before submission and retain them to investigate an
         uncertain commit. Reusing an old claim is not a retry strategy.
-        TicketFlow owns Ticket initialisation and the in_progress boundary.
+        Claiming the first Job advances an open Ticket in the same snapshot.
         """
         session = self._session
         if not session.in_transaction():
@@ -120,14 +120,11 @@ class JobAttemptRepository:
         progress = StateData.model_validate(state.data)
         if progress.ticket.id != ticket_id:
             raise ValueError("State Ticket mismatch")
-        if progress.ticket.status != "in_progress":
-            raise ValueError("Ticket is not in_progress")
-
         index = next((i for i, item in enumerate(progress.jobs) if item.id == job_id), None)
         if index is None:
             raise ValueError("Job does not exist in State")
         job = progress.jobs[index]
-        check_job_order(progress, index)
+        check_job_order(progress, index, state.version)
         if job.status != "idle" and expected_previous_attempt_id is None:
             raise ValueError("Job is not idle; resumption requires the previous JobAttempt ID")
         if job.status not in ("idle", "waiting", "running"):
@@ -147,14 +144,7 @@ class JobAttemptRepository:
         if dict(records) != {item.id: item.workflow_id for item in progress.jobs}:
             raise ValueError("Persisted Jobs do not match State")
         workflow_ids = {item.workflow_id for item in progress.jobs}
-        workflows = {
-            key: WorkflowDefinition.model_validate(definition)
-            for key, definition in session.execute(
-                select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
-            ).all()
-        }
-        if workflows.keys() != workflow_ids:
-            raise LookupError("Workflow not found")
+        workflows = load_workflows(session, workflow_ids)
         entries = {item.id: entry_step(workflows[item.workflow_id], item) for item in progress.jobs}
         step = entries[job_id]
         if step is None:
@@ -162,30 +152,14 @@ class JobAttemptRepository:
 
         # 3. Serialise ownership across all Jobs. An expired live row still
         # blocks a claim, even if the last Step already saved its result.
-        job_ids = [item.id for item in progress.jobs]
-        attempts = session.scalars(
-            select(JobAttempt).where(JobAttempt.job_id.in_(job_ids))
-            .order_by(JobAttempt.id).with_for_update(of=JobAttempt)
-            .execution_options(populate_existing=True)
-        ).all()
+        attempts = lock_attempts(session, progress)
         previous = check_attempts(progress, job, attempts)
         if any(a.id == job_attempt_id or a.lease_token == lease_token for a in attempts):
             raise ValueError("A fresh JobAttempt ID and lease token are required")
         if previous is not None and previous.id != expected_previous_attempt_id:
             raise ValueError("Previous JobAttempt mismatch")
 
-        runs = session.scalars(
-            select(StepRun).join(JobAttempt, StepRun.job_attempt_id == JobAttempt.id)
-            .where(JobAttempt.job_id.in_(job_ids))
-            .order_by(StepRun.id).with_for_update(of=StepRun)
-            .execution_options(populate_existing=True)
-        ).all()
-        if any(run.status == "running" or run.ended_at is None for run in runs):
-            raise ValueError("Ticket has an unfinished StepRun; recovery required")
-        outputs = session.scalars(
-            select(JobOutput).where(JobOutput.job_id.in_(job_ids), JobOutput.id.in_(progress.outputs.values()))
-            .execution_options(populate_existing=True)
-        ).all() if progress.outputs else []
+        runs, outputs = lock_runs_and_outputs(session, progress)
         now = session.scalar(select(func.clock_timestamp()))
         reserved_run_id = check_history(
             session, progress, workflows, attempts, runs, outputs, entries, now,
