@@ -14,11 +14,14 @@ from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import InputSource
 from config import WorkerConfig
 from executors.step_executor import InputResolver, StepExecutor
-from flows.job_flow import JobFlow
 from handlers.registry import HandlerRegistry
 from schemas import JobResult
 from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
 from services.step_execution import StepExecutionService
+
+
+class JobClaimRejected(ValueError):
+    """A discovered candidate failed the locked claim checks before execution."""
 
 
 class JobAttemptCommitError(RuntimeError):
@@ -56,6 +59,7 @@ class JobFlowManager:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             return JobDiscoveryRepository(
                 session,
+                supports_step=self._executor.supports_step,
                 supports_retry=self._handlers.supports_retry,
                 verify_reconciliation=self._verify_reconciliation,
             ).discover_jobs(limit=limit, after_ticket_id=after_ticket_id)
@@ -74,6 +78,9 @@ class JobFlowManager:
         A rejected claim, lost lease or uncertain execution raises. Never
         convert an exception into a definitive failure or retry it here.
         """
+        # Load the Flow runtime only for runnable work, before acquiring ownership.
+        from flows.job_flow import JobFlow
+
         attempt_id, token = uuid4(), uuid4()
         with self._transaction("claim", attempt_id, token) as session:
             claim = JobAttemptRepository(
@@ -89,7 +96,8 @@ class JobFlowManager:
                 lease_duration_seconds=self._config.lease_duration_seconds,
             )
 
-        result = self._execute(claim)
+        with self._execution(claim) as execution:
+            result = JobFlow(execution=execution).kickoff()
         if not isinstance(result, JobResult) or result.job.id != claim.job_id:
             raise ValueError("Expected a JobResult for the claimed Job")
         if result.status == "recovery_required":
@@ -108,22 +116,21 @@ class JobFlowManager:
                 raise ValueError("JobResult conflicts with persisted Job progress")
         return result
 
-    def _execute(self, claim: ClaimedJobAttempt) -> JobResult:
+    @contextmanager
+    def _execution(self, claim: ClaimedJobAttempt) -> Iterator[StepExecutionService]:
         heartbeat = LeaseRenewalService(self._session_factory, claim, config=self._config)
         try:
             # start() waits for a confirmed renewal in an independent session.
             heartbeat.start()
-            execution = StepExecutionService(
+            yield StepExecutionService(
                 self._session_factory, claim, self._executor, assert_healthy=heartbeat.assert_healthy,
             )
-            result = JobFlow(execution=execution).kickoff()
             heartbeat.assert_healthy()
         finally:
             heartbeat.stop()
         # A renewal in flight at shutdown can still fail while stop() joins it.
         if heartbeat.failure is not None:
             raise LeaseRenewalError(heartbeat.failure)
-        return result
 
     @contextmanager
     def _transaction(self, phase: str, attempt_id: UUID, token: UUID) -> Iterator[Session]:
@@ -133,7 +140,9 @@ class JobFlowManager:
             with self._session_factory() as session, session.begin():
                 yield session
                 staged = True
-        except Exception:
+        except Exception as error:
             if staged:
                 raise JobAttemptCommitError(phase, attempt_id, token) from None
+            if phase == "claim" and isinstance(error, ValueError):
+                raise JobClaimRejected(str(error)) from error
             raise

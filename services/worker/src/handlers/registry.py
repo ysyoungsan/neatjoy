@@ -90,6 +90,9 @@ class HandlerRegistry:
 
         return self._handlers[key][0]
 
+    def is_registered(self, key: str) -> bool:
+        return key in self._handlers
+
     def supports_retry(self, key: str) -> bool:
         """Check declared capability only; unknown handlers are unsafe."""
         registration = self._handlers.get(key)

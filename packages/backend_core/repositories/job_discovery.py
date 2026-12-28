@@ -16,7 +16,7 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.state import StateData
-from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 
 from .claim import (
     PendingWait, VerifyReconciliation, check_attempts, check_history, check_job_order,
@@ -60,10 +60,12 @@ class JobDiscoveryRepository:
 
     def __init__(
         self, session: Session, *,
+        supports_step: Callable[[StepDefinition], bool] | None = None,
         supports_retry: Callable[[str], bool] | None = None,
         verify_reconciliation: VerifyReconciliation | None = None,
     ):
         self._session = session
+        self._supports_step = supports_step
         self._supports_retry = supports_retry
         self._verify_reconciliation = verify_reconciliation
 
@@ -100,6 +102,14 @@ class JobDiscoveryRepository:
                 entries = {j.id: entry_step(workflows[j.workflow_id], j) for j in progress.jobs}
                 step = entries[job.id]
                 if step is None:
+                    continue
+                # A claim can run multiple Steps before it yields. Leave the
+                # Job for a capable Worker if any remaining handler is missing.
+                if self._supports_step is not None and any(
+                    not self._supports_step(definition)
+                    for definition, saved in zip(workflows[job.workflow_id].steps, job.steps)
+                    if saved.status in ("idle", "waiting")
+                ):
                     continue
                 previous = check_attempts(progress, job, evidence.attempts)
                 reserved = check_history(

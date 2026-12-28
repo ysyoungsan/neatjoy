@@ -594,7 +594,9 @@ The repository flushes the Attempt and any new snapshot together. The caller own
 
 **Current JobFlowManager implementation.** [JobFlowManager.run_job](../services/worker/src/managers/job_flow_manager.py) runs one candidate using its Ticket ID, Job ID, expected State version and any required resumption evidence. It commits the claim, waits for [lease renewal](../services/worker/src/services/lease_renewal.py) to confirm ownership and starts JobFlow. It stops renewal before finalising the Attempt against the returned State version. A normal result is returned only after the finalisation commits. A `recovery_required` result leaves the Attempt open.
 
-If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself. Continuous polling, Ticket initialisation, automated repair and the reconciliation Ticket workflow remain separate work.
+If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself.
+
+**Current polling implementation.** The [Worker](../services/worker/src/worker.py) scans all pages and passes each eligible candidate to the manager in sequence. It skips stale claims, continues with unrelated Jobs after execution errors and looks for successors in the next sweep. Shutdown allows the active Job to finish. The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Discovery skips Jobs whose remaining Steps lack registered handlers or input resolvers. Production handler registration, Ticket initialisation, automated repair and the reconciliation Ticket workflow remain separate work.
 
 ### 9.2 Consistency and recovery requirements
 

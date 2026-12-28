@@ -36,8 +36,9 @@ class RecoveryBudgetConfig:
         return cls(**values)
 
 
-_TIMING_FIELDS = (
+_POSITIVE_SETTINGS = (
     "poll_interval_seconds",
+    "poll_batch_size",
     "lease_duration_seconds",
     "renewal_interval_seconds",
     "database_timeout_seconds",
@@ -55,12 +56,13 @@ class WorkerConfig:
     renewal_interval_seconds: int = 15
     database_timeout_seconds: int = 5
     lifecycle_timeout_seconds: int = 10
+    poll_batch_size: int = 50
 
     def __post_init__(self) -> None:
-        for name in _TIMING_FIELDS:
+        for name in _POSITIVE_SETTINGS:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
-                raise ValueError(f"WORKER_{name.upper()} must be positive whole seconds")
+                raise ValueError(f"WORKER_{name.upper()} must be positive and an integer")
         if self.renewal_interval_seconds + self.database_timeout_seconds >= self.lease_duration_seconds:
             raise ValueError(
                 "WORKER_LEASE_DURATION_SECONDS must exceed the sum of "
@@ -75,14 +77,14 @@ class WorkerConfig:
             raise RuntimeError("OPENAI_API_KEY is required")
 
         overrides = {}
-        for name in _TIMING_FIELDS:
+        for name in _POSITIVE_SETTINGS:
             env_name = f"WORKER_{name.upper()}"
             value = os.getenv(env_name)
             if value is not None:
                 try:
                     overrides[name] = int(value)
                 except ValueError:
-                    raise ValueError(f"{env_name} must be positive whole seconds") from None
+                    raise ValueError(f"{env_name} must be positive and an integer") from None
 
         return cls(
             openai_api_key=openai_api_key,

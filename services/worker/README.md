@@ -1,10 +1,19 @@
 # NeatJoy Worker
 
-The startup command validates [WorkerConfig](src/config.py) and exits. It runs without a database connection or OpenAI credentials. Job discovery and dispatch are separate from this check.
+The [Worker](src/worker.py) polls PostgreSQL for first execution and resumption. It starts immediately and runs until you press Ctrl+C or send SIGTERM. Shutdown wakes an idle Worker and lets an active Job finish before exiting.
 
-## Discover Jobs
+## Polling and dispatch
 
-Use [JobFlowManager](src/managers/job_flow_manager.py) to discover ready Jobs in pages. Each candidate in `page.candidates` can be passed to `manager.run_job(**candidate)` for a fresh claim. Follow the [pagination and resumption rules](../../docs/spec.md#claim-and-continuation), including when a page has no candidates. Discovery creates no Attempts or StepRuns.
+Each sweep follows every [discovery page](../../docs/spec.md#claim-and-continuation), including empty pages that have a continuation cursor. The Worker passes one candidate at a time to [JobFlowManager.run_job](src/managers/job_flow_manager.py). The manager rechecks eligibility and owns the claim, lease, execution and finalisation. A stale claim is skipped. If execution fails or requires recovery, the Worker continues with other candidates. It never retries a Step itself.
+
+**Handler registration is still pending.** The default command warns and leaves Jobs unclaimed because this repository has no production business handlers yet. Pass a populated `HandlerRegistry` and any additional input resolvers to [build_worker](src/app.py) when wiring business operations. The State resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
+
+The [Worker configuration](src/config.py) accepts two positive integers for polling.
+
+| Environment variable | Default | Purpose |
+| --- | ---: | --- |
+| `WORKER_POLL_INTERVAL_SECONDS` | 30 | Seconds to wait after each sweep or discovery error |
+| `WORKER_POLL_BATCH_SIZE` | 50 | Maximum Tickets inspected per page |
 
 ## JobAttempt lease settings
 
@@ -23,15 +32,18 @@ All four values must be positive whole seconds. The lease duration must exceed t
 
 Use Python 3.13 to match the [Docker image](Dockerfile). Run these commands from the repository root.
 
-When running Jobs against the [local database](../../infra/local/README.md), set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file.
+Apply the [local migrations](../../infra/local/README.md#apply-application-migrations) before polling. For direct Python runs, set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file.
 
 ### Windows PowerShell
+
+Use UTF-8 so redirected CrewAI logs can display status symbols.
 
 ```powershell
 cd services/worker
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$env:PYTHONPATH = (Resolve-Path ../../packages).Path
+$env:PYTHONPATH = (Resolve-Path ../../packages).Path + ';' + (Resolve-Path src).Path
+$env:PYTHONIOENCODING = 'utf-8'
 .\.venv\Scripts\python.exe -m src.app
 ```
 
@@ -41,7 +53,7 @@ $env:PYTHONPATH = (Resolve-Path ../../packages).Path
 cd services/worker
 python3.13 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-PYTHONPATH=../../packages .venv/bin/python -m src.app
+PYTHONPATH=../../packages:src .venv/bin/python -m src.app
 ```
 
 ## Run with Docker Compose
@@ -52,15 +64,15 @@ With Docker running and the [local credentials](../../infra/local/README.md) con
 docker compose -f infra/local/docker-compose.yml run --build --rm worker
 ```
 
-## Verify the result
+## Run once
 
-A successful run prints the following message and exits with code `0`.
+Append `--once` to the Python command for one complete sweep. This can execute Jobs when handlers are registered. It exits with code `1` for a discovery or execution error, a failed Job or a Job requiring recovery. An empty sweep, stale claim or normal business wait is successful.
 
-```text
-Worker configuration validated.
+```sh
+docker compose -f infra/local/docker-compose.yml run --build --rm worker python -m src.app --once
 ```
 
-Invalid settings produce an error naming the affected variables and exit code `1`. Immediately after the Worker command returns, enter `$LASTEXITCODE` in PowerShell or `echo $?` in a macOS or Linux shell to see the exit code.
+Use `python -m src.app --check-config` to validate Worker settings without connecting to PostgreSQL or requiring an OpenAI key. Invalid settings exit with code `1` and name the affected variables.
 
 ## Run the full Worker test suite
 

@@ -1,19 +1,93 @@
-"""Validate Worker configuration before starting any work."""
+"""Worker process entry point."""
 
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
 import sys
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from .config import WorkerConfig
 
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
+    from backend_core.schemas.workflow import InputSource
+    from executors.step_executor import InputResolver
+    from handlers.registry import HandlerRegistry
+    from worker import Worker
 
-def main() -> int:
+
+def build_worker(
+    engine: Engine,
+    config: WorkerConfig,
+    *,
+    handlers: HandlerRegistry | None = None,
+    input_resolvers: dict[InputSource, InputResolver] | None = None,
+) -> Worker:
+    """Assemble process-local dependencies after configuration validation."""
+    from sqlalchemy.orm import Session
+
+    from handlers.registry import HandlerRegistry
+    from managers.job_flow_manager import JobFlowManager
+    from services.input_resolvers import StateInputResolver
+    from worker import Worker
+
+    if handlers is None:
+        handlers = HandlerRegistry()
+        logging.warning("No business handlers registered. Jobs will remain unclaimed.")
+    manager = JobFlowManager(
+        lambda: Session(engine), handlers, worker_id=str(uuid4()), config=config,
+        input_resolvers={"state": StateInputResolver(), **(input_resolvers or {})},
+    )
+    return Worker(manager, config)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Poll NeatJoy Jobs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-config", action="store_true", help="Validate settings and exit")
+    mode.add_argument("--once", action="store_true", help="Run one complete discovery sweep and exit")
+    args = parser.parse_args(argv)
     try:
-        WorkerConfig.from_env(require_openai_key=False)
+        config = WorkerConfig.from_env(require_openai_key=False)
     except ValueError as error:
         print(f"Invalid Worker configuration. {error}", file=sys.stderr)
         return 1
 
-    print("Worker configuration validated.")
-    return 0
+    if args.check_config:
+        print("Worker configuration validated.")
+        return 0
+
+    from backend_core.database import create_database_engine
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        engine = create_database_engine(os.getenv("DATABASE_URL", ""))
+    except Exception:
+        logging.error("Set DATABASE_URL to a valid postgresql+psycopg URL")
+        return 1
+
+    previous = {}
+    try:
+        worker = build_worker(engine, config)
+
+        def request_stop(signum, frame):
+            worker.stop()
+
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, request_stop)
+        if args.once:
+            return 0 if worker.poll_once() else 1
+        logging.info("Worker polling started")
+        worker.run()
+        return 0
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        engine.dispose()
 
 
 if __name__ == "__main__":

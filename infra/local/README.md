@@ -39,11 +39,12 @@ Run these commands from `infra/local`.
 ```sh
 docker compose up -d --build --wait api
 curl --fail --include http://127.0.0.1:8000/ready
-docker compose run --build --rm worker
 docker compose run --build --rm alembic current
 ```
 
-Use `curl.exe` in Windows PowerShell. Flask returns HTTP 200 when PostgreSQL answers its readiness query. The Worker runs its startup database check and exits successfully. Alembic connects and checks the active revision. A fresh database prints no revision until the first application migration is applied.
+Use `curl.exe` in Windows PowerShell. Flask returns HTTP 200 when PostgreSQL answers its readiness query. Alembic connects and checks the active revision. A fresh database prints no revision until the first application migration is applied.
+
+After [applying the migrations](#apply-application-migrations), run `docker compose run --build --rm worker python -m src.app --once` for one [Worker polling sweep](../../services/worker/README.md#run-once). This can execute eligible Jobs once business handlers are registered. The default Worker command polls continuously.
 
 Compose passes `DATABASE_URL` to each service and uses `supabase-db:5432` on the Docker network. Flask and the Worker connect as `neatjoy_app` using `LOCAL_SUPABASE_APP_PASSWORD`. Alembic connects as `neatjoy_migrator` using `LOCAL_SUPABASE_MIGRATOR_PASSWORD` and runs explicitly when targeted. When running a Python service or Alembic directly on the host, set `DATABASE_URL` with the `postgresql+psycopg` dialect, the corresponding role and password from the local `.env`, and the host address `127.0.0.1:55322`.
 

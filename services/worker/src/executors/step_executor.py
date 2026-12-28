@@ -42,6 +42,12 @@ class StepExecutor:
         )
 
 
+    def supports_step(self, step: StepDefinition) -> bool:
+        """Check local capabilities without resolving inputs or calling handlers."""
+        return self._handler_registry.is_registered(step.handler) and all(
+            requirement.source in self._input_resolvers for requirement in step.inputs
+        )
+
     def execute(
         self,
         step: StepDefinition,

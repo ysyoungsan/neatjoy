@@ -7,9 +7,10 @@ from uuid import uuid4
 import pytest
 
 from config import WorkerConfig
+from flows import job_flow
 from handlers.registry import HandlerRegistry
 from managers import job_flow_manager as module
-from managers.job_flow_manager import JobAttemptCommitError, JobFlowManager
+from managers.job_flow_manager import JobAttemptCommitError, JobClaimRejected, JobFlowManager
 from schemas import JobResult
 from services.lease_renewal import LeaseRenewalError
 
@@ -70,7 +71,7 @@ def lifecycle(monkeypatch):
         job=case.initial_state.jobs[0].model_copy(update={"status": "completed"}),
     )
     constructor = Mock(return_value=flow)
-    monkeypatch.setattr(module, "JobFlow", constructor)
+    monkeypatch.setattr(job_flow, "JobFlow", constructor)
     handlers = HandlerRegistry()
     verifier = Mock()
     config = WorkerConfig(openai_api_key="", lease_duration_seconds=87, renewal_interval_seconds=11,
@@ -138,7 +139,7 @@ def test_claim_passes_resumption_evidence_and_uses_fresh_ownership(lifecycle):
 def test_rejected_claim_never_starts_heartbeat(lifecycle):
     c = lifecycle
     c.repo.claim_job.side_effect = ValueError("blocked")
-    with pytest.raises(ValueError, match="blocked"):
+    with pytest.raises(JobClaimRejected, match="blocked"):
         c.run()
     assert c.events == ["begin", "rollback", "close"]
     c.renewal.assert_not_called()

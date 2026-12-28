@@ -1,8 +1,10 @@
-"""Worker lease timings are validated before the first claim."""
+"""Worker configuration and process lifecycle."""
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +12,8 @@ from config import WorkerConfig
 
 
 _DEFAULTS = {
+    "poll_interval_seconds": 30,
+    "poll_batch_size": 50,
     "lease_duration_seconds": 60,
     "renewal_interval_seconds": 15,
     "database_timeout_seconds": 5,
@@ -25,13 +29,14 @@ def clean_environment(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
 
-def test_default_worker_timings():
+def test_default_worker_settings():
     worker = WorkerConfig.from_env()
     assert worker == WorkerConfig(openai_api_key="test-key", **_DEFAULTS)
 
 
-def test_worker_reads_all_timing_overrides_once(monkeypatch):
-    overrides = dict(lease_duration_seconds=75, renewal_interval_seconds=13,
+def test_worker_reads_all_setting_overrides_once(monkeypatch):
+    overrides = dict(poll_interval_seconds=10, poll_batch_size=7,
+                     lease_duration_seconds=75, renewal_interval_seconds=13,
                      database_timeout_seconds=7, lifecycle_timeout_seconds=4)
     for name, value in overrides.items():
         monkeypatch.setenv(f"WORKER_{name.upper()}", str(value))
@@ -72,6 +77,7 @@ def test_one_second_margin_is_valid(monkeypatch):
 @pytest.mark.parametrize("overrides,invalid", [
     ({}, None),
     ({"WORKER_LEASE_DURATION_SECONDS": "75"}, None),
+    ({"WORKER_POLL_BATCH_SIZE": "0"}, "WORKER_POLL_BATCH_SIZE"),
     ({"WORKER_LEASE_DURATION_SECONDS": "20"}, "WORKER_LEASE_DURATION_SECONDS"),
     ({"WORKER_RENEWAL_INTERVAL_SECONDS": "55"}, "WORKER_RENEWAL_INTERVAL_SECONDS"),
     ({"WORKER_DATABASE_TIMEOUT_SECONDS": "0"}, "WORKER_DATABASE_TIMEOUT_SECONDS"),
@@ -81,7 +87,7 @@ def test_worker_entry_point(monkeypatch, overrides, invalid):
     monkeypatch.delenv("OPENAI_API_KEY")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     process = subprocess.run(
-        [sys.executable, "-B", "-m", "src.app"],
+        [sys.executable, "-B", "-m", "src.app", "--check-config"],
         cwd=Path(__file__).resolve().parents[2],
         env={**os.environ, **overrides}, capture_output=True, text=True, timeout=15,
     )
@@ -92,3 +98,53 @@ def test_worker_entry_point(monkeypatch, overrides, invalid):
     else:
         assert process.returncode == 0, process.stderr
         assert "Worker configuration validated." in process.stdout
+
+
+@pytest.fixture
+def entry_point(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    from src import app
+
+    return app
+
+
+@pytest.mark.parametrize("value", ["", "invalid-private-url"])
+def test_polling_rejects_invalid_database_url_without_logging_it(entry_point, monkeypatch, value, caplog):
+    if value:
+        monkeypatch.setenv("DATABASE_URL", value)
+    assert entry_point.main(["--once"]) == 1
+    assert "DATABASE_URL" in caplog.text and "invalid-private-url" not in caplog.text
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_continuous_worker_handles_stop_and_releases_resources(entry_point, monkeypatch, signum):
+    engine, worker = Mock(), Mock()
+    previous = {key: signal.getsignal(key) for key in (signal.SIGINT, signal.SIGTERM)}
+    monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
+    monkeypatch.setattr(entry_point, "build_worker", Mock(return_value=worker))
+
+    def interrupt():
+        handler = signal.getsignal(signum)
+        assert handler is not previous[signum]
+        handler(signum, None)
+
+    worker.run.side_effect = interrupt
+    assert entry_point.main([]) == 0
+    worker.run.assert_called_once_with()
+    worker.stop.assert_called_once_with()
+    worker.poll_once.assert_not_called()
+    engine.dispose.assert_called_once_with()
+    assert all(signal.getsignal(key) == old for key, old in previous.items())
+
+
+def test_once_reports_an_unsuccessful_sweep_and_disposes_engine(entry_point, monkeypatch):
+    engine, worker = Mock(), Mock()
+    monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
+    monkeypatch.setattr(entry_point, "build_worker", Mock(return_value=worker))
+    worker.poll_once.return_value = False
+    assert entry_point.main(["--once"]) == 1
+    worker.poll_once.assert_called_once_with()
+    worker.run.assert_not_called()
+    engine.dispose.assert_called_once_with()

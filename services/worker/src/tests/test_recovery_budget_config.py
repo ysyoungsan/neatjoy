@@ -22,6 +22,7 @@ def clean_environment(monkeypatch):
     for name in ("LEASE_DURATION", "RENEWAL_INTERVAL", "DATABASE_TIMEOUT", "LIFECYCLE_TIMEOUT"):
         monkeypatch.delenv(f"WORKER_{name}_SECONDS", raising=False)
     monkeypatch.delenv("WORKER_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("WORKER_POLL_BATCH_SIZE", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
 
