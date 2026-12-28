@@ -1,0 +1,128 @@
+"""Coordinate one normal JobAttempt from claim through confirmed release."""
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from uuid import UUID, uuid4
+
+from sqlalchemy.orm import Session
+
+from backend_core.repositories.claim import VerifyReconciliation
+from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
+from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.workflow import InputSource
+from executors.step_executor import InputResolver, StepExecutor
+from flows.job_flow import JobFlow
+from handlers.registry import HandlerRegistry
+from schemas import JobResult
+from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
+from services.step_execution import StepExecutionService
+
+
+class JobAttemptCommitError(RuntimeError):
+    """Retain ownership for investigation without printing the lease token."""
+
+    def __init__(self, phase: str, job_attempt_id: UUID, lease_token: UUID):
+        super().__init__(f"Unconfirmed {phase} commit for JobAttempt {job_attempt_id}")
+        self.job_attempt_id = job_attempt_id
+        self.lease_token = lease_token
+
+
+class JobFlowManager:
+    """Run one candidate. Discovery, recovery and successor selection belong to the caller."""
+
+    LEASE_DURATION_SECONDS = 60
+
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        handlers: HandlerRegistry,
+        *,
+        worker_id: str,
+        input_resolvers: Mapping[InputSource, InputResolver] | None = None,
+        verify_reconciliation: VerifyReconciliation | None = None,
+    ):
+        self._session_factory = session_factory
+        self._worker_id = worker_id
+        self._handlers = handlers
+        self._executor = StepExecutor(handlers, input_resolvers)
+        self._verify_reconciliation = verify_reconciliation
+
+    def run_job(
+        self,
+        *,
+        ticket_id: UUID,
+        job_id: UUID,
+        expected_state_version: int,
+        expected_previous_attempt_id: UUID | None = None,
+        wait_response_id: UUID | None = None,
+    ) -> JobResult:
+        """Return a committed result, or recovery_required with the Attempt left open.
+
+        A rejected claim, lost lease or uncertain execution raises. Never
+        convert an exception into a definitive failure or retry it here.
+        """
+        attempt_id, token = uuid4(), uuid4()
+        with self._transaction("claim", attempt_id, token) as session:
+            claim = JobAttemptRepository(
+                session,
+                supports_retry=self._handlers.supports_retry,
+                verify_reconciliation=self._verify_reconciliation,
+            ).claim_job(
+                ticket_id=ticket_id, job_id=job_id, job_attempt_id=attempt_id,
+                lease_token=token, worker_id=self._worker_id,
+                expected_state_version=expected_state_version,
+                expected_previous_attempt_id=expected_previous_attempt_id,
+                wait_response_id=wait_response_id,
+                lease_duration_seconds=self.LEASE_DURATION_SECONDS,
+            )
+
+        result = self._execute(claim)
+        if not isinstance(result, JobResult) or result.job.id != claim.job_id:
+            raise ValueError("Expected a JobResult for the claimed Job")
+        if result.status == "recovery_required":
+            return result
+
+        error = None
+        if result.status == "failed":
+            error = ErrorData(code="step_failed", message="A Step reported failure.")
+        with self._transaction("finalisation", attempt_id, token) as session:
+            ended = JobAttemptRepository(session).finalise_attempt(
+                ticket_id=ticket_id, job_id=job_id, job_attempt_id=attempt_id,
+                lease_token=token, expected_state_version=result.state_version, error=error,
+            )
+            expected = "yielded" if result.status == "waiting" else result.status
+            if ended.status != expected:
+                raise ValueError("JobResult conflicts with persisted Job progress")
+        return result
+
+    def _execute(self, claim: ClaimedJobAttempt) -> JobResult:
+        heartbeat = LeaseRenewalService(
+            self._session_factory, claim, lease_duration_seconds=self.LEASE_DURATION_SECONDS,
+        )
+        try:
+            # start() waits for a confirmed renewal in an independent session.
+            heartbeat.start()
+            execution = StepExecutionService(
+                self._session_factory, claim, self._executor, assert_healthy=heartbeat.assert_healthy,
+            )
+            result = JobFlow(execution=execution).kickoff()
+            heartbeat.assert_healthy()
+        finally:
+            heartbeat.stop()
+        # A renewal in flight at shutdown can still fail while stop() joins it.
+        if heartbeat.failure is not None:
+            raise LeaseRenewalError(heartbeat.failure)
+        return result
+
+    @contextmanager
+    def _transaction(self, phase: str, attempt_id: UUID, token: UUID) -> Iterator[Session]:
+        """Separate ordinary repository rejections from an uncertain commit or close."""
+        staged = False
+        try:
+            with self._session_factory() as session, session.begin():
+                yield session
+                staged = True
+        except Exception:
+            if staged:
+                raise JobAttemptCommitError(phase, attempt_id, token) from None
+            raise

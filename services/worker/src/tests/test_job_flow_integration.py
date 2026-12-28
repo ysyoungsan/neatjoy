@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -20,8 +21,9 @@ from backend_core.schemas.workflow import StepResult
 from executors.step_executor import StepExecutor
 from flows.job_flow import JobFlow
 from handlers.registry import HandlerRegistry
+from managers.job_flow_manager import JobFlowManager
 from services.input_resolvers import OutputInputResolver
-from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
+from services.lease_renewal import LeaseRenewalError
 from services.step_execution import StepExecutionService
 
 from .test_job_attempt_integration import (
@@ -293,7 +295,6 @@ def test_handlers_observe_committed_progress_without_execution_locks(postgres_en
     case = _new_claim_case()
     with factory() as session, session.begin():
         _seed_unclaimed_job(session, case)
-        claim = _claim(session, case)
 
     observations = []
 
@@ -301,8 +302,12 @@ def test_handlers_observe_committed_progress_without_execution_locks(postgres_en
         with factory() as reader, reader.begin():
             reader.execute(select(Ticket.id).where(Ticket.id == case.ticket_id).with_for_update(nowait=True))
             rows = _read_execution_rows(reader, case.ticket_id)
+            attempt, = rows["job_attempts"]
+            original_expiry = attempt["started_at"] + timedelta(seconds=JobFlowManager.LEASE_DURATION_SECONDS)
             observations.append((
                 rows["states"][-1]["version"],
+                attempt["status"],
+                attempt["lease_expires_at"] > original_expiry,
                 {run["step_key"]: run["status"] for run in rows["step_runs"]},
                 len(rows["job_outputs"]),
             ))
@@ -318,21 +323,18 @@ def test_handlers_observe_committed_progress_without_execution_locks(postgres_en
     registry = HandlerRegistry()
     registry.register("validate_request", validate)
     registry.register("generate_quote", quote)
-    heartbeat = LeaseRenewalService(factory, claim)
-    execution = StepExecutionService(
-        factory, claim, StepExecutor(registry), assert_healthy=heartbeat.assert_healthy,
+    result = JobFlowManager(factory, registry, worker_id="observer-test").run_job(
+        ticket_id=case.ticket_id, job_id=case.job_id, expected_state_version=1,
     )
-    try:
-        heartbeat.start()
-        result = JobFlow(execution=execution).kickoff()
-    finally:
-        heartbeat.stop()
 
-    assert heartbeat.failure is None
     assert observations == [
-        (3, {"validate_request": "running"}, 0),
-        (5, {"validate_request": "completed", "generate_quote": "running"}, 1),
+        (3, "running", True, {"validate_request": "running"}, 0),
+        (5, "running", True, {"validate_request": "completed", "generate_quote": "running"}, 1),
     ]
     assert result.state_version == 6 and result.status == "completed"
     with factory() as session, session.begin():
-        assert _end(session, case, result.state_version).status == "completed"
+        rows = _read_execution_rows(session, case.ticket_id)
+        attempt, = rows["job_attempts"]
+        assert attempt["worker_id"] == "observer-test"
+        assert attempt["status"] == "completed" and attempt["ended_at"] is not None
+        assert rows["states"][-1]["version"] == result.state_version

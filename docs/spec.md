@@ -588,12 +588,14 @@ The repository flushes the Attempt and any new snapshot together. The caller own
 
 **Current JobFlow implementation.** [JobFlow](../services/worker/src/flows/job_flow.py) starts from a committed claim. [StepExecutionService](../services/worker/src/services/step_execution.py) reloads the pinned Workflow and latest State for that live Attempt, commits each StepRun start before invoking the handler and returns the committed result snapshot for routing. A fresh Flow can continue between Steps without repeating completed work. A Step still marked `running` requires recovery. The returned `JobResult.state_version` identifies the snapshot to check when ending the Attempt.
 
-The caller starts and stops lease renewal and finalises the Attempt. Worker discovery, manager orchestration, automated repair decisions and the reconciliation Ticket workflow remain separate work.
+**Current JobFlowManager implementation.** [JobFlowManager.run_job](../services/worker/src/managers/job_flow_manager.py) runs one candidate using its Ticket ID, Job ID, expected State version and any required resumption evidence. It commits the claim, waits for [lease renewal](../services/worker/src/services/lease_renewal.py) to confirm ownership and starts JobFlow. It stops renewal before finalising the Attempt against the returned State version. A normal result is returned only after the finalisation commits. A `recovery_required` result leaves the Attempt open.
+
+If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself. Worker discovery, automated repair and the reconciliation Ticket workflow remain separate work.
 
 ### 9.2 Consistency and recovery requirements
 
 - Initialise all planned Jobs and State version 1 together once per Ticket. An empty Job list cannot establish successful completion.
-- Initially allow one active JobAttempt per Ticket. Different Tickets may run concurrently. Claim with a bounded lease, recover expired ownership and prevent an old Worker from publishing after losing ownership. Exact claim implementation remains open.
+- Initially allow one active JobAttempt per Ticket. Different Tickets may run concurrently. Claim with a bounded lease, recover expired ownership and prevent an old Worker from publishing after losing ownership.
 - Apply the snapshot rules in section 6 to every writer. Reload the latest committed snapshot on restart. CrewAI runtime state is temporary.
 - Every external side effect needs a stable operation identity across retries. A StepRun retry is a new log record; it is not a new payment, appointment or notification. Verify uncertain provider effects before repeating them.
 - Deduplicate and verify provider callbacks; handle events that arrive before the Worker saves a wait. A payment provider operation is not part of the local database transaction: use durable request identity, record outcomes and reconcile uncertainty.
