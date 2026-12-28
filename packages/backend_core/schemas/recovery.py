@@ -9,14 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 RecoveryPolicy = Literal["retry", "reconcile", "manual"]
 
 
-# Independent categories of durably scheduled and authorised recovery.
-RecoveryActionKind = Literal[
-    "job_reclaim",
-    "step_retry",
-    "reconciliation",
-]
-
-
 class RecoveryConfig(BaseModel):
     """Limits on automatic recovery for one logical Step.
 

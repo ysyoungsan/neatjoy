@@ -69,8 +69,8 @@ class ExecutionBlockRepository:
         Ticket lock while verifying resolution and staging related changes.
         Invalid persisted JSON raises a validation error, never an unblocked
         result. Legacy blocks retain a missing ID on read. A legacy block
-        cannot identify an automatic recovery action. Explicit repair of
-        corrupt data is outside this repository.
+        cannot identify a specific interruption for automatic recovery.
+        Repair of corrupt data is outside this repository.
         """
         self._require_transaction()
         ticket, has_block = self._load_ticket(ticket_id, for_update=for_update)
@@ -141,8 +141,7 @@ class ExecutionBlockRepository:
     def verify_execution_block(self, ticket_id: UUID, expected_block: ExecutionBlock) -> None:
         """Require the exact locked block to remain present without changing it.
 
-        Used after reconciliation authorisation. This is an equality guard,
-        not a claim or proof of evidence. Caller retains the lock and must
+        The caller still needs to verify ownership and evidence. Retain the lock and
         roll back the transaction if the block changed. Like clear, refuse
         noncanonical persisted JSON; do not rewrite it to match the snapshot.
         """

@@ -1,14 +1,12 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.schemas.errors import ErrorData
-from backend_core.schemas.statuses import ExecutionPurpose
 from backend_core.schemas.workflow import StepResult
 
 from backend_core.db.models.ticket import Ticket
@@ -17,7 +15,6 @@ from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
-from .job_attempt import ClaimedJobAttempt
 from .job_output import JobOutputRepository
 
 from backend_core.schemas.state import (
@@ -153,11 +150,6 @@ class StepRunRepository:
         if attempt.lease_token != lease_token:
             raise ValueError("Invalid lease token")
 
-        # Only a normal execution lease can start or finalise normal Steps.
-        # Use the freshly locked JobAttempt, never a caller-supplied purpose.
-        if attempt.purpose != "execution":
-            raise ValueError("JobAttempt purpose is not execution")
-
         # 4. Validate current State.
         state_data = StateData.model_validate(state.data)
 
@@ -260,41 +252,14 @@ class StepRunRepository:
             raise ValueError("Execution lease has expired")
 
         # 7. Insert the running StepRun and select it in State.
-        return self._start_locked_step_run(
-            state=state, state_data=state_data, job_index=job_index, step_index=step_index,
-            job_attempt_id=job_attempt_id, now=now,
-        )
-
-    def _add_running_step_run(
-        self, *, job_id: UUID, step_key: str, job_attempt_id: UUID,
-        now: datetime, step_run_id: UUID | None = None,
-    ) -> StepRun:
-        """Shared insertion; the caller controls State selection and flushing."""
+        new_version = state.version + 1
         run = StepRun(
-            id=step_run_id, job_attempt_id=job_attempt_id, step_key=step_key,
-            status="running", outcome=None, operation_key=f"{job_id}:{step_key}",
+            job_attempt_id=job_attempt_id, step_key=step.key,
+            status="running", outcome=None, operation_key=f"{job_id}:{step.key}",
             started_at=now, ended_at=None, error_json=None,
         )
-        self._session.add(run)
-        return run
-
-    def _start_locked_step_run(
-        self, *, state: State, state_data: StateData, job_index: int, step_index: int,
-        job_attempt_id: UUID, now: datetime, step_run_id: UUID | None = None,
-    ) -> StartedStepRun:
-        """Shared normal-execution insertion and State selection."""
-        session = self._session
-        job = state_data.jobs[job_index]
-        key = job.steps[step_index].key
-        new_version = state.version + 1
-        run = self._add_running_step_run(
-            job_id=job.id, step_key=key, job_attempt_id=job_attempt_id,
-            now=now, step_run_id=step_run_id,
-        )
-        if step_run_id is None:
-            # Normal start uses the database-generated ID. Recovery uses a
-            # preallocated ID to make uncertain commits investigable.
-            session.flush()
+        session.add(run)
+        session.flush()
         data = state_data.model_dump(mode="json")
         data["jobs"][job_index]["steps"][step_index].update(
             status="running", step_run_id=str(run.id), outcome=None,
@@ -304,84 +269,6 @@ class StepRunRepository:
         state.version = new_version
         session.flush()
         return StartedStepRun(run.id, run.operation_key, new_version, updated)
-
-    def stage_retried_step_run(
-        self, *, state: State, source: StepRun, claim: ClaimedJobAttempt,
-        step_run_id: UUID, started_at: datetime,
-    ) -> StartedStepRun:
-        """Insert a retry StepRun and select it in already-locked State.
-
-        Internal persistence boundary, not standalone authority. The recovery
-        coordinator must hold Ticket/State/history locks, verify source lineage,
-        policy, replay safety, budget and the matched pending action/block,
-        and have flushed the new attempt in this transaction. The supplied
-        start time is the new attempt's database-sampled start time. Keep
-        the block until the action is authorised; roll back on ANY error.
-        """
-        index, step_index = self._validate_interrupted_step_start(
-            state=state, source=source, claim=claim, step_run_id=step_run_id,
-            started_at=started_at, purpose="execution",
-        )
-        return self._start_locked_step_run(
-            state=state, state_data=claim.state_data, job_index=index, step_index=step_index,
-            job_attempt_id=claim.job_attempt_id, now=started_at, step_run_id=step_run_id,
-        )
-
-    def stage_reconciliation_step_run(
-        self, *, state: State, source: StepRun, claim: ClaimedJobAttempt,
-        step_run_id: UUID, started_at: datetime,
-    ) -> StartedStepRun:
-        """Insert a separate reconciliation probe without selecting it in State.
-
-        Internal write boundary with the same locked lineage preconditions as
-        retry staging, but requires a reconciliation-purpose claim. The new
-        StepRun identifies the same logical operation, not a replay of it.
-        State still selects the failed normal source; its data and version
-        remain unchanged. The coordinator must authorise the action and retain
-        the matched block in this transaction. Roll back on ANY error.
-        """
-        self._validate_interrupted_step_start(
-            state=state, source=source, claim=claim, step_run_id=step_run_id,
-            started_at=started_at, purpose="reconciliation",
-        )
-        run = self._add_running_step_run(
-            job_id=claim.job_id, step_key=source.step_key,
-            job_attempt_id=claim.job_attempt_id, now=started_at, step_run_id=step_run_id,
-        )
-        self._session.flush()
-        return StartedStepRun(run.id, run.operation_key, claim.state_version, claim.state_data)
-
-    def _validate_interrupted_step_start(
-        self, *, state: State, source: StepRun, claim: ClaimedJobAttempt,
-        step_run_id: UUID, started_at: datetime, purpose: ExecutionPurpose,
-    ) -> tuple[int, int]:
-        """Common local write guards for retry and first reconciliation."""
-        if not self._session.in_transaction():
-            raise RuntimeError("An active transaction is required")
-        if not isinstance(step_run_id, UUID):
-            raise TypeError("step_run_id must be a UUID")
-        label = "Reconciliation" if purpose == "reconciliation" else "Step retry"
-        if claim.purpose != purpose:
-            raise ValueError(f"{label} requires a {purpose}-purpose claim")
-        if (state.version != claim.state_version
-                or StateData.model_validate(state.data) != claim.state_data):
-            raise ValueError(f"{label} State snapshot mismatch")
-        data = claim.state_data
-        index = next((i for i, job in enumerate(data.jobs) if job.id == claim.job_id), None)
-        if data.ticket.status != "in_progress" or index is None or data.jobs[index].status != "running":
-            raise ValueError(f"{label} requires a running Job on an in-progress Ticket")
-        running = [(i, step) for i, step in enumerate(data.jobs[index].steps) if step.status == "running"]
-        if (len(running) != 1 or running[0][1].step_run_id != source.id
-                or running[0][1].key != source.step_key):
-            raise ValueError(f"{label} source does not match the selected running Step")
-        if (source.status != "failed" or source.ended_at is None or source.outcome is not None
-                or source.operation_key != f"{claim.job_id}:{source.step_key}"
-                or source.job_attempt_id == claim.job_attempt_id or source.id == step_run_id
-                or not source.started_at <= source.ended_at <= started_at < claim.lease_expires_at):
-            raise ValueError(f"Invalid source StepRun or replacement lease for {label}")
-        if any(step.step_run_id == step_run_id for job in data.jobs for step in job.steps):
-            raise ValueError(f"{label} requires a fresh StepRun ID")
-        return index, running[0][0]
 
     def finalise_step_run(
         self,
@@ -532,11 +419,6 @@ class StepRunRepository:
 
         if attempt.lease_token != lease_token:
             raise ValueError("Invalid lease token")
-
-        # Only a normal execution lease can start or finalise normal Steps.
-        # Use the freshly locked JobAttempt, never a caller-supplied purpose.
-        if attempt.purpose != "execution":
-            raise ValueError("JobAttempt purpose is not execution")
 
         # 5. Lock and validate StepRun.
         step_run = session.scalar(
@@ -866,5 +748,3 @@ class StepRunRepository:
         state.version += 1
 
         return updated_state
-
-    

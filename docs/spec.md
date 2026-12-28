@@ -293,7 +293,7 @@ Each Ticket has one logical State represented by immutable versions. The Worker 
 - `outputs` references JobOutput IDs, never Approval/Quote/etc. IDs directly. Keep the actual reusable contents and business records in their own tables.
 - Use `outcome` only for conditional routing. A completed branching Step records the routing result. Normal completion also records it on the StepRun. A verified correction preserves the original failed StepRun and its null outcome (section 9.4).
 
-**Implementation status.** The [State model](../packages/backend_core/db/models/state.py) and [migration 3472726fb279](../migrations/database/versions/3472726fb279_version_immutable_ticket_states.py) implement immutable versions. PostgreSQL locks the Ticket and checks that each insert supplies the next version. It rejects updates, deletes and truncation. The existing Worker still expects a single mutable row. Deploy this migration together with readers that select the highest version and writers that append a new row.
+**Implementation status.** The [State model](../packages/backend_core/db/models/state.py) and [migration 3472726fb279](../migrations/database/versions/3472726fb279_version_immutable_ticket_states.py) implement immutable versions. PostgreSQL locks the Ticket and checks that each insert supplies the next version. It rejects updates, deletes and truncation. [Recovery](../packages/backend_core/repositories/recovery.py) reads the latest snapshot under the Ticket lock. Normal execution still needs to read the latest version and append changes before deployment.
 
 ### 6.1 Example State while waiting for quote acceptance
 
@@ -646,7 +646,7 @@ Only the first three rows require structural changes. The 22 entities in section
 
 | Model | Change |
 | --- | --- |
-| [JobAttempt](../packages/backend_core/db/models/job_attempt.py) | Revision `2f5169d95e06` adds nullable JSONB `recovery_json`. Revision `8482c6e65778` removes `purpose` and `ck_job_attempts_purpose`. Deploy after retiring the Worker's purpose checks. Downgrade restores `reconciliation` for linked RecoveryAction targets and defaults all other attempts to `execution`. |
+| [JobAttempt](../packages/backend_core/db/models/job_attempt.py) | Revision `2f5169d95e06` adds nullable JSONB `recovery_json`. Revision `8482c6e65778` removes `purpose` and `ck_job_attempts_purpose`. Downgrade restores `reconciliation` for linked RecoveryAction targets and defaults all other attempts to `execution`. |
 | [State](../packages/backend_core/db/models/state.py) | Revision `3472726fb279` replaces `uq_states_ticket_id` with `uq_states_ticket_version` on `(ticket_id, version)`. The JSON shape stays unchanged. The Worker changes in section 6 are pending. |
 | RecoveryAction | The model is retired. [Revision `636df00f59ee`](../migrations/database/versions/636df00f59ee_drop_recovery_actions.py) drops `neatjoy.recovery_actions` only when empty. Downgrade recreates the empty table with its original constraints, indexes, grants and access policy. |
 | [Ticket](../packages/backend_core/db/models/ticket.py) | [ExecutionBlock](../packages/backend_core/schemas/execution_block.py) accepts an optional `not_before` at or after `created_at`. Omit it when there is no delay. Reaching that time leaves the Ticket blocked until recovery clears it. Use `request_json` and unique `request_key` for reconciliation. |
@@ -675,7 +675,8 @@ Both `step_retry_allowed` and `confirmed_completed` require `source_step_run_id`
 
 - Keep existing Alembic history. The State upgrade preserves each current row's ID, Ticket, version, data and creation time. It drops `updated_at` and its trigger and limits the application role to reading and inserting snapshots. Earlier overwritten versions cannot be reconstructed. Downgrade requires at most one snapshot per Ticket and restores `updated_at` from `created_at`.
 - Keep the policies `retry`, `reconcile` and `manual`. Use the current block for scheduling, the original Attempt's resolution for Job recovery limits and T2's investigation history for reconciliation limits. For Step retries, count a new committed StepRun following a failed run of the same operation with a verified retry decision. Exclude ordinary waits, duplicate notifications and crashes before Step start.
-- **Before deployment.** Retire the [old recovery path](../services/worker/src/services/job_recovery.py) and purpose checks. Verify recovery counts across repeated crashes at one version. Before retiring any legacy rows, preserve outstanding delays, used budgets and historical evidence, including reconciliation target links needed for a rollback of `8482c6e65778`. Resolve or safely transfer active investigations.
+- **Current Worker.** [JobRecoveryService](../services/worker/src/services/job_recovery.py) inspects leases and closes expired execution records. It preserves saved stopping results and places unresolved work on manual hold. Automatic resolution, retry accounting and reconciliation Tickets remain pending.
+- **Before deployment.** Verify recovery counts across repeated crashes at one version. Before retiring any legacy rows, preserve outstanding delays, used budgets and historical evidence, including reconciliation target links needed for a rollback of `8482c6e65778`. Resolve or safely transfer active investigations.
 
 ## 10. Website and dashboard requirements
 

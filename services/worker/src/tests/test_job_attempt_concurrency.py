@@ -138,7 +138,7 @@ def _assert_saved_claim(session, case, owner=None):
     else:
         attempt, = rows["job_attempts"]
         assert attempt["id"] == owner.attempt_id and attempt["lease_token"] == owner.lease_token
-        assert attempt["attempt_no"] == 1 and attempt["purpose"] == "execution"
+        assert attempt["attempt_no"] == 1
         assert attempt["status"] == "running" and attempt["ended_at"] is None
         expected = case.initial_state.model_dump(mode="json")
         expected["jobs"][0]["status"] = "running"

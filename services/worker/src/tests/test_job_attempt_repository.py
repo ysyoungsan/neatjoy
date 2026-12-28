@@ -101,7 +101,6 @@ def test_claim_job(claim_case, first_job):
     assert attempt.id == result.job_attempt_id == case.args["job_attempt_id"]
     assert attempt.job_id == result.job_id == case.args["job_id"]
     assert attempt.attempt_no == result.attempt_no == 1
-    assert attempt.purpose == "execution"
     assert attempt.status == "running"
     assert attempt.started_at == case.now
     assert attempt.ended_at is None
@@ -336,7 +335,6 @@ def renewal_case(claim_case):
         id=case.args["job_attempt_id"],
         job_id=case.args["job_id"],
         attempt_no=1,
-        purpose="execution",
         status="running",
         started_at=case.now - timedelta(seconds=30),
         ended_at=None,
@@ -490,12 +488,6 @@ def test_renewal_requires_running_unended_attempt(renewal_case, status, ended):
 def test_renewal_rejects_wrong_token(renewal_case):
     renewal_case.args["lease_token"] = uuid4()
     reject_renewal(renewal_case, ValueError, "Invalid lease token", 2)
-
-
-@pytest.mark.parametrize("purpose", ["reconciliation", None, "unexpected"])
-def test_renewal_requires_execution_purpose(renewal_case, purpose):
-    renewal_case.attempt.purpose = purpose
-    reject_renewal(renewal_case, ValueError, "JobAttempt purpose is not execution", 2)
 
 
 @pytest.mark.parametrize("remaining", [-1, 0, None], ids=["expired", "exact_expiry", "missing"])
@@ -781,8 +773,6 @@ def test_finalisation_revalidates_error(finalisation_case, problem, exception, m
     ("failed", ValueError, "JobAttempt is not running"),
     ("ended_running", ValueError, "JobAttempt is not running"),
     ("token", ValueError, "Invalid lease token"),
-    ("reconciliation", ValueError, "JobAttempt purpose is not execution"),
-    ("null_purpose", ValueError, "JobAttempt purpose is not execution"),
 ])
 def test_finalisation_checks_attempt_ownership(finalisation_case, problem, exception, message):
     case = finalisation_case
@@ -794,8 +784,6 @@ def test_finalisation_checks_attempt_ownership(finalisation_case, problem, excep
         case.attempt.ended_at = case.now
     elif problem == "token":
         case.args["lease_token"] = uuid4()
-    else:
-        case.attempt.purpose = None if problem == "null_purpose" else problem
     reject_finalisation(case, exception, message, 3)
     case.session.execute.assert_not_called()
 
@@ -890,285 +878,3 @@ def test_finalisation_first_attempt_requires_its_full_selected_history(finalisat
     # belong to this first Attempt. There can be no legitimate prior prefix.
     case.run_rows.all.return_value.pop(0)
     reject_finalisation(case, ValueError, "First JobAttempt history does not cover State", 3)
-
-
-# The recovery service owns the full locked validation; this repository
-# staging operation only inserts the already validated ownership generation.
-
-
-@pytest.fixture
-def reclaimed_attempt_case(renewal_case):
-    case = renewal_case
-    source = case.attempt
-    source.status = "failed"
-    source.ended_at = case.now - timedelta(seconds=1)
-    source.lease_expires_at = source.ended_at
-    source.error_json = {"code": "lease_expired", "message": "Expired."}
-    source.attempt_no = 3
-    case.session.scalar.side_effect = [case.now]
-    case.args = dict(
-        source=source, progress=StateData.model_validate(case.state.data),
-        state_version=case.state.version, job_attempt_id=uuid4(), lease_token=uuid4(),
-        worker_id="reclaim-worker", duration=timedelta(seconds=60), not_before=case.now,
-    )
-    return case
-
-
-def test_stage_reclaimed_attempt_uses_shared_claim_contract(reclaimed_attempt_case):
-    case = reclaimed_attempt_case
-    original = attempt_snapshot(case.attempt)
-    progress = deepcopy(case.args["progress"].model_dump(mode="json"))
-    result = case.repository.stage_reclaimed_attempt(**case.args)
-    new = case.session.add.call_args.args[0]
-    assert isinstance(result, ClaimedJobAttempt)
-    assert isinstance(new, JobAttempt)
-    assert new.id == result.job_attempt_id == case.args["job_attempt_id"]
-    assert new.job_id == result.job_id == case.attempt.job_id
-    assert new.attempt_no == result.attempt_no == 4
-    assert new.purpose == "execution" and new.status == "running"
-    assert new.started_at == case.now and new.ended_at is None
-    assert new.lease_token == result.lease_token == case.args["lease_token"]
-    assert new.lease_expires_at == result.lease_expires_at == case.now + timedelta(seconds=60)
-    assert result.state_version == case.state.version
-    assert result.state_data.model_dump(mode="json") == progress
-    assert attempt_snapshot(case.attempt) == original
-    assert "CLOCK_TIMESTAMP()" in sql(case.session.scalar.call_args.args[0])
-    case.session.scalar.assert_called_once()
-    case.session.flush.assert_called_once_with()
-    case.session.commit.assert_not_called()
-    case.session.rollback.assert_not_called()
-
-
-@pytest.mark.parametrize("problem,message", [
-    ("source_running", "Invalid source JobAttempt"),
-    ("source_purpose", "Invalid source JobAttempt"),
-    ("unended_source", "Invalid source JobAttempt"),
-    ("source_active_lease", "Invalid source JobAttempt"),
-    ("source_number_overflow", "Invalid source JobAttempt"),
-    ("old_id", "fresh attempt ID and lease token"),
-    ("old_token", "fresh attempt ID and lease token"),
-    ("nonpositive_duration", "positive lease duration"),
-    ("running_step", "at a Step boundary"),
-    ("job_idle", "at a Step boundary"),
-    ("ticket_closed", "at a Step boundary"),
-    ("not_due", "not due"),
-])
-def test_stage_reclaimed_attempt_rejects_invalid_local_write_conditions(reclaimed_attempt_case, problem, message):
-    case = reclaimed_attempt_case
-    source = case.attempt
-    if problem == "source_running":
-        source.status = "running"
-    elif problem == "source_purpose":
-        source.purpose = "reconciliation"
-    elif problem == "unended_source":
-        source.ended_at = None
-    elif problem == "source_active_lease":
-        source.lease_expires_at = case.now
-    elif problem == "source_number_overflow":
-        source.attempt_no = 2_147_483_647
-    elif problem == "old_id":
-        case.args["job_attempt_id"] = source.id
-    elif problem == "old_token":
-        case.args["lease_token"] = source.lease_token
-    elif problem == "nonpositive_duration":
-        case.args["duration"] = timedelta(0)
-    elif problem in ("running_step", "job_idle", "ticket_closed"):
-        data = case.args["progress"].model_dump(mode="json")
-        if problem == "running_step":
-            data["jobs"][1]["steps"][0].update(status="running", step_run_id=str(uuid4()))
-        elif problem == "job_idle":
-            data["jobs"][1]["status"] = "idle"
-        else:
-            data["ticket"].update(status="closed", closure_reason="cancelled")
-        case.args["progress"] = StateData.model_validate(data)
-    else:
-        case.args["not_before"] = case.now + timedelta(seconds=1)
-    before = attempt_snapshot(source)
-    with pytest.raises(ValueError, match=message):
-        case.repository.stage_reclaimed_attempt(**case.args)
-    assert attempt_snapshot(source) == before
-    case.session.add.assert_not_called()
-    case.session.flush.assert_not_called()
-    case.session.commit.assert_not_called()
-    case.session.rollback.assert_not_called()
-
-
-def test_stage_reclaimed_attempt_requires_transaction(reclaimed_attempt_case):
-    case = reclaimed_attempt_case
-    case.session.in_transaction.return_value = False
-    with pytest.raises(RuntimeError, match="active transaction"):
-        case.repository.stage_reclaimed_attempt(**case.args)
-    case.session.scalar.assert_not_called()
-    case.session.add.assert_not_called()
-
-
-# A Step retry has an already-selected interrupted Step, unlike Job reclaim.
-
-
-@pytest.fixture
-def retry_attempt_case(reclaimed_attempt_case):
-    case = reclaimed_attempt_case
-    data = case.args["progress"].model_dump(mode="json")
-    run_id = uuid4()
-    data["jobs"][1]["steps"][0].update(status="running", step_run_id=str(run_id))
-    case.args["progress"] = StateData.model_validate(data)
-    case.args["source_step_run_id"] = run_id
-    return case
-
-
-@pytest.mark.parametrize("purpose", ["execution", "reconciliation"])
-def test_stage_interrupted_attempt_reuses_claim(retry_attempt_case, purpose):
-    case = retry_attempt_case
-    old = attempt_snapshot(case.attempt)
-    before = case.args["progress"].model_copy(deep=True)
-    stage = (case.repository.stage_retry_attempt if purpose == "execution"
-             else case.repository.stage_reconciliation_attempt)
-    claim = stage(**case.args)
-    created = case.session.add.call_args.args[0]
-    assert isinstance(created, JobAttempt)
-    assert claim.job_attempt_id == created.id == case.args["job_attempt_id"]
-    assert claim.job_id == created.job_id == case.attempt.job_id
-    assert claim.attempt_no == created.attempt_no == case.attempt.attempt_no + 1
-    assert created.purpose == claim.purpose == purpose and created.status == "running"
-    assert created.lease_token == claim.lease_token == case.args["lease_token"]
-    assert created.started_at == case.now
-    assert claim.lease_expires_at == created.lease_expires_at == case.now + timedelta(seconds=60)
-    assert created.error_json is created.ended_at is None
-    assert claim.state_data == before  # not a permission to execute
-    assert claim.state_version == case.state.version
-    assert attempt_snapshot(case.attempt) == old
-    case.session.flush.assert_called_once_with()
-    case.session.commit.assert_not_called()
-    case.session.rollback.assert_not_called()
-
-
-@pytest.mark.parametrize("purpose", ["execution", "reconciliation"])
-@pytest.mark.parametrize("problem,error,message", [
-    ("no_transaction", RuntimeError, "active transaction"),
-    ("wrong_source_type", TypeError, "source_step_run_id must be a UUID"),
-    ("wrong_source_id", ValueError, "selected interrupted Step"),
-    ("idle_step", ValueError, "selected interrupted Step"),
-    ("two_running_steps", ValueError, "selected interrupted Step"),
-    ("wrong_job_status", ValueError, "selected interrupted Step"),
-    ("source_running", ValueError, "Invalid source JobAttempt"),
-    ("source_reconcile", ValueError, "Invalid source JobAttempt"),
-    ("same_id", ValueError, "fresh attempt ID and lease token"),
-    ("same_token", ValueError, "fresh attempt ID and lease token"),
-    ("not_due", ValueError, "not due"),
-])
-def test_stage_interrupted_attempt_local_write_guards(retry_attempt_case, problem, error, message, purpose):
-    case = retry_attempt_case
-    if problem == "no_transaction":
-        case.session.in_transaction.return_value = False
-    elif problem == "wrong_source_type":
-        case.args["source_step_run_id"] = None
-    elif problem == "wrong_source_id":
-        case.args["source_step_run_id"] = uuid4()
-    elif problem in ("idle_step", "two_running_steps", "wrong_job_status"):
-        data = case.args["progress"].model_dump(mode="json")
-        job = data["jobs"][1]
-        if problem == "idle_step":
-            job["steps"][0].update(status="idle", step_run_id=None)
-        elif problem == "two_running_steps":
-            job["steps"][1].update(status="running", step_run_id=str(uuid4()))
-        else:
-            job["status"] = "waiting"
-        case.args["progress"] = StateData.model_validate(data)
-    elif problem == "source_running":
-        case.attempt.status = "running"
-    elif problem == "source_reconcile":
-        case.attempt.purpose = "reconciliation"
-    elif problem == "same_id":
-        case.args["job_attempt_id"] = case.attempt.id
-    elif problem == "same_token":
-        case.args["lease_token"] = case.attempt.lease_token
-    else:
-        case.args["not_before"] = case.now + timedelta(seconds=1)
-    old = attempt_snapshot(case.attempt)
-    with pytest.raises(error, match=message):
-        stage = (case.repository.stage_retry_attempt if purpose == "execution"
-                 else case.repository.stage_reconciliation_attempt)
-        stage(**case.args)
-    assert attempt_snapshot(case.attempt) == old
-    for method in ("add", "flush", "commit", "rollback"):
-        getattr(case.session, method).assert_not_called()
-
-
-# Stage 9A: local repository write guards after service-validated probe ownership.
-
-
-@pytest.fixture
-def probe_lease_case(renewal_case):
-    case = renewal_case
-    case.attempt.purpose = "reconciliation"
-    case.session.scalar.side_effect = [case.now]
-    case.probe_args = dict(attempt=case.attempt, lease_token=case.attempt.lease_token,
-                           inspected_at=case.now, duration=timedelta(seconds=60))
-    return case
-
-
-@pytest.mark.parametrize("remaining", [1, 60, 120])
-def test_stage_reconciliation_lease_renewal(probe_lease_case, remaining):
-    case = probe_lease_case
-    case.attempt.lease_expires_at = case.now + timedelta(seconds=remaining)
-    original = attempt_snapshot(case.attempt)
-    state = deepcopy(vars(case.state))
-    expiry = case.now + timedelta(seconds=max(60, remaining))
-    assert case.repository.stage_reconciliation_lease_renewal(**case.probe_args) == expiry
-    original["lease_expires_at"] = expiry
-    assert attempt_snapshot(case.attempt) == original
-    assert vars(case.state) == state
-    assert case.session.flush.call_count == int(remaining < 60)
-    assert "CLOCK_TIMESTAMP()" in sql(case.session.scalar.call_args.args[0])
-    case.session.scalar.assert_called_once()
-    assert_renewal_no_other_operations(case)
-
-
-@pytest.mark.parametrize("problem,error,message", [
-    ("no_transaction", RuntimeError, "active transaction"),
-    ("bad_token", TypeError, "lease_token must be a UUID"),
-    ("wrong_token", ValueError, "Invalid lease token"),
-    ("zero_duration", ValueError, "positive lease duration"),
-    ("bad_duration", ValueError, "positive lease duration"),
-    ("normal_purpose", ValueError, "purpose is not reconciliation"),
-    ("ended", ValueError, "JobAttempt is not running"),
-    ("not_running", ValueError, "JobAttempt is not running"),
-    ("error", ValueError, "error diagnostics"),
-    ("expired", ValueError, "lease has expired"),
-    ("exact_expiry", ValueError, "lease has expired"),
-    ("missing_expiry", ValueError, "lease has expired"),
-    ("regressed_clock", ValueError, "clock precedes"),
-    ("future_start", ValueError, "clock precedes"),
-])
-def test_stage_reconciliation_renewal_local_guards(probe_lease_case, problem, error, message):
-    case = probe_lease_case
-    if problem == "no_transaction":
-        case.session.in_transaction.return_value = False
-    elif problem == "bad_token":
-        case.probe_args["lease_token"] = str(case.attempt.lease_token)
-    elif problem == "wrong_token":
-        case.probe_args["lease_token"] = uuid4()
-    elif problem == "zero_duration":
-        case.probe_args["duration"] = timedelta(0)
-    elif problem == "bad_duration":
-        case.probe_args["duration"] = 60
-    elif problem == "normal_purpose":
-        case.attempt.purpose = "execution"
-    elif problem == "ended":
-        case.attempt.ended_at = case.now
-    elif problem == "not_running":
-        case.attempt.status = "failed"
-    elif problem == "error":
-        case.attempt.error_json = {"code": "handler_error", "message": "Unexpected."}
-    elif problem in ("expired", "exact_expiry", "missing_expiry"):
-        case.attempt.lease_expires_at = None if problem == "missing_expiry" else case.now - timedelta(seconds=int(problem == "expired"))
-    elif problem == "regressed_clock":
-        case.session.scalar.side_effect = [case.now - timedelta(microseconds=1)]
-    else:
-        case.attempt.started_at = case.now + timedelta(seconds=1)
-    before = attempt_snapshot(case.attempt)
-    with pytest.raises(error, match=message):
-        case.repository.stage_reconciliation_lease_renewal(**case.probe_args)
-    assert attempt_snapshot(case.attempt) == before
-    case.session.flush.assert_not_called()
-    assert_renewal_no_other_operations(case)

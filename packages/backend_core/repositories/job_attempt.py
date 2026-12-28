@@ -15,7 +15,7 @@ from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.state import StateData
-from backend_core.schemas.statuses import ExecutionPurpose, ExecutionStatus
+from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
 
 
@@ -28,7 +28,6 @@ class ClaimedJobAttempt:
     lease_expires_at: datetime
     state_version: int
     state_data: StateData
-    purpose: ExecutionPurpose = "execution"
 
 
 @dataclass(frozen=True)
@@ -44,13 +43,8 @@ class JobAttemptRepository:
 
     Supports first execution claims on an initialised, in-progress Ticket,
     normal lease renewal, and normal finalisation after StepRunRepository
-    has persisted logical Job progress. The guarded reclaim staging method
-    is used only by the recovery coordinator under its retained locks.
-    Step retry and reconciliation staging share recovery claim creation;
-    waiting resumption remains separate. Reconciliation renewal uses a
-    separate guarded staging boundary, never normal renewal or finalisation;
-    none of these methods repairs or resets history. Renewal and normal
-    finalisation do not advance State.
+    has persisted logical Job progress. Renewal and finalisation do not
+    advance State.
 
     All cooperating writers must acquire the Ticket row lock first. The
     caller owns the transaction and must commit before invoking any handler.
@@ -213,7 +207,7 @@ class JobAttemptRepository:
         *, ticket_id: UUID, job_attempt_id: UUID, lease_token: UUID,
         worker_id: str, expected_state_version: int, lease_duration_seconds: int,
     ) -> timedelta:
-        """Shared request validation for first claims and recovery claims."""
+        """Validate the claim arguments before acquiring execution locks."""
         for field, value in (
             ("ticket_id", ticket_id), ("job_attempt_id", job_attempt_id),
             ("lease_token", lease_token),
@@ -232,136 +226,20 @@ class JobAttemptRepository:
         self, *, job_id: UUID, job_attempt_id: UUID, attempt_no: int,
         lease_token: UUID, worker_id: str, now: datetime, duration: timedelta,
         state_version: int, progress: StateData,
-        purpose: ExecutionPurpose = "execution",
     ) -> ClaimedJobAttempt:
         """Construct and add ownership after the operation-specific checks."""
         expires_at = now + duration
         self._session.add(JobAttempt(
             id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
-            purpose=purpose, status="running", started_at=now, ended_at=None,
+            status="running", started_at=now, ended_at=None,
             worker_id=worker_id, lease_token=lease_token,
             lease_expires_at=expires_at, error_json=None,
         ))
         return ClaimedJobAttempt(
             job_attempt_id=job_attempt_id, job_id=job_id, attempt_no=attempt_no,
             lease_token=lease_token, lease_expires_at=expires_at,
-            state_version=state_version, state_data=progress, purpose=purpose,
+            state_version=state_version, state_data=progress,
         )
-
-    def stage_reclaimed_attempt(
-        self, *, source: JobAttempt, progress: StateData, state_version: int,
-        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
-        duration: timedelta, not_before: datetime,
-    ) -> ClaimedJobAttempt:
-        """Insert a normal execution attempt for an already validated Job reclaim.
-
-        Internal write boundary, NOT a standalone recovery or claim API. The
-        coordinator must hold the Ticket, State and history locks, verify the
-        current block and pending action, latest source attempt, routing,
-        absence of unfinished work, fresh IDs/token, due time and budget. All
-        arguments must be from that locked inspection or a validated claim
-        request. The coordinator MUST authorise the action and clear the exact
-        block before committing the same transaction. On any error roll back
-        the entire transition. Do not start work or change State here.
-        """
-        return self._stage_recovery_attempt(
-            source=source, progress=progress, state_version=state_version,
-            job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
-            duration=duration, not_before=not_before, source_step_run_id=None,
-        )
-
-    def stage_retry_attempt(
-        self, *, source: JobAttempt, progress: StateData, state_version: int,
-        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
-        duration: timedelta, not_before: datetime, source_step_run_id: UUID,
-    ) -> ClaimedJobAttempt:
-        """Stage new ownership for a validated interrupted-Step retry.
-
-        The coordinator MUST retain the Ticket/State/history locks, verify
-        the pending action, block, policy, capability and complete lineage,
-        then create the replacement StepRun and select it in State before
-        authorising the action and clearing the block in the same transaction.
-        The intermediate claim still describes the old State; never execute
-        or commit it on its own. No handler is called here.
-        """
-        if not isinstance(source_step_run_id, UUID):
-            raise TypeError("source_step_run_id must be a UUID")
-        return self._stage_recovery_attempt(
-            source=source, progress=progress, state_version=state_version,
-            job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
-            duration=duration, not_before=not_before, source_step_run_id=source_step_run_id,
-        )
-
-    def stage_reconciliation_attempt(
-        self, *, source: JobAttempt, progress: StateData, state_version: int,
-        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
-        duration: timedelta, not_before: datetime, source_step_run_id: UUID,
-    ) -> ClaimedJobAttempt:
-        """Stage ownership for the first probe of an interrupted normal Step.
-
-        Internal write boundary. The coordinator holds Ticket/State/history
-        locks and has validated the pending reconciliation action, block,
-        pinned policy, capability, lineage and budget. It MUST insert the
-        separate probe StepRun and authorise the action in this transaction.
-        Preserve the block and logical State. This lease is for reconciliation
-        only; neither handler may run before commit and ownership verification.
-        Repeated probe recovery requires a separate validated transition.
-        """
-        if not isinstance(source_step_run_id, UUID):
-            raise TypeError("source_step_run_id must be a UUID")
-        return self._stage_recovery_attempt(
-            source=source, progress=progress, state_version=state_version,
-            job_attempt_id=job_attempt_id, lease_token=lease_token, worker_id=worker_id,
-            duration=duration, not_before=not_before, source_step_run_id=source_step_run_id,
-            purpose="reconciliation",
-        )
-
-    def _stage_recovery_attempt(
-        self, *, source: JobAttempt, progress: StateData, state_version: int,
-        job_attempt_id: UUID, lease_token: UUID, worker_id: str,
-        duration: timedelta, not_before: datetime, source_step_run_id: UUID | None,
-        purpose: ExecutionPurpose = "execution",
-    ) -> ClaimedJobAttempt:
-        session = self._session
-        if not session.in_transaction():
-            raise RuntimeError("An active transaction is required")
-        label = ("Reconciliation" if purpose == "reconciliation" else
-                 "Job reclaim" if source_step_run_id is None else "Step retry")
-        if (source.status != "failed" or source.purpose != "execution"
-                or source.ended_at is None or source.lease_expires_at is None
-                or not source.started_at <= source.lease_expires_at <= source.ended_at
-                or type(source.attempt_no) is not int
-                or not 1 <= source.attempt_no < 2_147_483_647):
-            raise ValueError(f"Invalid source JobAttempt for {label}")
-        if not isinstance(duration, timedelta) or duration <= timedelta(0):
-            raise ValueError(f"{label} requires a positive lease duration")
-        if job_attempt_id == source.id or lease_token == source.lease_token:
-            raise ValueError(f"{label} requires a fresh attempt ID and lease token")
-        job = next((item for item in progress.jobs if item.id == source.job_id), None)
-        allowed = {"completed", "skipped", "idle"}
-        if source_step_run_id is not None:
-            allowed.add("running")
-        valid_job = (progress.ticket.status == "in_progress" and job is not None
-                     and job.status == "running"
-                     and all(step.status in allowed for step in job.steps))
-        if source_step_run_id is None:
-            if not valid_job or not any(step.status == "idle" for step in job.steps):
-                raise ValueError("Job reclaim requires an in-progress Ticket at a Step boundary")
-        else:
-            if not valid_job or [step.step_run_id for step in job.steps if step.status == "running"] != [source_step_run_id]:
-                raise ValueError(f"{label} requires the selected interrupted Step on a running Job")
-        # Allocate a full lease as late as possible, after all coordinator checks.
-        now = session.scalar(select(func.clock_timestamp()))
-        if now < not_before or now < source.ended_at:
-            raise ValueError(f"{label} is not due")
-        claim = self._stage_attempt(
-            job_id=source.job_id, job_attempt_id=job_attempt_id,
-            attempt_no=source.attempt_no + 1, lease_token=lease_token,
-            worker_id=worker_id, now=now, duration=duration,
-            state_version=state_version, progress=progress, purpose=purpose,
-        )
-        session.flush()
-        return claim
 
     def renew_lease(
         self,
@@ -377,7 +255,7 @@ class JobAttemptRepository:
         Use a dedicated short transaction, without pending business writes.
         The caller must commit before relying on the returned expiry. A
         blocked Ticket, ended Attempt, wrong token or expired lease cannot
-        be renewed. Reconciliation requires its own purpose-checked path.
+        be renewed.
 
         Lock Ticket before JobAttempt (State is not read or changed). Use
         the database clock after acquiring the locks, not the Worker clock.
@@ -413,7 +291,7 @@ class JobAttemptRepository:
         # 2. Scope the locked Attempt to its actual persisted Job and Ticket.
         # Do not lock an unrelated Attempt while holding this Ticket's lock.
         # Job ownership is immutable after initialisation. Refresh a cached
-        # ORM instance so old status, token, purpose or expiry cannot win.
+        # ORM instance so old status, token or expiry cannot win.
         attempt = session.scalar(
             select(JobAttempt)
             .join(Job, Job.id == JobAttempt.job_id)
@@ -427,7 +305,7 @@ class JobAttemptRepository:
         )
         if attempt is None:
             raise LookupError("JobAttempt not found for Ticket and Job")
-        self.validate_lease_owner(attempt, lease_token=lease_token, purpose="execution")
+        self.validate_lease_owner(attempt, lease_token=lease_token)
 
         # Recheck expiry with database time after the locks, including equality.
         now = session.scalar(select(func.clock_timestamp()))
@@ -435,15 +313,13 @@ class JobAttemptRepository:
 
     @staticmethod
     def validate_lease_owner(
-        attempt: JobAttempt, *, lease_token: UUID, purpose: ExecutionPurpose,
+        attempt: JobAttempt, *, lease_token: UUID,
     ) -> None:
         """Validate ownership of an already locked and scoped attempt."""
         if attempt.status != "running" or attempt.ended_at is not None:
             raise ValueError("JobAttempt is not running")
         if attempt.lease_token != lease_token:
             raise ValueError("Invalid lease token")
-        if attempt.purpose != purpose:
-            raise ValueError(f"JobAttempt purpose is not {purpose}")
 
     @staticmethod
     def require_live_lease(attempt: JobAttempt, now: datetime) -> datetime:
@@ -455,7 +331,7 @@ class JobAttemptRepository:
     def _extend_locked_lease(
         self, attempt: JobAttempt, *, now: datetime, duration: timedelta,
     ) -> datetime:
-        """Shared non-shortening lease update after purpose-specific checks."""
+        """Extend a live lease without shortening its current expiry."""
         current = self.require_live_lease(attempt, now)
         expires_at = now + duration
         if expires_at <= current:
@@ -463,34 +339,6 @@ class JobAttemptRepository:
         attempt.lease_expires_at = expires_at
         self._session.flush()
         return expires_at
-
-    def stage_reconciliation_lease_renewal(
-        self, *, attempt: JobAttempt, lease_token: UUID,
-        inspected_at: datetime, duration: timedelta,
-    ) -> datetime:
-        """Extend a probe lease after the coordinator's full locked inspection.
-
-        Internal write boundary only. The caller must retain the Ticket,
-        State, execution history locks and validated authorised action and
-        block, recheck policy/capability, and use the exact inspected row
-        and DB timestamp. This does not establish reconciliation authority
-        on its own. Re-sample DB time at the write boundary; never revive an
-        expired lease. No State, block, action or source record is changed.
-        The caller owns commit and must roll back on any error.
-        """
-        if not self._session.in_transaction():
-            raise RuntimeError("An active transaction is required")
-        if not isinstance(lease_token, UUID):
-            raise TypeError("lease_token must be a UUID")
-        if not isinstance(duration, timedelta) or duration <= timedelta(0):
-            raise ValueError("Reconciliation requires a positive lease duration")
-        self.validate_lease_owner(attempt, lease_token=lease_token, purpose="reconciliation")
-        if attempt.error_json is not None:
-            raise ValueError("Running reconciliation JobAttempt has error diagnostics")
-        now = self._session.scalar(select(func.clock_timestamp()))
-        if now < inspected_at or now < attempt.started_at:
-            raise ValueError("Database clock precedes reconciliation inspection")
-        return self._extend_locked_lease(attempt, now=now, duration=duration)
 
     def finalise_attempt(
         self,
@@ -618,12 +466,7 @@ class JobAttemptRepository:
         )
         if attempt is None:
             raise LookupError("JobAttempt not found for Ticket, Job and Workflow")
-        if attempt.status != "running" or attempt.ended_at is not None:
-            raise ValueError("JobAttempt is not running")
-        if attempt.lease_token != lease_token:
-            raise ValueError("Invalid lease token")
-        if attempt.purpose != "execution":
-            raise ValueError("JobAttempt purpose is not execution")
+        self.validate_lease_owner(attempt, lease_token=lease_token)
 
         # 4. Fresh SQL projections under StepRun locks. Verify the current
         # Attempt's own history; previously completed Steps may belong to

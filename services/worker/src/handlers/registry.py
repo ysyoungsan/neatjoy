@@ -52,10 +52,9 @@ class HandlerRegistry:
         operation without replaying it or producing new business effects.
         It must be safe to probe even while an expired execution may still
         be active. Registration declares capability, not evidence that a
-        particular operation completed or had no effect. StepExecutor passes
-        verified source/probe identifiers and operation_key, not re-resolved
-        normal inputs. The probe must use its read-only dependencies to find
-        the original operation; verify its evidence independently later.
+        particular operation completed or had no effect. Use verified
+        identifiers for the original operation and check the evidence
+        before resolving the interrupted Step.
         """
         TypeAdapter(Key).validate_python(
             key,

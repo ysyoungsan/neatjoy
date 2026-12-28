@@ -1,24 +1,14 @@
-"""One cooperative heartbeat per committed JobAttempt, including reconciliation."""
+"""One cooperative heartbeat per committed JobAttempt."""
 
 from collections.abc import Callable
 from datetime import datetime
 from threading import Event, Lock, Thread
 from time import monotonic
-from typing import TYPE_CHECKING
-from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
-from backend_core.schemas.state import JobProgress
-from backend_core.schemas.workflow import WorkflowDefinition
-from handlers.registry import HandlerRegistry
-from services.job_recovery import JobRecoveryService
-from schemas import ReconciliationOwnership
-
-if TYPE_CHECKING:
-    from flows.job_flow import RoutingDecision
 
 
 class LeaseRenewalError(RuntimeError):
@@ -51,11 +41,6 @@ class LeaseRenewalService:
         renewal_interval_seconds: int = 15,
         database_timeout_seconds: int = 5,
         lifecycle_timeout_seconds: int = 10,
-        action_id: UUID | None = None,
-        execution_block_id: UUID | None = None,
-        step_run_id: UUID | None = None,
-        determine_eligible_step: Callable[[WorkflowDefinition, JobProgress], "RoutingDecision"] | None = None,
-        handler_registry: HandlerRegistry | None = None,
     ):
         for name, value in (
             ("lease_duration_seconds", lease_duration_seconds),
@@ -76,32 +61,6 @@ class LeaseRenewalService:
             lease_token=claim.lease_token,
             lease_duration_seconds=lease_duration_seconds,
         )
-        # For reconciliation, State selects the original failed run, not
-        # the authorised probe. The caller must retain the target IDs from
-        # authorisation. A pure routing callback and the same registry are
-        # required for each fresh inspection; neither may depend on a Session
-        # from the execution thread. Keep registry registrations stable.
-        self._purpose = claim.purpose
-        self._determine_eligible_step = determine_eligible_step
-        self._handlers = handler_registry
-        if claim.purpose == "reconciliation":
-            for name, value in (("action_id", action_id), ("execution_block_id", execution_block_id),
-                                ("step_run_id", step_run_id)):
-                if not isinstance(value, UUID):
-                    raise TypeError(f"Reconciliation {name} must be a UUID")
-            if not callable(determine_eligible_step):
-                raise TypeError("Reconciliation requires determine_eligible_step")
-            if not isinstance(handler_registry, HandlerRegistry):
-                raise TypeError("Reconciliation requires a HandlerRegistry")
-            self._claim_args.update(
-                action_id=action_id, execution_block_id=execution_block_id,
-                step_run_id=step_run_id, expected_state_version=claim.state_version,
-            )
-        elif claim.purpose != "execution":
-            raise ValueError("Unsupported JobAttempt purpose")
-        elif any(value is not None for value in (action_id, execution_block_id, step_run_id,
-                                                  determine_eligible_step, handler_registry)):
-            raise ValueError("Reconciliation arguments are not allowed for normal execution")
         self._duration = lease_duration_seconds
         self._interval = renewal_interval_seconds
         self._db_timeout = f"{database_timeout_seconds * 1000}ms"
@@ -201,45 +160,6 @@ class LeaseRenewalService:
             {"timeout": self._db_timeout},
         )
 
-    def _recovery_service(self, session: Session) -> JobRecoveryService:
-        return JobRecoveryService(
-            session, self._determine_eligible_step, handler_registry=self._handlers,
-        )
-
-    def verify_reconciliation_ownership(
-        self, *, handler_registry: HandlerRegistry,
-    ) -> ReconciliationOwnership:
-        """Verify this active probe in a fresh short transaction.
-
-        Called from the execution thread before and after invoking the probe.
-        Use the exact same registry, scope and routing callback as renewal.
-        Never return a snapshot until the transaction and Session have closed
-        successfully and the heartbeat is still healthy. Any unconfirmed read
-        fails closed, including a failed commit/close. This is not a new lease
-        renewal, evidence verification or authorisation of normal execution.
-        """
-        if self._purpose != "reconciliation":
-            raise ValueError("Reconciliation verification requires a reconciliation claim")
-        if handler_registry is not self._handlers:
-            raise ValueError("Reconciliation execution requires the same HandlerRegistry as renewal")
-        self.assert_healthy()
-        args = {key: value for key, value in self._claim_args.items()
-                if key != "lease_duration_seconds"}
-        try:
-            with self._session_factory() as session, session.begin():
-                self.assert_healthy()
-                self._configure_transaction(session)
-                self.assert_healthy()
-                ownership = self._recovery_service(session).verify_reconciliation_ownership(**args)
-            self.assert_healthy()
-        except Exception as exc:
-            # Do not expose SQL parameters, lease tokens or provider data.
-            # Retain the first failure and stop future renewal on rejection.
-            with self._lock:
-                self._fail_locked(f"Reconciliation ownership could not be confirmed ({type(exc).__name__})")
-            raise LeaseRenewalError(self.failure) from None
-        return ownership
-
     def _renew_once(self) -> datetime | None:
         with self._session_factory() as session, session.begin():
             # Stop may have been requested while acquiring a connection.
@@ -249,10 +169,7 @@ class LeaseRenewalService:
             # The timeout setup itself may have waited for a connection.
             if self._stop.is_set():
                 return None
-            if self._purpose == "reconciliation":
-                expires_at = self._recovery_service(session).renew_reconciliation_lease(**self._claim_args)
-            else:
-                expires_at = JobAttemptRepository(session).renew_lease(**self._claim_args)
+            expires_at = JobAttemptRepository(session).renew_lease(**self._claim_args)
         # Reaching this point means commit AND session cleanup succeeded.
         return expires_at
 

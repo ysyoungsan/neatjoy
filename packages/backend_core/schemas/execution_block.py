@@ -24,7 +24,7 @@ class ExecutionBlock(Contract):
     policy describes the required resolution route, not permission to
     execute or the original pinned RecoveryConfig. Retry holds normal
     execution while awaiting authorised recovery; exhausted budgets require
-    manual resolution. A block never authorises a retry, reconciliation claim,
+    manual resolution. A block never authorises a retry, investigation,
     or business effect. not_before delays recovery. Reaching it does not
     clear the block or grant permission to execute.
 

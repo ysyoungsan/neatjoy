@@ -223,7 +223,7 @@ def test_claim_job_postgresql(db_session, unclaimed_job):
     assert lower <= attempt["started_at"] <= upper
     assert attempt["lease_expires_at"] - attempt["started_at"] == timedelta(seconds=300)
     assert attempt["worker_id"] == f"pytest-{case.suffix}"
-    assert attempt["status"] == "running" and attempt["purpose"] == "execution"
+    assert attempt["status"] == "running"
     assert attempt["ended_at"] is None and attempt["error_json"] is None
     saved, = after["states"]
     assert saved["version"] == claimed.state_version == 2
@@ -315,7 +315,7 @@ def test_idle_job_with_attempt_history_rejected_postgresql(db_session, unclaimed
         now = db_session.scalar(select(func.clock_timestamp()))
         # Deliberately inconsistent history, while logical Job stays idle.
         db_session.add(JobAttempt(id=case.attempt_id, job_id=case.job_id, attempt_no=1,
-            purpose="execution", status=status, started_at=now-timedelta(minutes=2),
+            status=status, started_at=now-timedelta(minutes=2),
             ended_at=now if status == "failed" else None, worker_id="pytest-anomaly",
             lease_token=case.lease_token, lease_expires_at=now-timedelta(seconds=1), error_json=None))
         db_session.flush()
@@ -527,36 +527,3 @@ def test_attempt_execution_block_guard_postgresql(db_session, unclaimed_job, ope
               "renew": lambda: _renew(db_session, case),
               "finalise": lambda: _end(db_session, case, version)}[operation]
     _assert_rejected(db_session, case, action, "Ticket execution is blocked")
-
-
-@pytest.mark.parametrize("operation", ["renew", "finalise"])
-def test_reconciliation_attempt_guard_postgresql(db_session, unclaimed_job, operation):
-    case = unclaimed_job
-    # Seed purpose from creation. Normal repository operations must never
-    # mutate it, and a valid lease alone grants no normal execution authority.
-    with db_session.begin():
-        now = db_session.scalar(select(func.clock_timestamp()))
-        db_session.add(JobAttempt(id=case.attempt_id, job_id=case.job_id, attempt_no=1,
-            purpose="reconciliation", status="running", started_at=now, ended_at=None,
-            worker_id="pytest-reconciliation", lease_token=case.lease_token,
-            lease_expires_at=now+timedelta(minutes=5), error_json=None))
-        db_session.flush()
-        state = db_session.get(State, case.state_id)
-        data = deepcopy(state.data)
-        data["jobs"][0]["status"] = "running"
-        if operation == "finalise":
-            run_id = uuid4()
-            db_session.add(StepRun(id=run_id, job_attempt_id=case.attempt_id,
-                step_key=case.workflow.steps[0].key, status="yielded", outcome=None,
-                operation_key=f"{case.job_id}:{case.workflow.steps[0].key}", started_at=now,
-                ended_at=now, error_json=None))
-            db_session.flush()
-            data["jobs"][0]["status"] = "waiting"
-            data["jobs"][0]["steps"][0].update(status="waiting", step_run_id=str(run_id))
-        state.data = StateData.model_validate(data).model_dump(mode="json")
-        state.version += 1
-        version = state.version
-        db_session.flush()
-    action = (lambda: _renew(db_session, case)) if operation == "renew" else (
-        lambda: _end(db_session, case, version))
-    _assert_rejected(db_session, case, action, "JobAttempt purpose is not execution")

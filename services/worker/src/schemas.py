@@ -7,10 +7,9 @@ from pydantic import Field, model_validator
 
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
-from backend_core.schemas.recovery import RecoveryActionKind, RecoveryConfig
+from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.statuses import StepResultStatus
-from backend_core.schemas.recovery_action import RecoveryActionData
-from backend_core.schemas.workflow import Contract, StepDefinition
+from backend_core.schemas.workflow import Contract
 from backend_core.schemas.state import (
     RecordId,
     StateData,
@@ -105,49 +104,3 @@ class RecoveryAssessment:
     recovery_config: RecoveryConfig | None = None
     block: ExecutionBlock | None = None
     error: ErrorData | None = None
-
-
-@dataclass(frozen=True)
-class RecoveryBudgetAssessment:
-    """Worker-only snapshot of one recovery budget, not an authorisation.
-
-    Counts include durably authorised actions, even when their execution
-    later fails. A positive remaining count proves only numerical capacity;
-    policy, block identity, ownership, due time and business-effect safety
-    must still be checked in the authorisation transaction.
-    """
-
-    ticket_id: UUID
-    job_id: UUID
-    kind: RecoveryActionKind
-    step_key: str | None  # None for the Job-wide job reclaim budget.
-    max_actions: int
-    authorised_actions: int
-    delay_seconds: int
-
-    @property
-    def remaining_actions(self) -> int:
-        # Configuration may have been reduced below historical consumption.
-        return max(0, self.max_actions - self.authorised_actions)
-
-    @property
-    def exhausted(self) -> bool:
-        return self.remaining_actions == 0
-
-
-@dataclass(frozen=True)
-class ReconciliationOwnership:
-    """Fresh probe-only ownership observation, not evidence or commit proof.
-
-    The action identifies both source and probe execution records. State
-    still selects the source. Revalidate ownership at every later
-    guarded write; never use this snapshot to start a normal Step.
-    """
-
-    action: RecoveryActionData
-    block: ExecutionBlock
-    step: StepDefinition
-    operation_key: str
-    state_version: int
-    state_data: StateData
-    lease_expires_at: datetime

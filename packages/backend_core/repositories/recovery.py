@@ -22,8 +22,8 @@ class RecoveryRepository:
     """Load facts, not recovery decisions.
 
     The caller must already hold the Ticket lock in a clean transaction.
-    Jobs and published Workflow definitions are immutable. Lock State, then
-    Attempts, then relevant StepRuns in stable order. Queries do not write.
+    Read the latest immutable State, then lock Attempts and relevant
+    StepRuns in stable order. The Ticket lock serialises State appends.
     Only a validated recovery transition may stage an execution-history
     update. The caller owns commit and rollback.
     """
@@ -34,7 +34,8 @@ class RecoveryRepository:
     def load_plan(self, ticket_id: UUID) -> tuple[State | None, dict[UUID, UUID]]:
         state = self._session.scalar(
             select(State).where(State.ticket_id == ticket_id)
-            .with_for_update().execution_options(populate_existing=True)
+            .order_by(State.version.desc()).limit(1)
+            .execution_options(populate_existing=True)
         )
         jobs = dict(self._session.execute(
             select(Job.id, Job.workflow_id).where(Job.ticket_id == ticket_id)
@@ -46,22 +47,8 @@ class RecoveryRepository:
             select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
         ).all())
 
-    def load_job_workflow(self, ticket_id: UUID, job_id: UUID) -> dict | None:
-        """Read the immutable pinned definition for a Job in this Ticket.
-
-        The caller already holds the Ticket lock. Unlike load_plan, this
-        budget lookup needs neither State nor the other Jobs' definitions.
-        A missing or cross-Ticket Job cannot supply a recovery policy.
-        """
-        return self._session.scalar(
-            select(Workflow.definition)
-            .join(Job, Job.workflow_id == Workflow.id)
-            .where(Job.ticket_id == ticket_id, Job.id == job_id)
-        )
-
     def load_history(
         self, job_ids: set[UUID], selected_run_ids: set[UUID],
-        *, full_history_job_id: UUID | None = None,
     ) -> tuple[list[JobAttempt], list[StepRun], datetime]:
         # Read Attempts across the whole Ticket, including ended ones. The
         # history is needed to validate selected runs and detect idle Jobs
@@ -76,14 +63,6 @@ class RecoveryRepository:
             attempt.id for attempt in attempts
             if attempt.status == "running" or attempt.ended_at is None
         }
-        # Blocked recovery authorisation needs ALL historical runs of its Job,
-        # not just selected runs. An unselected run of an idle Step makes
-        # ordinary continuation unsafe; Step retry must also inspect earlier
-        # executions of the interrupted Step.
-        if full_history_job_id is not None:
-            history_attempt_ids.update(
-                attempt.id for attempt in attempts if attempt.job_id == full_history_job_id
-            )
         # Avoid loading unrelated historical StepRuns: selected lineage,
         # unfinished runs anywhere on the Ticket and the current Attempt's
         # complete history suffice for this assessment stage.
@@ -112,7 +91,7 @@ class RecoveryRepository:
     ) -> FinalisedJobAttempt:
         """Persist cleanup authorised by a fresh, locked recovery inspection.
 
-        The caller MUST hold the Ticket, State, Attempt and relevant StepRun
+        The caller MUST hold the Ticket, Attempt and relevant StepRun
         locks, verify the block is absent, and establish that the Job's saved
         stopping result belongs to this expired normal Attempt. The supplied
         rows and ended_at must come from load_history in this transaction.
@@ -135,14 +114,10 @@ class RecoveryRepository:
     ) -> FinalisedJobAttempt:
         """Close an expired Attempt at a Step boundary and establish its block.
 
-        Caller MUST hold the Ticket, State, Attempt and relevant StepRun
+        Caller MUST hold the Ticket, Attempt and relevant StepRun
         locks, and verify the Job is running with an idle next Step and no
-        unfinished StepRun. The block is manual or retry, never authority to
-        execute. For a retry block the coordinator MUST persist its matching
-        pending job_reclaim RecoveryAction in this same transaction before
-        commit. Its step_key identifies the next idle Step; there is no source
-        StepRun. Flush the block and expired Attempt together; roll back the
-        whole transaction on any later scheduling error.
+        unfinished StepRun. The block identifies the next idle Step.
+        Flush the block and expired Attempt together.
         """
         if not isinstance(block, ExecutionBlock):
             raise TypeError("block must be ExecutionBlock")
@@ -170,17 +145,10 @@ class RecoveryRepository:
     ) -> FinalisedJobAttempt:
         """Close an expired Attempt and its one unfinished StepRun atomically.
 
-        The caller MUST hold the Ticket, State, Attempt and StepRun locks
+        The caller MUST hold the Ticket, Attempt and StepRun locks
         from a fresh inspection, verify the source is selected in running
-        logical progress, and derive the block policy from the pinned Step.
-        For a retry or reconcile block the coordinator MUST establish the
-        corresponding scheduling eligibility and persist a matching pending
-        step_retry or reconciliation RecoveryAction in this same transaction
-        before commit. Roll back the entire transition on any scheduling
-        error. The repository validates local write conditions, not replay
-        safety or the outcome of external business effects.
-        Preserve State and all ended StepRuns. The block deliberately keeps
-        the logical Step unresolved even though its old execution failed.
+        logical progress and preserve all ended StepRuns. The block keeps
+        the interrupted Step unresolved until its effects can be verified.
         """
         if not isinstance(block, ExecutionBlock):
             raise TypeError("block must be ExecutionBlock")
@@ -222,12 +190,9 @@ class RecoveryRepository:
         """
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
-        # Local write preconditions protect against accidental use with a live,
-        # already-ended or reconciliation Attempt. Assessment owns the full
-        # cross-record validation; do not query or replay the Workflow again.
+        # Validate the expired lease again before changing any history.
         if (
             attempt.status != "running" or attempt.ended_at is not None
-            or attempt.purpose != "execution"
             or attempt.lease_expires_at is None
             or attempt.lease_expires_at > ended_at
         ):
