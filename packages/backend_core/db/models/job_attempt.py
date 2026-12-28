@@ -14,17 +14,17 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from ...schemas.statuses import ExecutionPurpose, ExecutionStatus
+from ...schemas.statuses import ExecutionStatus
 from ..base import Base
 from ..mixins import UUIDMixin, TimestampMixin
 
 
 class JobAttempt(UUIDMixin, TimestampMixin, Base):
     """
-    Represents one execution, continuation or reconciliation of a Job.
+    Represents one execution attempt for a Job.
 
-    A Job may have multiple attempts due to waiting,
-    retries, Worker termination or reconciliation.
+    A Job may have multiple attempts due to waiting, retries or Worker
+    termination. Reconciliation runs as a separate Ticket with its own Jobs.
 
     Example of error_json:
     {
@@ -50,10 +50,6 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
             name="ck_job_attempts_execution_time",
         ),
         CheckConstraint(
-            column("purpose").in_(get_args(ExecutionPurpose)),
-            name="ck_job_attempts_purpose",
-        ),
-        CheckConstraint(
             column("status").in_(get_args(ExecutionStatus)),
             name="ck_job_attempts_status",
         ),
@@ -67,6 +63,11 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
             "(status = 'failed' AND jsonb_typeof(error_json) = 'object')",
             name="ck_job_attempts_error_json",
         ),
+        CheckConstraint(
+            "recovery_json IS NULL OR "
+            "(status = 'failed' AND jsonb_typeof(recovery_json) = 'object')",
+            name="ck_job_attempts_recovery_json",
+        ),
         {"schema": "neatjoy"},
     )
 
@@ -75,15 +76,6 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
     )
 
     attempt_no: Mapped[int] = mapped_column(Integer)
-
-    # Set on claim; normal execution and reconciliation have different
-    # permissions. Repository guards will enforce the claimed purpose.
-    purpose: Mapped[ExecutionPurpose] = mapped_column(
-        String(30),
-        nullable=False,
-        default="execution",
-        server_default="execution",
-    )
 
     # Running means the attempt has not ended; the lease determines ownership.
     # Failed includes abnormal termination and uncertain execution results.
@@ -108,5 +100,10 @@ class JobAttempt(UUIDMixin, TimestampMixin, Base):
 
     # Diagnostics for abnormal endings; an error code alone never authorises retry.
     error_json: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True),
+    )
+
+    # Final recovery decision for this failed attempt. Preserve the original error.
+    recovery_json: Mapped[dict | None] = mapped_column(
         JSONB(none_as_null=True),
     )

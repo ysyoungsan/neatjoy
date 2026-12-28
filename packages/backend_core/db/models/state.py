@@ -11,16 +11,19 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..base import Base
-from ..mixins import UUIDMixin, TimestampMixin
+from ..mixins import CreatedAtMixin, UUIDMixin
 
 
-class State(UUIDMixin, TimestampMixin, Base):
+class State(UUIDMixin, CreatedAtMixin, Base):
+    """One immutable Ticket snapshot. The highest committed version is current."""
+
     __tablename__ = "states"
 
     __table_args__ = (
         UniqueConstraint(
             "ticket_id",
-            name="uq_states_ticket_id",
+            "version",
+            name="uq_states_ticket_version",
         ),
         CheckConstraint(
             "version >= 1",

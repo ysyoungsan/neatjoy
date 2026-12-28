@@ -1,4 +1,4 @@
-"""Post-migration PostgreSQL checks through revision e6b82d9f3c10.
+"""Post-migration PostgreSQL checks through revision 636df00f59ee.
 
 Use the existing neatjoy_app / rollback-isolated db_session fixture.
 These tests intentionally write directly to test-owned rows to exercise
@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from sqlalchemy import JSON, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 
+from backend_core.db import models
 from backend_core.db.models.approval import Approval
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
@@ -29,10 +30,10 @@ else:
 
 EXPECTED_CHECKS = {
     ("tickets", "ck_tickets_execution_block"),
-    ("job_attempts", "ck_job_attempts_purpose"),
     ("job_attempts", "ck_job_attempts_status"),
     ("job_attempts", "ck_job_attempts_status_ended_at"),
     ("job_attempts", "ck_job_attempts_error_json"),
+    ("job_attempts", "ck_job_attempts_recovery_json"),
     ("step_runs", "ck_step_runs_status"),
     ("step_runs", "ck_step_runs_status_ended_at"),
     ("step_runs", "ck_step_runs_error_json"),
@@ -45,6 +46,17 @@ ERROR_DETAILS = {
     "code": "lease_expired",
     "message": "Execution lease expired before completion.",
 }
+
+
+def test_recovery_action_removed_from_registry():
+    assert "RecoveryAction" not in models.__all__
+    assert not hasattr(models, "RecoveryAction")
+    assert "neatjoy.recovery_actions" not in models.Base.metadata.tables
+
+
+def test_recovery_actions_table_removed_postgresql(db_session):
+    with db_session.begin():
+        assert db_session.scalar(text("SELECT to_regclass('neatjoy.recovery_actions')")) is None
 
 
 # Check the actual installed constraints, not the ORM metadata alone.
@@ -67,6 +79,7 @@ def test_execution_constraint_catalog_postgresql(db_session):
         (row["table_name"], row["constraint_name"]): row["validated"]
         for row in rows
     }
+    assert ("job_attempts", "ck_job_attempts_purpose") not in installed
     assert EXPECTED_CHECKS <= installed.keys(), (
         f"Missing checks: {sorted(EXPECTED_CHECKS - installed.keys())}"
     )
@@ -278,6 +291,45 @@ def test_execution_error_json_invalid_postgresql(db_session, execution_record, s
                    f"ck_{table.name}_error_json")
 
 
+@pytest.mark.parametrize("decision", ["expired_ownership_released", "confirmed_completed"])
+def test_job_attempt_recovery_preserves_failure_postgresql(db_session, seeded_job, decision):
+    table = JobAttempt.__table__
+    attempt_id = seeded_job.attempt_id
+    failed = _accept_update(db_session, table, attempt_id, _execution_values("failed", ERROR_DETAILS))
+    assert failed["recovery_json"] is None
+    resolution = {
+        "resolution": decision,
+        "resolved_at": failed["ended_at"].isoformat(),
+        "resolved_by": "system",
+    }
+    if decision == "confirmed_completed":
+        resolution.update(source_step_run_id=str(uuid4()), reconciliation_ticket_id=str(uuid4()))
+    saved = _accept_update(db_session, table, attempt_id, {"recovery_json": resolution})
+    assert saved["recovery_json"] == resolution
+    for field in ("status", "ended_at", "error_json"):
+        assert saved[field] == failed[field]
+
+
+@pytest.mark.parametrize(
+    "status,value",
+    [
+        ("running", {}),
+        ("completed", {}),
+        ("yielded", {}),
+        ("failed", []),
+        ("failed", "invalid"),
+        ("failed", 42),
+        ("failed", True),
+        ("failed", JSON.NULL),
+    ],
+    ids=["running", "completed", "yielded", "array", "string", "number", "boolean", "json_null"],
+)
+def test_job_attempt_recovery_json_invalid_postgresql(db_session, seeded_job, status, value):
+    values = {**_execution_values(status), "recovery_json": value}
+    _reject_update(db_session, JobAttempt.__table__, seeded_job.attempt_id, values,
+                   "ck_job_attempts_recovery_json")
+
+
 @pytest.mark.parametrize("outcome", ["approved", "declined"])
 def test_step_run_completed_outcome_postgresql(db_session, constraint_step_run_id, outcome):
     values = _execution_values("completed")
@@ -364,92 +416,15 @@ def test_execution_block_json_rejected_postgresql(db_session, seeded_job, value)
                    "ck_tickets_execution_block")
 
 
-# JobAttempt purpose column and CHECK installed by e6b82d9f3c10.
-
-
-def test_job_attempt_purpose_column_catalog_postgresql(db_session):
-    with db_session.begin():
-        row = db_session.execute(text("""
-            SELECT data_type, character_maximum_length, is_nullable, column_default
-            FROM information_schema.columns
-            WHERE table_schema = 'neatjoy' AND table_name = 'job_attempts'
-              AND column_name = 'purpose'
-        """)).one()
-        assert tuple(row[:3]) == ("character varying", 30, "NO")
-        # Exercise the actual expression in the raw INSERT test below,
-        # rather than depending on PostgreSQL's formatting of a cast.
-        assert row.column_default is not None
-
-
-def test_job_attempt_orm_default_purpose_postgresql(db_session, seeded_job):
-    # The unparameterised fixture omits purpose in the ORM constructor.
-    saved = _read_record(db_session, JobAttempt.__table__, seeded_job.attempt_id)
-    assert saved["purpose"] == "execution"
-
-
-def test_job_attempt_server_default_purpose_postgresql(db_session, seeded_job):
-    # SQL text bypasses SQLAlchemy's Python-side column default. Insert a
-    # separate synthetic, already-ended history row for this test-owned Job.
-    # Omit purpose altogether so PostgreSQL must supply its server default.
-    # This is a database constraint test, not an attempt claim/transition.
-    attempt_id = uuid4()
-    lease_token = uuid4()
-    with db_session.begin():
-        row = db_session.execute(text("""
-            INSERT INTO neatjoy.job_attempts (
-                id, job_id, attempt_no, status, started_at, ended_at,
-                worker_id, lease_token, lease_expires_at, error_json,
-                created_at, updated_at
-            )
-            SELECT :attempt_id, job_id, attempt_no + 1, 'completed',
-                   started_at, started_at, worker_id, :lease_token,
-                   lease_expires_at, NULL, clock_timestamp(), clock_timestamp()
-            FROM neatjoy.job_attempts
-            WHERE id = :seed_id
-            RETURNING id, purpose
-        """), {
-            "attempt_id": attempt_id,
-            "lease_token": lease_token,
-            "seed_id": seeded_job.attempt_id,
-        }).one()
-        assert tuple(row) == (attempt_id, "execution")
-    saved = _read_record(db_session, JobAttempt.__table__, attempt_id)
-    assert saved["purpose"] == "execution"
-    assert saved["job_id"] == seeded_job.job_id
-
-
-@pytest.mark.parametrize("seeded_job,expected", [
-    ("execution", "execution"), ("reconciliation", "reconciliation"),
-], indirect=["seeded_job"], ids=["execution", "reconciliation"])
-def test_job_attempt_valid_purpose_postgresql(db_session, seeded_job, expected):
-    # Both values are assigned at creation, never changed after claim.
-    saved = _read_record(db_session, JobAttempt.__table__, seeded_job.attempt_id)
-    assert saved["purpose"] == expected
-
-
-@pytest.mark.parametrize("purpose", ["", "EXECUTION", "retry", "reconcile"],
-                         ids=["empty", "uppercase", "retry", "reconcile"])
-def test_job_attempt_invalid_purpose_postgresql(db_session, seeded_job, purpose):
-    # Deliberately bypass repository permissions on a test-owned row to
-    # verify the actual database CHECK, including rollback after rejection.
-    _reject_update(
-        db_session, JobAttempt.__table__, seeded_job.attempt_id,
-        {"purpose": purpose}, "ck_job_attempts_purpose",
-    )
-
-
-def test_job_attempt_null_purpose_postgresql(db_session, seeded_job):
+def test_job_attempt_has_no_purpose_postgresql(db_session):
     table = JobAttempt.__table__
-    record_id = seeded_job.attempt_id
-    before = _read_record(db_session, table, record_id)
-    # A CHECK alone allows SQL UNKNOWN, so explicitly verify NOT NULL.
-    with pytest.raises(IntegrityError) as captured:
-        with db_session.begin():
-            _update_record(db_session, table, record_id, {"purpose": None})
-
-    original = captured.value.orig
-    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
-    assert sqlstate == "23502", "Expected PostgreSQL not_null_violation"
-    assert original.diag.column_name == "purpose"
-    assert not db_session.in_transaction()
-    assert _read_record(db_session, table, record_id) == before
+    assert "purpose" not in table.c
+    assert "ck_job_attempts_purpose" not in {c.name for c in table.constraints}
+    with db_session.begin():
+        assert db_session.scalar(text("""
+            SELECT NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'neatjoy' AND table_name = 'job_attempts'
+                  AND column_name = 'purpose'
+            )
+        """))
