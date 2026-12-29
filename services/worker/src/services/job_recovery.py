@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -17,7 +17,7 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.claim import can_retry_step, check_attempts, read_recovery_resolution
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
-from backend_core.repositories.recovery import RecoveryDiscoveryPage, RecoveryRepository
+from backend_core.repositories.recovery import RecoveryCandidate, RecoveryDiscoveryPage, RecoveryRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
@@ -92,6 +92,41 @@ class JobRecoveryService:
         """Read-only classification; the caller owns the transaction."""
         return self._inspect(ticket_id).assessment
 
+    def recover_candidate(
+        self, candidate: RecoveryCandidate,
+    ) -> Literal["no_work", "resolved", "delayed", "manual", "reconcile"]:
+        """Recheck one discovery identity in a fresh transaction. The caller commits."""
+        self._require_clean_session()
+        if candidate.kind == "reconcile":
+            # Reconciliation needs a separate Ticket and verified evidence.
+            return "no_work"
+
+        inspection = self._inspect(candidate.ticket_id)
+        finding = inspection.assessment
+        if finding.disposition == "quarantine_required":
+            raise ValueError("Recovery requires investigation")
+        if candidate.kind == "retry":
+            block = finding.block
+            if (block is None or block.policy != "retry" or block.id != candidate.block_id
+                    or block.source_step_run_id is None):
+                return "no_work"
+            self._resolve_locked_step_retry(candidate.ticket_id, block)
+            return "resolved"
+
+        # A competing Worker can renew, finish or replace the Attempt between
+        # discovery and this lock, even without changing the State version.
+        if (candidate.kind != "expired_attempt" or candidate.job_attempt_id is None
+                or finding.job_attempt_id != candidate.job_attempt_id or finding.disposition == "active_lease"):
+            return "no_work"
+        _, block = self._stage_expired_attempt(inspection)
+        if block is None:
+            return "resolved"
+        return "delayed" if block.policy == "retry" else block.policy
+
+    def _require_clean_session(self) -> None:
+        if self._session.new or self._session.dirty or self._session.deleted:
+            raise RuntimeError("A clean Session is required for recovery finalisation")
+
     def finalise_pending_attempt(
         self,
         *,
@@ -157,11 +192,13 @@ class JobRecoveryService:
         """Recheck a due Step block under lock and return the repaired State version."""
         if not isinstance(ticket_id, UUID) or not isinstance(block_id, UUID):
             raise TypeError("ticket_id and block_id must be UUIDs")
-        if self._session.new or self._session.dirty or self._session.deleted:
-            raise RuntimeError("A clean Session is required for recovery finalisation")
+        self._require_clean_session()
         block = self._blocks.get_execution_block(ticket_id, for_update=True)
         if block is None or block.id != block_id or block.policy != "retry" or block.source_step_run_id is None:
             raise ValueError("Expected Step retry block is no longer present")
+        return self._resolve_locked_step_retry(ticket_id, block)
+
+    def _resolve_locked_step_retry(self, ticket_id: UUID, block: ExecutionBlock) -> int:
         plan = self._load_locked_plan(ticket_id)
         if isinstance(plan, RecoveryAssessment):
             raise ValueError(f"Step retry is not permitted: {plan.disposition}")
@@ -182,10 +219,7 @@ class JobRecoveryService:
             raise TypeError("job_attempt_id must be a UUID")
         if type(expected_state_version) is not int or expected_state_version < 1:
             raise ValueError("expected_state_version must be a positive integer")
-        session = self._session
-        if session.new or session.dirty or session.deleted:
-            raise RuntimeError("A clean Session is required for recovery finalisation")
-
+        self._require_clean_session()
         inspection = self._inspect(ticket_id)
         finding = inspection.assessment
         if finding.disposition != disposition:
@@ -194,7 +228,15 @@ class JobRecoveryService:
             raise ValueError("Recovery JobAttempt mismatch")
         if finding.state_version != expected_state_version:
             raise ValueError("State version mismatch")
-        # Keep the inspected rows locked through the entire transition.
+        result, _ = self._stage_expired_attempt(inspection)
+        return result
+
+    def _stage_expired_attempt(
+        self, inspection: _RecoveryInspection,
+    ) -> tuple[FinalisedJobAttempt, ExecutionBlock | None]:
+        """Apply one locked assessment and report any remaining hold."""
+        finding = inspection.assessment
+        ticket_id, disposition = finding.ticket_id, finding.disposition
         attempt, now = inspection.attempt, inspection.now
         if attempt is None or now is None or finding.error is None:
             raise RuntimeError("Incomplete locked recovery inspection")
@@ -206,7 +248,7 @@ class JobRecoveryService:
             return self._repository.stage_ownership_release(
                 attempt, runs=inspection.runs, ended_at=now, error=finding.error,
                 stopping_point=disposition == "expired_attempt_pending_finalisation",
-            )
+            ), None
 
         if (disposition != "expired_attempt_with_running_step" or finding.job_id is None
                 or finding.step_key is None or finding.source_step_run_id is None or finding.recovery_config is None):
@@ -240,7 +282,8 @@ class JobRecoveryService:
         )
         if block.policy == "retry" and block.not_before is None:
             self.resolve_step_retry(ticket_id=ticket_id, block_id=block.id)
-        return result
+            return result, None
+        return result, block
 
     def _inspect(self, ticket_id: UUID) -> _RecoveryInspection:
         if not self._session.in_transaction():

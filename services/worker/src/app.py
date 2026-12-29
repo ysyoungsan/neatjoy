@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -28,12 +29,15 @@ def build_worker(
     input_resolvers: dict[InputSource, InputResolver] | None = None,
 ) -> Worker:
     """Assemble process-local dependencies after configuration validation."""
+    from sqlalchemy import text
     from sqlalchemy.orm import Session
 
+    from flows.job_flow import JobFlow
     from handlers.registry import HandlerRegistry
     from managers.job_flow_manager import JobFlowManager
     from managers.ticket_flow_manager import TicketFlowManager
     from services.input_resolvers import StateInputResolver
+    from services.job_recovery import JobRecoveryService
     from worker import Worker
 
     if handlers is None:
@@ -45,7 +49,21 @@ def build_worker(
         lambda: Session(engine), handlers, worker_id=str(uuid4()), config=config,
         input_resolvers={"state": StateInputResolver(), **(input_resolvers or {})},
     )
-    return Worker(TicketFlowManager(jobs), config)
+    route = JobFlow().determine_eligible_step
+
+    @contextmanager
+    def recovery():
+        # One short transaction per page or candidate. A busy Ticket must
+        # not hold up the rest of the polling loop indefinitely.
+        with jobs.session_factory() as session, session.begin():
+            session.execute(
+                text("SELECT set_config('lock_timeout', :timeout, true), "
+                     "set_config('statement_timeout', :timeout, true)"),
+                {"timeout": f"{config.database_timeout_seconds * 1000}ms"},
+            )
+            yield JobRecoveryService(session, route, supports_retry=handlers.supports_retry)
+
+    return Worker(TicketFlowManager(jobs), config, recovery=recovery)
 
 
 def main(argv: list[str] | None = None) -> int:

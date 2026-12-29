@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
-from backend_core.repositories.recovery import RecoveryRepository
+from backend_core.repositories.recovery import RecoveryCandidate, RecoveryRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery import RecoveryConfig
@@ -1441,3 +1441,51 @@ def test_recovery_allocates_new_identity_for_manual_fallback(clean_case):
     assert block.policy == "manual"
     assert block.created_at == case.now
     case.session.flush.assert_called_once_with()
+
+
+@pytest.mark.parametrize("change", ["renewed", "superseded", "already_released"])
+def test_recovery_candidate_does_not_repair_stale_ownership(clean_case, change):
+    case = clean_case
+    attempt = prepare_running(case)
+    candidate = RecoveryCandidate(case.ticket_id, "expired_attempt", job_attempt_id=attempt.id)
+    if change == "renewed":
+        attempt.lease_expires_at = case.now + timedelta(seconds=30)
+    elif change == "superseded":
+        attempt.id = uuid4()
+    else:
+        finalise_and_verify(case, attempt, boundary=True)
+        reset_inspection(case)
+    before = snapshot(case.attempts)
+    assert case.service.recover_candidate(candidate) == "no_work"
+    assert snapshot(case.attempts) == before
+    assert_no_writes(case)
+
+
+def test_recovery_candidate_rejects_inconsistent_history(clean_case):
+    case = clean_case
+    attempt = prepare_running(case, phase="during_step")
+    case.runs[0].operation_key = "unrelated"
+    candidate = RecoveryCandidate(case.ticket_id, "expired_attempt", job_attempt_id=attempt.id)
+    with pytest.raises(ValueError, match="investigation"):
+        case.service.recover_candidate(candidate)
+    assert_no_writes(case)
+
+
+@pytest.mark.parametrize("change", ["different_block", "claim_retry", "reconcile", "manual"])
+def test_recovery_leaves_unrelated_or_unsupported_blocks_in_place(clean_case, change):
+    case = clean_case
+    block = ExecutionBlock(
+        id=uuid4(), job_id=case.job_id, step_key=case.workflow.steps[0].key,
+        source_step_run_id=None if change == "claim_retry" else uuid4(),
+        policy=change if change in ("manual", "reconcile") else "retry",
+        created_at=case.now, error=ErrorData(code="lease_expired", message="Expired."),
+    )
+    case.ticket.execution_block = block.model_dump(mode="json")
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
+    candidate = RecoveryCandidate(
+        case.ticket_id, "reconcile" if change == "reconcile" else "retry",
+        block_id=uuid4() if change == "different_block" else block.id,
+    )
+    assert case.service.recover_candidate(candidate) == "no_work"
+    assert case.ticket.execution_block == block.model_dump(mode="json")
+    assert_no_writes(case)

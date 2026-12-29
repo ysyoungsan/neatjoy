@@ -1,12 +1,17 @@
 # NeatJoy Worker
 
-The [Worker](src/worker.py) polls PostgreSQL for Tickets ready for initialisation, execution, resumption or closure. It starts immediately and runs until you press Ctrl+C or send SIGTERM. Shutdown wakes an idle Worker or lets the active Job finish without starting another Job.
+The [Worker](src/worker.py) polls PostgreSQL for Tickets ready for initialisation, execution, resumption or closure. It starts immediately and runs until you press Ctrl+C or send SIGTERM. Shutdown wakes an idle Worker or lets the active recovery transaction or Job finish before stopping.
 
 ## Polling and dispatch
 
-Each sweep follows every [discovery page](../../docs/spec.md#claim-and-continuation), including empty pages with a continuation cursor. The Worker sends each Ticket ID to [TicketFlowManager.run_ticket](src/managers/ticket_flow_manager.py). The manager rechecks current progress, initialises a new Ticket and commits any eligible closure. [TicketFlow](src/flows/ticket_flow.py) can run several Jobs in order during the same sweep. [JobFlowManager](src/managers/job_flow_manager.py) owns each Job's claim and lease. A failure or recovery request stops that Ticket and the Worker continues with other Tickets.
+Each sweep has two passes. Both follow all discovery pages, including empty pages with a continuation cursor.
 
-**Handler registration is still pending.** The default Worker can initialise new Tickets and close Tickets with a confirmed outcome. It leaves Jobs unclaimed until production handlers are registered. Pass a populated `HandlerRegistry` and any additional input resolvers to [build_worker](src/app.py) when wiring business operations. The State resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
+1. [Recovery](src/services/job_recovery.py) checks expired JobAttempts and due Step retries. Each repair commits or rolls back independently. Uncertain effects stay blocked for review or reconciliation.
+2. [Normal discovery](../../docs/spec.md#claim-and-continuation) starts from the beginning and can pick up a repaired Ticket immediately. [TicketFlowManager](src/managers/ticket_flow_manager.py) rechecks progress and handles initialisation and closure. [TicketFlow](src/flows/ticket_flow.py) can run several Jobs in order. [JobFlowManager](src/managers/job_flow_manager.py) owns each claim and lease.
+
+A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
+
+**Handler registration is still pending.** The default Worker can release expired ownership, initialise new Tickets and close Tickets with a confirmed outcome. It leaves Jobs unclaimed until production handlers are registered. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay. Pass a populated `HandlerRegistry` and any additional input resolvers to [build_worker](src/app.py) when wiring business operations. The State resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
 
 The [Worker configuration](src/config.py) accepts two positive integers for polling.
 
@@ -23,7 +28,7 @@ For Docker Compose, set these variables in `services/worker/.env` using the [exa
 | --- | ---: | --- |
 | `WORKER_LEASE_DURATION_SECONDS` | 60 | Lease duration for the initial claim and every renewal |
 | `WORKER_RENEWAL_INTERVAL_SECONDS` | 15 | Time between renewal starts |
-| `WORKER_DATABASE_TIMEOUT_SECONDS` | 5 | Lock and statement timeouts for each renewal transaction |
+| `WORKER_DATABASE_TIMEOUT_SECONDS` | 5 | Lock and statement timeouts for lease renewal and recovery transactions |
 | `WORKER_LIFECYCLE_TIMEOUT_SECONDS` | 10 | Maximum wait for heartbeat startup or shutdown |
 
 All four values must be positive whole seconds. The lease duration must exceed the renewal interval plus the database timeout. With the default interval and database timeout, the shortest valid lease is 21 seconds.
@@ -66,7 +71,7 @@ docker compose -f infra/local/docker-compose.yml run --build --rm worker
 
 ## Run once
 
-Append `--once` for one complete Ticket sweep. It exits with code `1` for a discovery or execution error, a failed Job or a Job requiring recovery. An empty sweep and the `closed`, `waiting` and `no_work` dispositions count as success. A business decline closes the Ticket successfully.
+Append `--once` for one recovery pass followed by one normal Ticket pass. The command exits with code `1` on a discovery, recovery or execution error, a new manual or reconciliation hold, or a Job that fails or needs recovery. Scheduled delays, existing holds, stale candidates, business waits and declines count as success.
 
 ```sh
 docker compose -f infra/local/docker-compose.yml run --build --rm worker python -m src.app --once

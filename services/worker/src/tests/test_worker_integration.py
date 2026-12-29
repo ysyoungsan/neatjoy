@@ -12,22 +12,21 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.input_request import InputRequest
+from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
 from config import WorkerConfig
 from executors.step_executor import MISSING_INPUT
-from flows.job_flow import JobFlow
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
-from managers.ticket_flow_manager import TicketFlowManager
 from services.job_recovery import JobRecoveryService
-from worker import Worker
 
 from .test_job_attempt_integration import (
     _claim, _end, _expire_lease, _finish_steps, _new_claim_case, _read_execution_rows,
     _seed_ticket, _seed_unclaimed_job, _validation_result,
 )
-from .test_job_resumption import _finish, _release, _start
+from .test_job_resumption import _finish, _start
+from .test_step_retry_recovery import _make_due
 
 
 pytestmark = pytest.mark.skipif(
@@ -50,15 +49,15 @@ def build(monkeypatch, postgres_engine):
     return create
 
 
-def _seed(engine, *, two_jobs=False, wait=False, initialised=True, retry=False):
+def _seed(engine, *, two_jobs=False, wait=False, initialised=True, recovery=None):
     # Each polling test can dispatch only its own synthetic Workflow.
     case = _new_claim_case(two_jobs=two_jobs)
     first, second = case.workflow.steps
     first.handler = f"validate_{case.suffix}"
     second.handler = f"quote_{case.suffix}"
-    if retry:
+    if recovery is not None:
         case.workflow.schema_version = 3
-        first.recovery = RecoveryConfig(policy="retry", max_retries=1)
+        first.recovery = recovery
     if wait:
         first.type = "input_request"
         first.inputs = [StepInput(key="answer", source="input_request", required=False)]
@@ -75,9 +74,9 @@ def _rows(engine, case):
         return _read_execution_rows(session, case.ticket_id)
 
 
-def _registry(case, first, second):
+def _registry(case, first, second, *, retry_safe=False):
     handlers = HandlerRegistry()
-    handlers.register(case.workflow.steps[0].handler, first)
+    handlers.register(case.workflow.steps[0].handler, first, retry_safe=retry_safe)
     handlers.register(case.workflow.steps[1].handler, second)
     return handlers
 
@@ -155,9 +154,8 @@ def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_en
     case = _seed(postgres_engine)
     with Session(postgres_engine) as session, session.begin():
         _claim(session, case)
-        last = _finish(session, case, _start(session, case, 2), _validation_result())
-    with Session(postgres_engine) as session, session.begin():
-        _release(session, case, last.state_version)
+        _finish(session, case, _start(session, case, 2), _validation_result())
+        _expire_lease(session, case)
 
     second = Mock(return_value=StepResult(status="completed"))
     handlers = HandlerRegistry()
@@ -167,6 +165,8 @@ def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_en
     rows = _rows(postgres_engine, case)
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
     assert len(rows["step_runs"]) == 2
+    original = next(a for a in rows["job_attempts"] if a["id"] == case.attempt_id)
+    assert original["recovery_json"]["resolution"] == "expired_ownership_released"
     assert sorted((a["attempt_no"], a["status"]) for a in rows["job_attempts"]) == [
         (1, "failed"), (2, "completed"),
     ]
@@ -208,42 +208,119 @@ def test_stop_from_handler_drains_attempt_before_exit(postgres_engine, build):
     assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
-@pytest.mark.parametrize("retry", [False, True], ids=["new", "repaired"])
-def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, retry):
-    case = _seed(postgres_engine, retry=retry)
+def _interrupt_step(engine, case):
+    with Session(engine) as session, session.begin():
+        _claim(session, case)
+        started = _start(session, case, 2)
+        _expire_lease(session, case)
+    return started
+
+
+def test_poll_defers_retry_until_due_then_executes_once(postgres_engine, build):
+    case = _seed(postgres_engine, recovery=RecoveryConfig(policy="retry", max_retries=1, retry_delay_seconds=300))
+    started = _interrupt_step(postgres_engine, case)
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
-    handlers = HandlerRegistry()
-    handlers.register(case.workflow.steps[0].handler, first, retry_safe=True)
-    handlers.register(case.workflow.steps[1].handler, second)
-    if retry:
-        with Session(postgres_engine) as session, session.begin():
+    worker = build(_registry(case, first, second, retry_safe=True))
+
+    assert worker.poll_once()
+    held = _rows(postgres_engine, case)
+    block = ExecutionBlock.model_validate(held["tickets"][0]["execution_block"])
+    assert block.policy == "retry" and block.source_step_run_id == started.step_run_id
+    assert held["job_attempts"][0]["recovery_json"] is None
+    assert worker.poll_once()
+    assert _rows(postgres_engine, case) == held
+    first.assert_not_called()
+    with Session(postgres_engine) as session:
+        _make_due(session, case, block)
+    assert worker.poll_once()
+    done = _rows(postgres_engine, case)
+    assert done["tickets"][0]["execution_block"] is None
+    assert done["states"][-1]["data"]["ticket"]["status"] == "closed"
+    original = next(a for a in done["job_attempts"] if a["id"] == case.attempt_id)
+    assert original["recovery_json"]["source_step_run_id"] == str(started.step_run_id)
+    assert sorted(r["status"] for r in done["step_runs"] if r["operation_key"] == started.operation_key) == [
+        "completed", "failed",
+    ]
+    assert worker.poll_once()
+    first.assert_called_once_with({})
+    second.assert_called_once_with({})
+
+
+@pytest.mark.parametrize("policy,hold", [("retry", "manual"), ("manual", "manual"), ("reconcile", "reconcile")])
+def test_poll_keeps_unresolved_steps_blocked(postgres_engine, build, policy, hold):
+    case = _seed(postgres_engine, recovery=RecoveryConfig(policy=policy, max_retries=int(policy == "retry")))
+    started = _interrupt_step(postgres_engine, case)
+    first, second = Mock(), Mock()
+    worker = build(_registry(case, first, second))
+    assert not worker.poll_once()
+    held = _rows(postgres_engine, case)
+    block = ExecutionBlock.model_validate(held["tickets"][0]["execution_block"])
+    assert block.policy == hold and block.source_step_run_id == started.step_run_id
+    assert held["job_attempts"][0]["recovery_json"] is None
+    assert held["states"][-1]["version"] == started.state_version
+    assert worker.poll_once()
+    assert _rows(postgres_engine, case) == held
+    first.assert_not_called()
+    second.assert_not_called()
+
+
+def test_recovery_rolls_back_one_ticket_and_continues_the_sweep(postgres_engine, build, monkeypatch, caplog):
+    interrupted, other = _seed(postgres_engine), _seed(postgres_engine)
+    with Session(postgres_engine) as session, session.begin():
+        for case in (interrupted, other):
             _claim(session, case)
-            started = _start(session, case, 2)
             _expire_lease(session, case)
-        with Session(postgres_engine) as session, session.begin():
-            service = JobRecoveryService(session, JobFlow().determine_eligible_step, supports_retry=handlers.supports_retry)
-            service.finalise_expired_attempt_with_running_step(
-                ticket_id=case.ticket_id, job_attempt_id=case.attempt_id, expected_state_version=started.state_version,
-            )
-        first.assert_not_called()
+    before = _rows(postgres_engine, interrupted)
+    first, second = Mock(return_value=_validation_result()), Mock(return_value=StepResult(status="completed"))
+    worker = build(_registry(other, first, second))
+    recover = JobRecoveryService.recover_candidate
+
+    def fail_after_flush(service, candidate):
+        outcome = recover(service, candidate)
+        if candidate.ticket_id == interrupted.ticket_id:
+            raise RuntimeError("private failure details")
+        return outcome
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobRecoveryService, "recover_candidate", fail_after_flush)
+        assert not worker.poll_once()
+    assert _rows(postgres_engine, interrupted) == before
+    assert _rows(postgres_engine, other)["states"][-1]["data"]["ticket"]["status"] == "closed"
+    assert "private failure details" not in caplog.text
+    assert worker.poll_once()
+    assert _rows(postgres_engine, interrupted)["job_attempts"][0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["new", "interrupted"])
+def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, build, monkeypatch, retry):
+    policy = RecoveryConfig(policy="retry", max_retries=1) if retry else None
+    case = _seed(postgres_engine, recovery=policy)
+    first = Mock(return_value=_validation_result())
+    second = Mock(return_value=StepResult(status="completed"))
+    handlers = _registry(case, first, second, retry_safe=True)
+    if retry:
+        _interrupt_step(postgres_engine, case)
+        discovered = Barrier(2, timeout=15)
+        recover = JobRecoveryService.recover_candidate
+
+        def race_recovery(service, candidate):
+            if candidate.ticket_id == case.ticket_id:
+                discovered.wait()
+            return recover(service, candidate)
+
+        monkeypatch.setattr(JobRecoveryService, "recover_candidate", race_recovery)
     ready = Barrier(2, timeout=15)
+    run = JobFlowManager.run_job
 
-    class RacingManager(JobFlowManager):
-        def run_job(self, **candidate):
-            ready.wait()
-            return super().run_job(**candidate)
+    def race_claim(manager, **candidate):
+        ready.wait()
+        return run(manager, **candidate)
 
-    def sweep(number):
-        config = WorkerConfig(openai_api_key="")
-        manager = RacingManager(
-            lambda: Session(postgres_engine), handlers,
-            worker_id=f"poller-{number}", config=config,
-        )
-        return Worker(TicketFlowManager(manager), config).poll_once()
-
+    monkeypatch.setattr(JobFlowManager, "run_job", race_claim)
+    workers = [build(handlers), build(handlers)]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(sweep, [1, 2])) == [True, True]
+        assert list(pool.map(lambda worker: worker.poll_once(), workers)) == [True, True]
     first.assert_called_once_with({})
     second.assert_called_once_with({})
     rows = _rows(postgres_engine, case)
@@ -258,12 +335,17 @@ def test_once_initialises_and_closes_pending_tickets_without_handlers(postgres_e
     case = _seed(postgres_engine)
     before = _rows(postgres_engine, case)
     pending = _seed(postgres_engine)
+    expired = _seed(postgres_engine)
     with Session(postgres_engine) as session:
         with session.begin():
             _claim(session, pending)
         result, _ = _finish_steps(session, pending, 2)
         with session.begin():
             _end(session, pending, result.state_version)
+            _claim(session, expired)
+        _finish_steps(session, expired, 2)
+        with session.begin():
+            _expire_lease(session, expired)
     released = _rows(postgres_engine, pending)
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -285,3 +367,8 @@ def test_once_initialises_and_closes_pending_tickets_without_handlers(postgres_e
     assert closed["states"][-1]["data"]["ticket"]["status"] == "closed"
     assert closed["job_attempts"] == released["job_attempts"]
     assert closed["step_runs"] == released["step_runs"]
+    repaired = _rows(postgres_engine, expired)
+    assert repaired["states"][-1]["data"]["ticket"]["status"] == "closed"
+    attempt, = repaired["job_attempts"]
+    assert attempt["status"] == "failed"
+    assert attempt["recovery_json"]["resolution"] == "expired_ownership_released"
