@@ -87,6 +87,8 @@ The later v1.2 PDF itself was not accessible for direct inspection in this chann
 - The system must distinguish heavy buildup, unusually large bathrooms, fragile surfaces, hazardous conditions and work outside the advertised scope. Request more information or owner review rather than automatically promising the service or charging extra.
 - Agree any additional charge before performing chargeable additional work. Store exact accepted scope and price.
 
+The [local booking drafts](../infra/local/README.md#load-booking-rule-drafts) store these trial rules in two inactive ContextItems. For one-off requests, `service_rules` v1 limits automatic quotes to regular or deep cleaning of one to three bathrooms in a listed Australian postcode with no condition flags. The list is empty pending confirmation. Shower-only requests, larger jobs and flagged conditions need review. `pricing_rules` v1 uses exact service and bathroom-count matches in AUD cents. Only the two-bathroom regular example includes an estimated duration (120 minutes).
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.
@@ -368,7 +370,7 @@ Retries and resumptions reuse the original selection, including any absent optio
 | `database` | Business records found through authorised, explicit references. |
 | `approval`, `input_request` | The requested decision or answer, possibly loaded through a JobOutput reference. |
 
-If a required input cannot be loaded or validated, do not run the handler with incomplete data. Wait, ask for information through a defined Step, or record a provisioning failure. The [Worker input resolvers](../services/worker/README.md#step-inputs) cover all seven sources. They use the selected JobContext versions and recheck reserved responses on resumption. File access needs an authorised reader.
+If a required input cannot be loaded, stop before running the handler. Wait, ask for information through a defined Step, or record a provisioning failure. The [Worker input resolvers](../services/worker/README.md#step-inputs) cover all seven sources. They use the selected JobContext versions and recheck reserved responses on resumption. Business handlers validate the pinned context against their own schemas before using it or performing any side effects. File access needs an authorised reader.
 
 ### 7.3 Output handling
 

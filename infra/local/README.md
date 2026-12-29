@@ -54,6 +54,18 @@ From `infra/local`, run `docker compose run --build --rm alembic upgrade head`. 
 
 In another environment, provision `neatjoy_app` before applying the migrations, and grant the Alembic login `CREATE` on the target database so it can create the application schema. Keep the `neatjoy` schema outside the Data API's exposed schemas.
 
+## Load booking rule drafts
+
+After applying the migrations, run this optional PowerShell command from `infra/local` to add the two [booking ContextItems](booking-rules.sql).
+
+```powershell
+Get-Content -Raw .\booking-rules.sql | docker compose exec -T supabase-db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1
+```
+
+The script inserts `service_rules` v1 and `pricing_rules` v1 as inactive drafts. Reruns preserve existing IDs, activation settings and later versions. Conflicting v1 content rolls back both inserts.
+
+The [trial prices](../../docs/spec.md#31-initial-services) and service area still need confirmation. Publish approved data as new versions. Keep only one version active for each key.
+
 ## Stop the project
 
 Run `docker compose stop` from `infra/local` to stop the services and keep their local data. `docker compose down` removes the containers and keeps the named volumes. Use synthetic data for development and tests.

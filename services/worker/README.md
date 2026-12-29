@@ -52,6 +52,8 @@ On the first claim, the Worker [pins one active version per context key](../../p
 
 To publish a rule change, insert a new version and deactivate the old one in the same transaction. The [database permissions](../../migrations/database/versions/c3be42f6a910_protect_pinned_job_context.py) let the app change `is_active` while protecting version contents and saved links. Retries and resumptions keep the original versions, even if they are now inactive. Optional keys absent at first claim stay absent for that Job.
 
+For `prepare_quote`, declare `service_rules` on `validate_request` and `pricing_rules` on `generate_quote` as required `context` inputs. The resolver returns a copy of the pinned JSON. Each business handler must validate its own input with the corresponding [booking rule schema](../../packages/backend_core/schemas/booking_rules.py) before using it. The [local seed](../../infra/local/README.md#load-booking-rule-drafts) leaves both drafts inactive.
+
 ## Reconciliation Tickets
 
 For local setup, apply the [application migrations](../../infra/local/README.md) first. From the repository root, run this once in PowerShell with the database running.
