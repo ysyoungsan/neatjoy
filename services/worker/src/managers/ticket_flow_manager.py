@@ -27,23 +27,24 @@ class TicketFlowManager:
 
         def run_flow() -> TicketResult:
             result = TicketFlow(ticket_id, self._jobs, should_stop=should_stop).kickoff()
-            if not isinstance(result, TicketResult) or result.ticket_id != ticket_id or result.status == "closed":
+            if (not isinstance(result, TicketResult) or result.ticket_id != ticket_id
+                    or result.disposition == "closed"):
                 raise ValueError("Expected a routing result for the requested Ticket")
             return result
 
         if should_stop is not None and should_stop():
-            return TicketResult(ticket_id=ticket_id, status="no_work")
+            return TicketResult(ticket_id=ticket_id, disposition="no_work")
 
         result = run_flow()
-        if result.status == "initialise":
+        if result.disposition == "initialise":
             with self._jobs.session_factory() as session, session.begin():
                 TicketRepository(session).initialise_ticket(ticket_id)
             # A fresh Flow sees the committed plan and any intervening claim or block.
             result = run_flow()
-            if result.status == "initialise":
+            if result.disposition == "initialise":
                 raise ValueError("Ticket still requires initialisation after commit")
 
-        if result.status != "finalise":
+        if result.disposition != "finalise":
             return result
 
         with self._jobs.session_factory() as session, session.begin():
@@ -54,5 +55,5 @@ class TicketFlowManager:
             )
             version = closed.version
         return TicketResult(
-            ticket_id=ticket_id, status="closed", state_version=version, closure_reason=result.closure_reason,
+            ticket_id=ticket_id, disposition="closed", state_version=version, closure_reason=result.closure_reason,
         )

@@ -49,15 +49,15 @@ class TicketResult(Contract):
     """TicketFlow requests finalisation. Only the manager can report committed closure."""
 
     ticket_id: RecordId
-    status: Literal["initialise", "no_work", "waiting", "failed", "recovery_required", "finalise", "closed"]
+    disposition: Literal["initialise", "no_work", "waiting", "failed", "recovery_required", "finalise", "closed"]
     state_version: int | None = Field(default=None, ge=1)
     closure_reason: Literal["completed", "declined"] | None = None
 
     @model_validator(mode="after")
     def validate_result(self):
-        if (self.status in ("finalise", "closed")) != (self.closure_reason is not None):
+        if (self.disposition in ("finalise", "closed")) != (self.closure_reason is not None):
             raise ValueError("Finalisation and closure require a closure reason")
-        if self.status not in ("initialise", "no_work") and self.state_version is None:
+        if self.disposition not in ("initialise", "no_work") and self.state_version is None:
             raise ValueError("Ticket progress requires a State version")
         return self
 

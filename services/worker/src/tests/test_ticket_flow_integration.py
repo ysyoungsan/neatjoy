@@ -43,10 +43,10 @@ def test_only_the_requested_ticket_is_considered(factory, ticket):
         new, _ = _accept(session)
         ExecutionBlockRepository(session).set_execution_block(ticket.ticket_id, _manual_block(session))
 
-    assert TicketFlow(new.ticket_id, manager).kickoff().status == "initialise"
+    assert TicketFlow(new.ticket_id, manager).kickoff().disposition == "initialise"
     assert _rows(factory, new)["states"] == []
     for target in (ticket.ticket_id, UUID(int=0)):
-        assert TicketFlow(target, manager).kickoff().status == "no_work"
+        assert TicketFlow(target, manager).kickoff().disposition == "no_work"
     assert not _rows(factory, ticket)["job_attempts"]
     first.assert_not_called()
     second.assert_not_called()
@@ -61,9 +61,9 @@ def test_terminal_job_never_starts_successor_or_writes_closure(factory, ticket, 
     manager = _manager(factory, first, second)
     result = TicketFlow(ticket.ticket_id, manager).kickoff()
     if outcome == "declined":
-        assert (result.status, result.closure_reason) == ("finalise", "declined")
+        assert (result.disposition, result.closure_reason) == ("finalise", "declined")
     else:
-        assert result.status == "failed" and result.closure_reason is None
+        assert result.disposition == "failed" and result.closure_reason is None
 
     rows = _rows(factory, ticket)
     attempt, = rows["job_attempts"]
@@ -91,9 +91,9 @@ def test_fresh_flow_resumes_only_after_exact_input_response(factory):
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
     manager = _manager(factory, first, second, input_resolvers={"input_request": answer})
-    assert TicketFlow(case.ticket_id, manager).kickoff().status == "waiting"
+    assert TicketFlow(case.ticket_id, manager).kickoff().disposition == "waiting"
     waiting = _rows(factory, case)
-    assert TicketFlow(case.ticket_id, manager).kickoff().status == "no_work"
+    assert TicketFlow(case.ticket_id, manager).kickoff().disposition == "no_work"
     assert _rows(factory, case) == waiting
 
     with factory() as session, session.begin():
@@ -102,7 +102,7 @@ def test_fresh_flow_resumes_only_after_exact_input_response(factory):
             response_json={"answer": "Yes"}, responded_at=session.scalar(select(func.clock_timestamp())),
         ))
     result = TicketFlow(case.ticket_id, manager).kickoff()
-    assert result.status == "finalise" and result.closure_reason == "completed"
+    assert result.disposition == "finalise" and result.closure_reason == "completed"
     assert first.call_args_list == [call({}), call({"answer": "Yes"})]
     second.assert_called_once_with({})
 
@@ -114,7 +114,7 @@ def test_repair_resumes_interrupted_job_then_runs_successor(factory, ticket):
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
     manager = _manager(factory, first, second)
-    assert TicketFlow(ticket.ticket_id, manager).kickoff().status == "no_work"
+    assert TicketFlow(ticket.ticket_id, manager).kickoff().disposition == "no_work"
     with factory() as session, session.begin():
         _repair(session, ticket)
     result = TicketFlow(ticket.ticket_id, manager).kickoff()
@@ -135,7 +135,7 @@ def test_stop_drains_claimed_job_and_restart_continues_next_job(factory, ticket)
     second = Mock(return_value=StepResult(status="completed"))
     manager = _manager(factory, request_stop, second)
     result = TicketFlow(ticket.ticket_id, manager, should_stop=stop.is_set).kickoff()
-    assert result.status == "no_work"
+    assert result.disposition == "no_work"
     attempt, = _rows(factory, ticket)["job_attempts"]
     assert attempt["status"] == "completed" and attempt["job_id"] == ticket.job_id
     assert TicketFlow(ticket.ticket_id, manager).kickoff().closure_reason == "completed"
@@ -155,7 +155,7 @@ def test_block_between_jobs_prevents_immediate_successor(factory, ticket):
         return result
 
     manager.run_job = block_after_release
-    assert TicketFlow(ticket.ticket_id, manager).kickoff().status == "no_work"
+    assert TicketFlow(ticket.ticket_id, manager).kickoff().disposition == "no_work"
     attempt, = _rows(factory, ticket)["job_attempts"]
     assert attempt["job_id"] == ticket.job_id and attempt["status"] == "completed"
     first.assert_called_once_with({})
@@ -177,7 +177,7 @@ def test_competing_flows_dispatch_each_job_once(factory, ticket):
             return run_job(**candidate)
 
         manager.run_job = race
-        return TicketFlow(ticket.ticket_id, manager).kickoff().status
+        return TicketFlow(ticket.ticket_id, manager).kickoff().disposition
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(start_flow) for _ in range(2)]

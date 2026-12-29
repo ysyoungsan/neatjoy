@@ -53,7 +53,7 @@ def test_new_ticket_runs_to_committed_closure_in_one_call(factory, ticket, reaso
     states = rows["states"]
     assert states[0]["version"] == 1 and states[0]["data"]["ticket"]["status"] == "open"
     assert states[-2]["data"]["ticket"]["status"] == "in_progress"
-    assert states[-1]["data"]["ticket"]["status"] == result.status == "closed"
+    assert states[-1]["data"]["ticket"]["status"] == result.disposition == "closed"
     assert states[-1]["data"]["ticket"]["closure_reason"] == result.closure_reason == reason
     assert states[-1]["version"] == result.state_version
     assert all(a["ended_at"] is not None for a in rows["job_attempts"])
@@ -64,7 +64,7 @@ def test_new_ticket_runs_to_committed_closure_in_one_call(factory, ticket, reaso
         second.assert_not_called()
         assert states[-1]["data"]["jobs"][1]["status"] == "idle"
     assert _discover(manager, ticket) is None
-    assert manager.run_ticket(ticket.ticket_id).status == "no_work"
+    assert manager.run_ticket(ticket.ticket_id).disposition == "no_work"
     assert _rows(factory, ticket) == rows
 
 
@@ -72,7 +72,7 @@ def test_missing_handlers_and_late_block_leave_ticket_unclaimed(factory, ticket)
     empty = TicketFlowManager(JobFlowManager(
         factory, HandlerRegistry(), worker_id="empty", config=WorkerConfig(openai_api_key=""),
     ))
-    assert empty.run_ticket(ticket.ticket_id).status == "no_work"
+    assert empty.run_ticket(ticket.ticket_id).disposition == "no_work"
     assert _discover(empty, ticket) is None
     state, = _rows(factory, ticket)["states"]
     assert state["data"]["ticket"]["status"] == "open"
@@ -83,7 +83,7 @@ def test_missing_handlers_and_late_block_leave_ticket_unclaimed(factory, ticket)
     assert candidate.action == "execute"
     with factory() as session, session.begin():
         ExecutionBlockRepository(session).set_execution_block(ticket.ticket_id, _manual_block(session))
-    assert manager.run_ticket(candidate.ticket_id).status == "no_work"
+    assert manager.run_ticket(candidate.ticket_id).disposition == "no_work"
     assert not _rows(factory, ticket)["job_attempts"]
     first.assert_not_called()
 
@@ -97,12 +97,12 @@ def test_restart_after_shutdown_continues_only_the_next_job(factory, ticket):
 
     second = Mock(return_value=StepResult(status="completed"))
     manager = TicketFlowManager(_manager(factory, request_stop, second))
-    assert manager.run_ticket(ticket.ticket_id, should_stop=stop.is_set).status == "no_work"
+    assert manager.run_ticket(ticket.ticket_id, should_stop=stop.is_set).disposition == "no_work"
     attempt, = _rows(factory, ticket)["job_attempts"]
     assert attempt["status"] == "completed"
     first = Mock(return_value=_validation_result())
     restarted = TicketFlowManager(_manager(factory, first, second))
-    assert restarted.run_ticket(ticket.ticket_id).status == "closed"
+    assert restarted.run_ticket(ticket.ticket_id).disposition == "closed"
     first.assert_called_once_with({})
     assert second.call_count == 2
 
@@ -123,12 +123,12 @@ def test_concurrent_managers_initialise_execute_and_close_once(factory, ticket):
             return candidate
 
         jobs.discover_ticket = race
-        return TicketFlowManager(jobs).run_ticket(ticket.ticket_id).status
+        return TicketFlowManager(jobs).run_ticket(ticket.ticket_id).disposition
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(compete) for _ in range(2)]
-        statuses = {f.result(timeout=30) for f in futures}
-    assert "closed" in statuses and statuses <= {"closed", "no_work"}
+        dispositions = {f.result(timeout=30) for f in futures}
+    assert "closed" in dispositions and dispositions <= {"closed", "no_work"}
     rows = _rows(factory, ticket)
     assert len(rows["job_attempts"]) == 2 and len(rows["step_runs"]) == 4
     assert first.call_count == second.call_count == 2

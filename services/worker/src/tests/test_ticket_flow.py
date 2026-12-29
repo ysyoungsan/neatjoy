@@ -36,6 +36,14 @@ def _result(case, version, status="completed", outcome=None):
     return JobResult(job=job, status=status, state_version=version)
 
 
+def test_ticket_result_serialises_disposition_and_rejects_status():
+    ticket_id = uuid4()
+    result = TicketResult(ticket_id=ticket_id, disposition="no_work")
+    assert result.model_dump(exclude_none=True) == {"ticket_id": ticket_id, "disposition": "no_work"}
+    with pytest.raises(ValueError, match="status"):
+        TicketResult.model_validate({"ticket_id": ticket_id, "status": "no_work"})
+
+
 def test_rechecks_same_ticket_after_each_job_and_forwards_exact_claim(route):
     case, manager = route
     other = case.next_job()
@@ -47,7 +55,7 @@ def test_rechecks_same_ticket_after_each_job_and_forwards_exact_claim(route):
     manager.run_job.side_effect = [_result(case, 9), _result(other, 14)]
     result = TicketFlow(case.ticket_id, manager).kickoff(inputs={"ticket_id": str(uuid4()), "state_version": 1})
     assert result == TicketResult(
-        status="finalise", ticket_id=case.ticket_id, state_version=14, closure_reason="completed",
+        disposition="finalise", ticket_id=case.ticket_id, state_version=14, closure_reason="completed",
     )
     assert manager.method_calls == [
         call.discover_ticket(case.ticket_id), call.run_job(**first.job),
@@ -62,7 +70,7 @@ def test_stopping_result_never_selects_another_job(route, status):
     manager.discover_ticket.return_value = _execute(case)
     manager.run_job.return_value = _result(case, 4, status)
     assert TicketFlow(case.ticket_id, manager).kickoff() == TicketResult(
-        ticket_id=case.ticket_id, status=status, state_version=4,
+        ticket_id=case.ticket_id, disposition=status, state_version=4,
     )
     manager.discover_ticket.assert_called_once_with(case.ticket_id)
     manager.run_job.assert_called_once()
@@ -85,7 +93,7 @@ def test_stale_claim_yields_without_retry(route):
     case, manager = route
     manager.discover_ticket.return_value = _execute(case)
     manager.run_job.side_effect = JobClaimRejected("stale")
-    assert TicketFlow(case.ticket_id, manager).kickoff().status == "no_work"
+    assert TicketFlow(case.ticket_id, manager).kickoff().disposition == "no_work"
     manager.run_job.assert_called_once()
     manager.discover_ticket.assert_called_once()
 

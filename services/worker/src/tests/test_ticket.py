@@ -336,7 +336,7 @@ def test_two_jobs_from_creation_to_closure_across_fresh_sessions(postgres_engine
     second = Mock(return_value=StepResult(status="completed"))
     manager = _manager(lambda: Session(postgres_engine), first, second)
     result = TicketFlow(case.ticket_id, manager).kickoff()
-    assert result.status == "finalise" and result.closure_reason == "completed"
+    assert result.disposition == "finalise" and result.closure_reason == "completed"
     assert result.ticket_id == case.ticket_id and result.state_version == 11
 
     # A restart in the gap before finalisation must only close the Ticket.
@@ -346,8 +346,8 @@ def test_two_jobs_from_creation_to_closure_across_fresh_sessions(postgres_engine
     candidate, = page.candidates
     assert candidate.action == "finalise" and candidate.ticket_id == case.ticket_id
     closed = tickets.run_ticket(candidate.ticket_id)
-    assert (closed.status, closed.closure_reason, closed.state_version) == ("closed", "completed", 12)
-    assert tickets.run_ticket(case.ticket_id).status == "no_work"
+    assert (closed.disposition, closed.closure_reason, closed.state_version) == ("closed", "completed", 12)
+    assert tickets.run_ticket(case.ticket_id).disposition == "no_work"
     with Session(postgres_engine) as session:
         rows = _snapshot(session, case)
     assert first.call_count == second.call_count == 2
