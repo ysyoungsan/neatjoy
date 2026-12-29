@@ -13,7 +13,7 @@ A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invoke
 
 Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `handler_registrations(session_factory)` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
 
-The default registry includes the retry-safe [validate_request](src/handlers/booking.py) handler. A Worker with an empty registry warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
+The default registry includes the retry-safe [booking handlers](src/handlers/booking.py) `validate_request` and `generate_quote`. A Worker with an empty registry warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
 The [Worker configuration](src/config.py) accepts two positive integers for polling.
 
@@ -41,6 +41,12 @@ Bind shared services with `functools.partial` during registration. Give database
 | `owner_review_required` | Coverage is unconfirmed or the request meets a review condition. |
 
 The Workflow must route all three outcomes. Only `valid` should proceed directly to quoting. Malformed requests or rules reaching the handler produce a failed Step without a business outcome. The booking Workflow and owner review path are still pending.
+
+### Draft Quote generation
+
+`generate_quote` requires `ticket.booking_request` and `context.pricing_rules`. Declare `quote` as a required reference output with entity `Quote`. The [Quote service](../../packages/backend_core/services/quote_service.py) requires a saved `valid` outcome for `validate_request` in the same Job. It checks the live StepRun, Ticket request and pinned price list before writing. Only an exact service and bathroom-count match supplies a price. The draft includes a duration only when the rate provides one.
+
+Revision 1 stays in `draft` with empty terms and no expiry. The Ticket ID and stable operation key determine its ID. If the Worker stops after the draft commits, a retry can reuse the identical draft and publish its reference. A conflicting draft, an issued offer or a later revision stops generation. The Workflow's recovery policy still controls whether the Worker may retry.
 
 ## Step inputs
 

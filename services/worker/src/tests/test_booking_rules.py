@@ -12,8 +12,9 @@ from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.step_input import context_items
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
+from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.state import StepProgress
-from backend_core.schemas.workflow import StepDefinition, StepInput
+from backend_core.schemas.workflow import StepDefinition, StepInput, StepOutput
 from executors.step_executor import StepExecutor
 from handlers.registration import build_handler_registry
 from services.input_registration import build_input_resolvers
@@ -68,15 +69,9 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
         ServiceRules.model_validate(data | {"review_only_services": [REGULAR]})
 
 
-@pytest.mark.parametrize("postcode, change, outcome", [
-    ("2000", {}, "valid"),
-    ("2001", {}, "unsupported_service"),
-    ("2000", {"condition_flags": ["unsure"]}, "owner_review_required"),
-    ("2000", {"bathroom_count": 0}, None),
-])
-def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, readers, booking_request,
-                                                             postcode, change, outcome):
+def _booking_case(session, request, postcode="2000"):
     case = _new_claim_case()
+    case.workflow.schema_version = 3
     validation, quote = case.workflow.steps
     validation.inputs = [
         StepInput(source="ticket", key="booking_request"),
@@ -85,24 +80,45 @@ def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, reade
     ]
     validation.outputs = []
     validation.transitions["owner_review_required"] = "owner_review"
+    quote.inputs = [
+        StepInput(source="ticket", key="booking_request"),
+        StepInput(source="context", key="pricing_rules"),
+    ]
+    quote.outputs = [StepOutput(key="quote", type="reference", entity="Quote")]
+    quote.recovery = RecoveryConfig(policy="retry", max_retries=1)
     quote.next = "$completed"
     case.workflow.steps.append(StepDefinition(key="owner_review", type="approval", handler="owner_review"))
     case.initial_state.jobs[0].steps.append(StepProgress(key="owner_review", status="idle"))
 
+    drafts = _seed(session)
+    drafts["pricing_rules"].is_active = True
+    draft = drafts["service_rules"]
+    content = draft.content_json | {"service_area": {"country_code": "AU", "postcodes": ["2000"]}}
+    active = ContextItem(key=draft.key, kind=draft.kind, version=2, content_json=content, is_active=True)
+    session.add(active)
+    _seed_unclaimed_job(session, case)
+    _link_property(session, case, postcode=postcode)
+    session.get(Ticket, case.ticket_id).request_json = request
+    claim = _claim(session, case)
+    active.is_active = False
+    drafts["pricing_rules"].is_active = False
+    return case, claim
+
+
+@pytest.mark.parametrize("postcode, change, outcome", [
+    ("2000", {}, "valid"),
+    ("2001", {}, "unsupported_service"),
+    ("2000", {"condition_flags": ["unsure"]}, "owner_review_required"),
+    ("2000", {"bathroom_count": 0}, None),
+])
+def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, readers, booking_request,
+                                                             postcode, change, outcome):
     with db_session.begin():
-        draft = _seed(db_session)["service_rules"]
-        content = draft.content_json | {"service_area": {"country_code": "AU", "postcodes": ["2000"]}}
-        active = ContextItem(key=draft.key, kind=draft.kind, version=2, content_json=content, is_active=True)
-        db_session.add(active)
-        _seed_unclaimed_job(db_session, case)
-        _link_property(db_session, case, postcode=postcode)
-        db_session.get(Ticket, case.ticket_id).request_json = booking_request | change
-        claim = _claim(db_session, case)
-        active.is_active = False
+        case, claim = _booking_case(db_session, booking_request | change, postcode)
 
     executor = StepExecutor(build_handler_registry(readers), build_input_resolvers(readers))
     execution = StepExecutionService(readers, claim, executor, assert_healthy=lambda: None)
-    result = execution.execute(validation, claim.state_version)
+    result = execution.execute(case.workflow.steps[0], claim.state_version)
     saved = _snapshot(db_session, case)
     run, = saved["step_runs"]
     job = result.state_data.jobs[0]

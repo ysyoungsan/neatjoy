@@ -90,7 +90,16 @@ def _disposable_app_url():
 @pytest.fixture(scope="session")
 def postgres_engine():
     """A committed run always gets its own cluster, never the development DB."""
-    disposable = os.environ.get("NEATJOY_RUN_CONCURRENCY_TESTS") == "1"
+    yield from _test_engine(disposable=os.environ.get("NEATJOY_RUN_CONCURRENCY_TESTS") == "1")
+
+
+@pytest.fixture
+def fresh_postgres_engine():
+    """Isolate committed tests that depend on the complete set of Tickets or rule versions."""
+    yield from _test_engine(disposable=True)
+
+
+def _test_engine(*, disposable):
     with (_disposable_app_url() if disposable else _local_app_url()) as database_url:
         if database_url.host != "127.0.0.1" or (not disposable and database_url.port != 55322):
             raise ValueError("Local PostgreSQL database required")

@@ -1,12 +1,14 @@
 """Business handlers enabled for this Worker deployment."""
 
 from collections.abc import Callable
+from functools import partial
 from typing import NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
 from backend_core.schemas.reconciliation import RECONCILIATION_STEP
-from handlers.booking import validate_request
+from backend_core.services.quote_service import QuoteService
+from handlers.booking import generate_quote, validate_request
 from handlers.registry import EvidenceVerifier, HandlerRegistry, ReconciliationHandler, StepHandler
 
 
@@ -22,6 +24,10 @@ def handler_registrations(session_factory: Callable[[], Session]) -> tuple[Handl
     """Bind each operation's services here once per Worker, without opening a Session."""
     return (
         HandlerRegistration(key="validate_request", handler=validate_request, retry_safe=True),
+        HandlerRegistration(
+            key="generate_quote", handler=partial(generate_quote, quotes=QuoteService(session_factory)),
+            retry_safe=True,
+        ),
     )
 
 

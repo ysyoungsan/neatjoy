@@ -480,7 +480,9 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, 
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
-def test_once_initialises_and_closes_pending_tickets_without_matching_handlers(postgres_engine, monkeypatch):
+def test_once_initialises_and_closes_pending_tickets_without_matching_handlers(fresh_postgres_engine, monkeypatch):
+    # The real CLI scans every Ticket, including any synthetic Jobs left by other tests.
+    postgres_engine = fresh_postgres_engine
     new = _seed(postgres_engine, initialised=False)
     case = _seed(postgres_engine)
     before = _rows(postgres_engine, case)

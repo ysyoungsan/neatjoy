@@ -8,6 +8,9 @@ from .booking import BookingFrequency, BookingRequest
 from .workflow import Contract, Key
 
 
+PRICING_RULES_KEY = "pricing_rules"
+
+
 class ServiceArea(Contract):
     country_code: Literal["AU"]
     postcodes: list[Annotated[str, Field(pattern=r"^[0-9]{4}$")]]
@@ -53,8 +56,8 @@ class ServiceRules(Contract):
 class PricingRate(Contract):
     service: Key
     bathroom_count: int = Field(ge=1)
-    total_minor: int = Field(gt=0)
-    estimated_duration_minutes: int | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+    total_minor: int = Field(gt=0, le=2_147_483_647)  # PostgreSQL integer in quotes.total_minor
+    estimated_duration_minutes: int | None = Field(default=None, gt=0)
 
 
 class PricingRules(Contract):
