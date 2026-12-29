@@ -1,8 +1,11 @@
-"""Ticket-scoped recovery persistence in the caller's transaction."""
+"""Read-only recovery discovery and Ticket-scoped repair in the caller's transaction."""
 
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -10,6 +13,7 @@ from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
+from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
@@ -19,10 +23,27 @@ from .job_attempt import FinalisedJobAttempt
 from .state import StateRepository
 
 
+@dataclass(frozen=True)
+class RecoveryCandidate:
+    """An identity to recheck under the Ticket lock before any repair."""
+
+    ticket_id: UUID
+    kind: Literal["expired_attempt", "retry", "reconcile"]
+    job_attempt_id: UUID | None = None
+    block_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class RecoveryDiscoveryPage:
+    candidates: tuple[RecoveryCandidate, ...]
+    next_after_ticket_id: UUID | None
+
+
 class RecoveryRepository:
     """Load facts, not recovery decisions.
 
-    The caller must already hold the Ticket lock in a clean transaction.
+    Discovery reserves nothing. For assessment and repair the caller must
+    already hold the Ticket lock in a clean transaction.
     Read the latest immutable State, then lock Attempts and relevant
     StepRuns in stable order. The Ticket lock serialises State appends.
     Only a validated recovery transition may stage an execution-history
@@ -31,6 +52,72 @@ class RecoveryRepository:
 
     def __init__(self, session: Session):
         self._session = session
+
+    def discover_candidates(
+        self, *, limit: int, after_ticket_id: UUID | None = None,
+    ) -> RecoveryDiscoveryPage:
+        """Inspect a page in Ticket ID order. Even an empty page can have a cursor."""
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if after_ticket_id is not None and not isinstance(after_ticket_id, UUID):
+            raise TypeError("after_ticket_id must be a UUID")
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+
+        # One row per Ticket. If history is inconsistent, any live lease wins.
+        # Assessment checks the full history before it can close an Attempt.
+        owner = (
+            select(JobAttempt.id).join(Job, Job.id == JobAttempt.job_id)
+            .where(Job.ticket_id == Ticket.id, JobAttempt.status == "running", JobAttempt.ended_at.is_(None))
+            .order_by(JobAttempt.lease_expires_at.desc(), JobAttempt.id)
+            .limit(1).correlate(Ticket).scalar_subquery()
+        )
+        latest_status = (
+            select(State.data["ticket"]["status"].as_string()).where(State.ticket_id == Ticket.id)
+            .order_by(State.version.desc()).limit(1).correlate(Ticket).scalar_subquery()
+        )
+        now = func.statement_timestamp()
+        # An expired Attempt can still need cleanup after a saved terminal result.
+        expired = Ticket.execution_block.is_(None) & (JobAttempt.lease_expires_at <= now)
+        automatic_block = (
+            JobAttempt.id.is_(None)
+            & Ticket.execution_block["policy"].as_string().in_(("retry", "reconcile"))
+            & latest_status.in_(("open", "in_progress"))
+        )
+        query = (
+            select(
+                Ticket.id.label("ticket_id"), JobAttempt.id.label("job_attempt_id"),
+                Ticket.execution_block, now.label("db_time"),
+            )
+            .select_from(Ticket).outerjoin(JobAttempt, JobAttempt.id == owner)
+            .where(or_(expired, automatic_block))
+            .order_by(Ticket.id).limit(limit + 1)
+        )
+        if after_ticket_id is not None:
+            query = query.where(Ticket.id > after_ticket_id)
+        with self._session.no_autoflush:
+            rows = self._session.execute(query).all()
+
+        candidates = []
+        for row in rows[:limit]:
+            if row.job_attempt_id is not None:
+                candidates.append(RecoveryCandidate(
+                    row.ticket_id, "expired_attempt", job_attempt_id=row.job_attempt_id,
+                ))
+                continue
+
+            # Validate JSON before comparing timestamps. A malformed block must
+            # stay in place without aborting discovery for unrelated Tickets.
+            try:
+                block = ExecutionBlock.model_validate(row.execution_block)
+            except (ValidationError, OverflowError):
+                continue
+            if block.policy == "manual" or block.id is None or (block.not_before or block.created_at) > row.db_time:
+                continue
+            candidates.append(RecoveryCandidate(row.ticket_id, block.policy, block_id=block.id))
+
+        cursor = rows[limit - 1].ticket_id if len(rows) > limit else None
+        return RecoveryDiscoveryPage(tuple(candidates), cursor)
 
     def load_plan(self, ticket_id: UUID) -> tuple[State | None, dict[UUID, UUID]]:
         state = StateRepository(self._session).latest(ticket_id)

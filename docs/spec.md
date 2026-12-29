@@ -700,6 +700,15 @@ Both `step_retry_allowed` and `confirmed_completed` require `source_step_run_id`
 
 **Apply the decision once.** Collect external evidence outside the transaction. Lock the affected Tickets in a consistent order and recheck ownership, the exact block, original operation and current progress. Commit the resolution on T1's interrupted Attempt, any verified outputs, any corrected State and clearance of that exact block together. A duplicate must return the existing result or stop if superseded. T2 finishing alone cannot unblock T1. A confirmed absence of an effect still requires the safe retry checks in section 9.4.
 
+#### Recovery discovery
+
+Call [JobRecoveryService.discover_candidates](../services/worker/src/services/job_recovery.py) in a short read transaction with a positive `limit` and an initial `after_ticket_id` of `None`. The [repository](../packages/backend_core/repositories/recovery.py) returns at most one candidate per Ticket in ID order. Follow `next_after_ticket_id` until it is `None`, even when a page is empty.
+
+- An unblocked Ticket with an unfinished JobAttempt whose lease has expired can require cleanup, including after a saved result. A live lease prevents discovery.
+- An `open` or `in_progress` Ticket with no unfinished Attempt can have a due `retry` or `reconcile` block. PostgreSQL time must reach `not_before` or, when omitted, `created_at`. Manual, malformed and unidentified blocks stay on hold.
+
+Discovery takes no row locks and changes no records. Before acting, recheck the candidate's Attempt or block ID and current evidence under the Ticket lock in a fresh transaction. The Worker polling loop still runs normal Ticket discovery only.
+
 #### Migration and verification
 
 - Keep existing Alembic history. The State upgrade preserves each current row's ID, Ticket, version, data and creation time. It drops `updated_at` and its trigger and limits the application role to reading and inserting snapshots. Earlier overwritten versions cannot be reconstructed. Downgrade requires at most one snapshot per Ticket and restores `updated_at` from `created_at`.

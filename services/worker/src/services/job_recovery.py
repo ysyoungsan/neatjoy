@@ -1,4 +1,4 @@
-"""Recovery assessment and guarded cleanup of expired normal attempts."""
+"""Recovery discovery, assessment and guarded cleanup of expired normal attempts."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
-from backend_core.repositories.recovery import RecoveryRepository
+from backend_core.repositories.recovery import RecoveryDiscoveryPage, RecoveryRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
@@ -75,6 +75,12 @@ class JobRecoveryService:
         self._blocks = ExecutionBlockRepository(session)
         self._repository = RecoveryRepository(session)
         self._determine_eligible_step = determine_eligible_step
+
+    def discover_candidates(
+        self, *, limit: int, after_ticket_id: UUID | None = None,
+    ) -> RecoveryDiscoveryPage:
+        """Find possible work without locking. Reassess each identity in a fresh transaction."""
+        return self._repository.discover_candidates(limit=limit, after_ticket_id=after_ticket_id)
 
     def assess(self, ticket_id: UUID) -> RecoveryAssessment:
         """Read-only classification; the caller owns the transaction."""
