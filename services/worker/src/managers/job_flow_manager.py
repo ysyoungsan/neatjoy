@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.repositories.claim import VerifyReconciliation
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
-from backend_core.repositories.job_discovery import JobDiscoveryPage, JobDiscoveryRepository
+from backend_core.repositories.job_discovery import JobDiscoveryPage, JobDiscoveryRepository, TicketCandidate
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import InputSource
 from config import WorkerConfig
@@ -53,16 +53,26 @@ class JobFlowManager:
         self._executor = StepExecutor(handlers, input_resolvers)
         self._verify_reconciliation = verify_reconciliation
 
-    def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
-        """Return a consistent page of candidates for subsequent run_job(**candidate) calls."""
+    @contextmanager
+    def _discovery(self) -> Iterator[JobDiscoveryRepository]:
+        """Apply the same snapshot and local handler checks to polling and continuation."""
         with self._session_factory() as session, session.begin():
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            return JobDiscoveryRepository(
+            yield JobDiscoveryRepository(
                 session,
                 supports_step=self._executor.supports_step,
                 supports_retry=self._handlers.supports_retry,
                 verify_reconciliation=self._verify_reconciliation,
-            ).discover_jobs(limit=limit, after_ticket_id=after_ticket_id)
+            )
+
+    def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
+        """Return a consistent page of candidates for subsequent run_job(**candidate) calls."""
+        with self._discovery() as repository:
+            return repository.discover_jobs(limit=limit, after_ticket_id=after_ticket_id)
+
+    def discover_ticket(self, ticket_id: UUID) -> TicketCandidate | None:
+        with self._discovery() as repository:
+            return repository.discover_ticket(ticket_id)
 
     def run_job(
         self,

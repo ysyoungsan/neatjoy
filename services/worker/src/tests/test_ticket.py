@@ -22,6 +22,7 @@ from backend_core.repositories.ticket import TicketRepository
 from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.ticket_service import TicketService
+from flows.ticket_flow import TicketFlow
 
 from .test_job_attempt_integration import (
     _claim, _end, _finish_steps, _manual_block, _new_claim_case, _snapshot, _validation_result, unclaimed_job,
@@ -333,24 +334,22 @@ def test_two_jobs_from_creation_to_closure_across_fresh_sessions(postgres_engine
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
     manager = _manager(lambda: Session(postgres_engine), first, second)
-    for planned in case.initial_state.jobs:
-        with Session(postgres_engine) as session:
-            candidate = _candidate(session, case)
-        assert candidate.action == "execute" and candidate.job["job_id"] == planned.id
-        result = manager.run_job(**candidate.job)
-        assert result.status == "completed"
+    result = TicketFlow(case.ticket_id, manager).kickoff()
+    assert result.status == "finalise" and result.closure_reason == "completed"
+    assert result.ticket_id == case.ticket_id and result.state_version == 11
 
     with Session(postgres_engine) as session:
-        candidate = _candidate(session, case)
-        assert candidate.action == "finalise" and candidate.closure_reason == "completed"
+        # A restart in the gap before finalisation must only request closure again.
+        assert TicketFlow(case.ticket_id, manager).kickoff() == result
         with session.begin():
             TicketRepository(session).finalise_ticket(
-                case.ticket_id, expected_state_version=candidate.expected_state_version,
-                closure_reason=candidate.closure_reason,
+                case.ticket_id, expected_state_version=result.state_version,
+                closure_reason=result.closure_reason,
             )
-        assert _candidate(session, case) is None
+        assert TicketFlow(case.ticket_id, manager).kickoff().status == "no_work"
         rows = _snapshot(session, case)
     assert first.call_count == second.call_count == 2
     assert len(rows["job_attempts"]) == 2 and len(rows["step_runs"]) == 4
     statuses = [row["data"]["ticket"]["status"] for row in rows["states"]]
     assert statuses == ["open"] + ["in_progress"] * 10 + ["closed"]
+    assert [row["data"]["jobs"][1]["status"] for row in rows["states"][:6]] == ["idle"] * 6

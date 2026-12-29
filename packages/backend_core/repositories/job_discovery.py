@@ -97,7 +97,16 @@ class JobDiscoveryRepository:
         """Include initialisation and pending closure even when no Job can be claimed."""
         return self._discover(limit, after_ticket_id, lifecycle=True)
 
-    def _discover(self, limit: int, after_ticket_id: UUID | None, *, lifecycle: bool) -> TicketDiscoveryPage:
+    def discover_ticket(self, ticket_id: UUID) -> TicketCandidate | None:
+        """Re-evaluate one Ticket after a release or restart, without scanning its neighbours."""
+        if not isinstance(ticket_id, UUID):
+            raise TypeError("ticket_id must be a UUID")
+        page = self._discover(1, None, lifecycle=True, ticket_id=ticket_id)
+        return page.candidates[0] if page.candidates else None
+
+    def _discover(
+        self, limit: int, after_ticket_id: UUID | None, *, lifecycle: bool, ticket_id: UUID | None = None,
+    ) -> TicketDiscoveryPage:
         """Limit Tickets inspected, including those with no actionable response.
 
         Advance the cursor even on an empty page. Start each new sweep at None.
@@ -110,7 +119,7 @@ class JobDiscoveryRepository:
         if not session.in_transaction():
             raise RuntimeError("An active transaction is required")
 
-        snapshots, candidates, cursor = self._read_snapshots(limit, after_ticket_id, lifecycle)
+        snapshots, candidates, cursor = self._read_snapshots(limit, after_ticket_id, lifecycle, ticket_id)
         if not snapshots:
             return TicketDiscoveryPage(tuple(candidates.values()), cursor)
         self._load_evidence(snapshots)
@@ -175,7 +184,7 @@ class JobDiscoveryRepository:
         return TicketDiscoveryPage(tuple(candidates[key] for key in sorted(candidates)), cursor)
 
     def _read_snapshots(
-        self, limit: int, after_ticket_id: UUID | None, lifecycle: bool,
+        self, limit: int, after_ticket_id: UUID | None, lifecycle: bool, ticket_id: UUID | None,
     ) -> tuple[dict[UUID, _TicketEvidence], dict[UUID, TicketCandidate], UUID | None]:
         session = self._session
         latest = (
@@ -199,6 +208,8 @@ class JobDiscoveryRepository:
             .where(Ticket.execution_block.is_(None), ~occupied, eligible)
             .order_by(Ticket.id).limit(limit + 1)
         )
+        if ticket_id is not None:
+            query = query.where(Ticket.id == ticket_id)
         if after_ticket_id is not None:
             query = query.where(Ticket.id > after_ticket_id)
         rows = session.execute(query).all()

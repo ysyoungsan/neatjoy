@@ -45,6 +45,23 @@ class JobResult(Contract):
         return self
 
 
+class TicketResult(Contract):
+    """A routing result for TicketFlowManager. Only the manager persists closure."""
+
+    ticket_id: RecordId
+    status: Literal["initialise", "no_work", "waiting", "failed", "recovery_required", "finalise"]
+    state_version: int | None = Field(default=None, ge=1)
+    closure_reason: Literal["completed", "declined"] | None = None
+
+    @model_validator(mode="after")
+    def validate_result(self):
+        if (self.status == "finalise") != (self.closure_reason is not None):
+            raise ValueError("Only finalisation requires a closure reason")
+        if self.status not in ("initialise", "no_work") and self.state_version is None:
+            raise ValueError("Ticket progress requires a State version")
+        return self
+
+
 class StepExecutionContext(Contract):
     """Provides the context required to execute a Step."""
 
