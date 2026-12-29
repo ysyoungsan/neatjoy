@@ -80,10 +80,14 @@ class StepExecutor:
             result.model_dump(mode="python")
         )
 
-        self._validate_outcome(step, result)
-        self._validate_outputs(step, result)
+        self.validate_result(step, result)
 
         return result
+
+    def validate_result(self, step: StepDefinition, result: StepResult) -> None:
+        """Apply the pinned contract to a normal or reconstructed business result."""
+        self._validate_outcome(step, result)
+        self._validate_outputs(step, result)
 
     def _provision_inputs(
         self,

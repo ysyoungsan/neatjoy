@@ -607,6 +607,12 @@ class StepRunRepository:
         ):
             raise ValueError("Invalid staged StepRun")
 
+        return self.project_result(staged, output_ids)
+
+    @staticmethod
+    def project_result(staged: StagedStepRun, output_ids: dict[str, UUID]) -> StateData:
+        """Project a normal result or a verified completion without editing execution history."""
+        result, run = staged.result, staged.step_run
         # 3. Validate output selections.
         if set(output_ids) != set(result.outputs):
             raise ValueError(

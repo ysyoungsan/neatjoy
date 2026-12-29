@@ -17,6 +17,7 @@ from backend_core.db.models.step_run import StepRun
 from backend_core.repositories.claim import can_retry_step, check_attempts, read_recovery_resolution
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
+from backend_core.repositories.reconciliation import verify_saved_reconciliation
 from backend_core.repositories.recovery import RecoveryCandidate, RecoveryDiscoveryPage, RecoveryRepository
 from backend_core.repositories.ticket import InactiveTicketType
 from backend_core.schemas.errors import ErrorData
@@ -459,9 +460,8 @@ class JobRecoveryService:
             decisions[job.id] = decision
         return selected, decisions
 
-    @staticmethod
     def _validate_history(
-        progress: StateData, selected: dict[UUID, tuple[UUID, StepProgress]],
+        self, progress: StateData, selected: dict[UUID, tuple[UUID, StepProgress]],
         attempts: list[JobAttempt], runs: list[StepRun], now: datetime,
     ) -> JobAttempt | None:
         jobs = {job.id: job for job in progress.jobs}
@@ -482,12 +482,31 @@ class JobRecoveryService:
             raise _InconsistentExecution("Running JobAttempt has no lease expiry.")
 
         runs_by_id = {run.id: run for run in runs}
+        confirmed = set()
+        for owner in attempts:
+            if not (owner.recovery_json or {}).get("reconciliation_ticket_id"):
+                continue
+            try:
+                decision = read_recovery_resolution(owner, now)
+                source = runs_by_id.get(decision.source_step_run_id)
+                if source is None or not verify_saved_reconciliation(
+                    self._session, progress.ticket.id, owner, source, decision,
+                ):
+                    raise ValueError("Missing reconciliation proof")
+            except ValueError:
+                raise _InconsistentExecution("Invalid saved reconciliation evidence.") from None
+            if decision.resolution == "confirmed_completed":
+                confirmed.add(source.id)
+
         for run_id, (job_id, step) in selected.items():
             run = runs_by_id.get(run_id)
             owner = attempts_by_id.get(run.job_attempt_id) if run is not None else None
             if (run is None or owner is None or owner.job_id != job_id or run.step_key != step.key
-                    or run.status != _RUN_STATUS[step.status] or run.outcome != step.outcome
                     or run.operation_key != f"{job_id}:{step.key}"):
+                raise _InconsistentExecution("Selected StepRun lineage does not match State.")
+            if run_id in confirmed and step.status == "completed":
+                continue
+            if run.status != _RUN_STATUS[step.status] or run.outcome != step.outcome:
                 raise _InconsistentExecution("Selected StepRun lineage does not match State.")
         for run in runs:
             owner = attempts_by_id.get(run.job_attempt_id)
@@ -510,9 +529,16 @@ class JobRecoveryService:
                 except ValueError:
                     raise _InconsistentExecution("Running Job has no unfinished JobAttempt or valid release.") from None
                 if (progress.ticket.status != "in_progress" or previous is None or decision is None
-                        or decision.resolution not in ("expired_ownership_released", "step_retry_allowed")):
+                        or decision.resolution not in (
+                            "expired_ownership_released", "step_retry_allowed", "confirmed_completed",
+                        )):
                     raise _InconsistentExecution("Invalid ownership release for running Job.")
                 own = [run for run in runs if run.job_attempt_id == previous.id]
+                if decision.resolution == "confirmed_completed":
+                    source = runs_by_id.get(decision.source_step_run_id)
+                    if source not in own or source.id not in selected or selected[source.id][1].status != "completed":
+                        raise _InconsistentExecution("Missing confirmed Step progress.")
+                    own.remove(source)
                 if decision.resolution == "step_retry_allowed":
                     source = next((run for run in own if run.id == decision.source_step_run_id), None)
                     if (source is None or source.status != "failed"

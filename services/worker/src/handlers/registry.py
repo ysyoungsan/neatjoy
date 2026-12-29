@@ -19,6 +19,8 @@ ReconciliationHandler = Callable[
     ReconciliationResult,
 ]
 
+EvidenceVerifier = Callable[[dict[str, Any], ReconciliationResult], bool]
+
 
 class HandlerRegistry:
     """Maintains registered handlers and their explicitly declared capabilities.
@@ -30,6 +32,7 @@ class HandlerRegistry:
 
     def __init__(self):
         self._handlers: dict[str, tuple[StepHandler, bool, ReconciliationHandler | None]] = {}
+        self._verifiers: dict[str, EvidenceVerifier] = {}
 
     def register(
         self,
@@ -38,6 +41,7 @@ class HandlerRegistry:
         *,
         retry_safe: bool = False,
         reconciliation_handler: ReconciliationHandler | None = None,
+        verify_evidence: EvidenceVerifier | None = None,
     ) -> None:
         """Register a callable without executing it.
 
@@ -55,6 +59,9 @@ class HandlerRegistry:
         particular operation completed or had no effect. Use verified
         identifiers for the original operation and check the evidence
         before resolving the interrupted Step.
+
+        verify_evidence must independently match the entire finding to trusted
+        records for this request. No effect includes ruling out a late effect.
         """
         TypeAdapter(Key).validate_python(
             key,
@@ -80,7 +87,19 @@ class HandlerRegistry:
             if reconciliation_handler is handler:
                 raise ValueError("Reconciliation handler must be separate from the Step handler")
 
+        if verify_evidence is not None:
+            if (not callable(verify_evidence) or reconciliation_handler is None
+                    or verify_evidence is handler or verify_evidence is reconciliation_handler):
+                raise TypeError("Evidence verification requires a probe and a separate verifier")
+            self._verifiers[key] = verify_evidence
         self._handlers[key] = (handler, retry_safe, reconciliation_handler)
+
+    def supports_investigation(self, key: str) -> bool:
+        return key in self._verifiers
+
+    def verify_evidence(self, key: str, inputs: dict[str, Any], finding: ReconciliationResult) -> bool:
+        verifier = self._verifiers.get(key)
+        return verifier is not None and verifier(inputs, finding) is True
 
     def resolve(self, key: str) -> StepHandler:
         if key not in self._handlers:

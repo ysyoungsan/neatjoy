@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.job import Job
@@ -70,6 +71,24 @@ class JobOutputRepository:
                 raise ValueError("Failed steps cannot produce outputs")
             return {}
 
+        return self._stage_values(staged, result)
+
+    def stage_confirmed_outputs(self, staged: "StagedStepRun") -> dict[str, UUID]:
+        """Reuse only exact prior publications from this locked, interrupted run."""
+        rows = self._session.scalars(select(JobOutput).where(
+            JobOutput.produced_by_step_run_id == staged.step_run.id,
+        ).with_for_update().execution_options(populate_existing=True)).all()
+        existing = {row.key: row for row in rows}
+        if len(existing) != len(rows) or existing.keys() - staged.result.outputs.keys():
+            raise ValueError("Conflicting outputs for interrupted Step")
+        return self._stage_values(staged, staged.result, existing)
+
+    def _stage_values(
+        self, staged: "StagedStepRun", result: StepResult, existing: dict[str, JobOutput] | None = None,
+    ) -> dict[str, UUID]:
+        session = self._session
+        job = staged.state_data.jobs[staged.job_index]
+        step, run = staged.step_definition, staged.step_run
         definitions = {item.key: item for item in step.outputs}
 
         if result.status == "completed":
@@ -90,6 +109,13 @@ class JobOutputRepository:
 
             value_identity = self._json_identity(value)
             self.validate_reference_shape(definition, value)
+            if existing and key in existing:
+                row = existing[key]
+                if (row.job_id != job.id or row.type != definition.type
+                        or self._json_identity(row.value_json) != value_identity):
+                    raise ValueError("Conflicting output for interrupted Step")
+                selected[key] = row.id
+                continue
             previous_id = staged.state_data.outputs.get(key)
 
             if previous_id is not None:
@@ -169,7 +195,7 @@ class JobOutputRepository:
         if (
             producer is None
             or producer.id != previous.produced_by_step_run_id
-            or producer.status not in ("completed", "yielded")
+            or producer.status not in ("completed", "yielded", "failed")
             or producer.ended_at is None
             or producer.step_key not in {
                 item.key for item in allowed_jobs[previous.job_id].steps
@@ -187,6 +213,17 @@ class JobOutputRepository:
         ):
             raise ValueError("JobOutput producer Job mismatch")
 
+        if producer.status == "failed":
+            from backend_core.schemas.recovery_resolution import RecoveryResolution
+            from .reconciliation import verify_saved_reconciliation
+
+            if not getattr(attempt, "recovery_json", None):
+                raise ValueError("Invalid JobOutput producing StepRun")
+            decision = RecoveryResolution.model_validate(attempt.recovery_json)
+            if decision.resolution != "confirmed_completed" or not verify_saved_reconciliation(
+                session, owner.ticket_id, attempt, producer, decision,
+            ):
+                raise ValueError("Unverified JobOutput producer")
         return previous, producer
 
     @staticmethod

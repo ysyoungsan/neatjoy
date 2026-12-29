@@ -15,6 +15,7 @@ from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
+from backend_core.schemas.reconciliation import RECONCILIATION_STEP, RECONCILIATION_TYPE, ReconciliationRequest
 from backend_core.schemas.state import StateData
 from backend_core.schemas.statuses import TicketClosureReason
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
@@ -79,11 +80,13 @@ class JobDiscoveryRepository:
         self, session: Session, *,
         supports_step: Callable[[StepDefinition], bool] | None = None,
         supports_retry: Callable[[str], bool] | None = None,
+        supports_investigation: Callable[[str], bool] | None = None,
         verify_reconciliation: VerifyReconciliation | None = None,
     ):
         self._session = session
         self._supports_step = supports_step
         self._supports_retry = supports_retry
+        self._supports_investigation = supports_investigation
         self._verify_reconciliation = verify_reconciliation
 
     def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
@@ -140,7 +143,11 @@ class JobDiscoveryRepository:
                 job = progress.jobs[index] if index is not None else None
                 # A claim can run multiple Steps before it yields. Leave the
                 # Job for a capable Worker if any remaining handler is missing.
-                if job is not None and self._supports_step is not None and any(
+                if job is not None and progress.ticket.type == RECONCILIATION_TYPE:
+                    if (len(job.steps) != 1 or entries[job.id] is None
+                            or entries[job.id].handler != RECONCILIATION_STEP or not self._can_investigate(ticket)):
+                        continue
+                elif job is not None and self._supports_step is not None and any(
                     not self._supports_step(definition)
                     for definition, saved in zip(workflows[job.workflow_id].steps, job.steps)
                     if saved.status in ("idle", "waiting")
@@ -182,6 +189,25 @@ class JobDiscoveryRepository:
             else:
                 del candidates[ticket]
         return TicketDiscoveryPage(tuple(candidates[key] for key in sorted(candidates)), cursor)
+
+    def _can_investigate(self, ticket_id: UUID) -> bool:
+        """Leave T2 for a Worker with a probe and verifier for the original pinned Step."""
+        if self._supports_investigation is None:
+            return False
+        request = ReconciliationRequest.model_validate(self._session.scalar(
+            select(Ticket.request_json).where(Ticket.id == ticket_id)
+        ))
+        row = self._session.execute(
+            select(Workflow.definition, StepRun.step_key)
+            .select_from(Job).join(Workflow, Workflow.id == Job.workflow_id)
+            .join(JobAttempt, JobAttempt.job_id == Job.id).join(StepRun, StepRun.job_attempt_id == JobAttempt.id)
+            .where(Job.ticket_id == request.source_ticket_id, Job.id == request.source_job_id,
+                   JobAttempt.id == request.source_job_attempt_id, StepRun.id == request.source_step_run_id)
+        ).one_or_none()
+        if row is None:
+            return False
+        workflow = WorkflowDefinition.model_validate(row.definition)
+        return any(step.key == row.step_key and self._supports_investigation(step.handler) for step in workflow.steps)
 
     def _read_snapshots(
         self, limit: int, after_ticket_id: UUID | None, lifecycle: bool, ticket_id: UUID | None,

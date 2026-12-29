@@ -15,6 +15,7 @@ from pydantic import (
 )
 
 from .state import RecordId
+from .timestamps import UtcTimestamp
 from .workflow import Contract, StepResult
 
 
@@ -29,6 +30,8 @@ _JSON_VALUE_ADAPTER = TypeAdapter(JsonValue)
 
 
 RECONCILIATION_TYPE = "reconciliation"
+RECONCILIATION_STEP = "reconcile_step"
+RECONCILIATION_OUTPUT = "reconciliation_result"
 
 
 class ReconciliationRequest(Contract):
@@ -157,3 +160,13 @@ class ReconciliationResult(Contract):
             raise ValueError("StepResult is only allowed for confirmed_completed")
 
         return self
+
+
+class InvestigationRecord(Contract):
+    """Private audit output on the investigation StepRun, separate from business outputs."""
+
+    request: ReconciliationRequest
+    source_version: int = Field(ge=1)
+    disposition: Literal["applied", "unresolved", "unverified", "probe_failed", "retry_blocked"]
+    finding: ReconciliationResult | None = None
+    not_before: UtcTimestamp | None = None

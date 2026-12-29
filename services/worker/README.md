@@ -30,9 +30,26 @@ Get-Content -Raw infra/local/reconciliation.sql | docker compose -f infra/local/
 
 The [setup script](../../infra/local/reconciliation.sql) adds a versioned `reconciliation` Ticket type with one Job pinned to a Workflow. It leaves existing type versions alone. If the active type is missing, the Worker preserves the original block and retries the request on later sweeps.
 
-The Worker requests one investigation for each due `reconcile` block. The normal pass can initialise it in the same sweep. The Job stays unclaimed until a `reconcile_step` handler is registered. The handler receives `ticket_progress` with the investigation Ticket ID. Completing that Ticket leaves the original Ticket blocked until a separate operation verifies and applies the finding.
+The normal pass can initialise the investigation Ticket (T2) in the same sweep. The [investigation Step](src/services/reconciliation.py) uses the interrupted Step's pinned handler key. Register both a read-only probe and a separate verifier under that key. Workers missing either capability leave T2 unclaimed.
 
-Set `WORKER_RECONCILIATION_MAX_ATTEMPTS=0` to disable automatic requests. New interruptions requiring reconciliation then go to manual review. An authorised owner can request an investigation through [TicketService.create_reconciliation_ticket](../../packages/backend_core/services/ticket_service.py).
+```python
+handlers.register(
+    "charge_customer", charge_customer,
+    reconciliation_handler=lookup_charge,
+    verify_evidence=verify_charge,
+    retry_safe=False,  # Verify replay safety before enabling automatic retries.
+)
+```
+
+- `lookup_charge(inputs)` receives the [request IDs](../../packages/backend_core/schemas/reconciliation.py), original `request_json`, stable `operation_key`, `reconciliation_ticket_id` and `reconciliation_step_run_id`. It returns a `ReconciliationResult`. Record when the evidence was observed during this probe.
+- `verify_charge(inputs, finding)` must independently verify the evidence reference, operation, request, business scope and full result against trusted records. Return `True` only for a proven result. A confirmed absence must also rule out a late charge. Both callbacks run outside database transactions. The example names stand for application code. No provider is configured by default.
+- T2 records each finding or diagnostic in a private `reconciliation_result` JobOutput on its own StepRun. Verified completion publishes the original outputs, corrects State and releases the exact block in the same transaction. Verified absence requires the pinned retry policy, remaining retries, elapsed delay and a retry-safe handler. Normal polling resumes the original Ticket (T1).
+- Inconclusive probes and technical failures can run again on T2. Unverified evidence, unsafe retries or exhausted limits leave T1 blocked and T2 waiting for review. An authorised owner can request an investigation through [TicketService.create_reconciliation_ticket](../../packages/backend_core/services/ticket_service.py).
+
+| Environment variable | Default | Purpose |
+| --- | ---: | --- |
+| `WORKER_RECONCILIATION_MAX_ATTEMPTS` | 3 | Total investigation runs per T2. Zero disables automatic requests and allows one owner-initiated probe. |
+| `WORKER_RECONCILIATION_DELAY_SECONDS` | 30 | Minimum time between probes, measured from the saved decision using PostgreSQL time. |
 
 ## JobAttempt lease settings
 

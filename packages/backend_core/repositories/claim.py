@@ -18,6 +18,7 @@ from backend_core.db.models.payment import Payment
 from backend_core.db.models.quote import Quote
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
+from backend_core.schemas.reconciliation import RECONCILIATION_OUTPUT, RECONCILIATION_STEP, InvestigationRecord
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
@@ -229,9 +230,8 @@ def can_retry_step(
     policy = step.get_recovery_config()
     if retries_used >= policy.max_retries:
         return False
-    if policy.policy == "reconcile":
-        return reconciled
-    return policy.policy == "retry" and supports_retry is not None and supports_retry(step.handler) is True
+    permitted = policy.policy == "retry" or (policy.policy == "reconcile" and reconciled)
+    return permitted and supports_retry is not None and supports_retry(step.handler) is True
 
 
 def check_history(
@@ -427,6 +427,23 @@ def wait_responses(
         return session.execute(statement.execution_options(populate_existing=True))
 
     responses = {}
+    investigations = {w.run_id: ticket for ticket, w in waits.items() if w.step.handler == RECONCILIATION_STEP}
+    if investigations:
+        query = select(JobOutput).where(
+            JobOutput.produced_by_step_run_id.in_(investigations), JobOutput.key == RECONCILIATION_OUTPUT,
+        )
+        now = session.scalar(select(func.clock_timestamp()))
+        for output in read(query).scalars():
+            ticket_id = investigations[output.produced_by_step_run_id]
+            try:
+                record = InvestigationRecord.model_validate(output.value_json)
+            except ValueError:
+                continue
+            if (record.disposition in ("unresolved", "probe_failed") and output.type == "value"
+                    and (record.finding is None or record.finding.reconciliation_step_run_id == output.produced_by_step_run_id)
+                    and record.not_before is not None and record.not_before <= now):
+                responses[ticket_id] = output.id
+
     inputs = {w.run_id: ticket for ticket, w in waits.items() if w.step.type == "input_request"}
     if inputs:
         query = select(InputRequest).where(InputRequest.step_run_id.in_(inputs)).order_by(InputRequest.id)

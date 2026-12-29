@@ -22,7 +22,7 @@ from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.reconciliation import RECONCILIATION_TYPE
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
-from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 
 from .claim import (
     check_attempts, check_history, entry_step, load_workflows, lock_attempts, lock_runs_and_outputs,
@@ -31,6 +31,18 @@ from .claim import (
 from .execution_block import ExecutionBlockRepository
 from .job_attempt import FinalisedJobAttempt
 from .state import StateRepository
+
+
+@dataclass(frozen=True)
+class InterruptedStep:
+    """Locked source of a reconciliation request, valid only inside this transaction."""
+
+    owner: JobAttempt
+    job: JobProgress
+    index: int
+    step: StepDefinition
+    attempts: list[JobAttempt]
+    runs: list[StepRun]
 
 
 @dataclass(frozen=True)
@@ -244,7 +256,7 @@ class RecoveryRepository:
             raise ValueError("Block does not match the latest interrupted StepRun")
         return owner, job, index
 
-    def reconciliation_source(self, block: ExecutionBlock, progress: StateData) -> UUID | None:
+    def reconciliation_source(self, block: ExecutionBlock, progress: StateData) -> InterruptedStep | None:
         """The caller holds the Ticket lock. Only a due, unresolved interruption qualifies."""
         attempts = lock_attempts(self._session, progress)
         runs, _ = lock_runs_and_outputs(self._session, progress)
@@ -261,7 +273,7 @@ class RecoveryRepository:
             raise ValueError("Interrupted Step does not match the pinned route")
         if block.policy == "reconcile" and step.get_recovery_config().policy != "reconcile":
             raise ValueError("Pinned Step does not allow automatic reconciliation")
-        return owner.id
+        return InterruptedStep(owner, job, index, step, attempts, runs)
 
     def resolve_step_retry(
         self, *, block: ExecutionBlock, state: State, progress: StateData,
@@ -285,9 +297,11 @@ class RecoveryRepository:
             resolution="step_retry_allowed", source_step_run_id=block.source_step_run_id,
             resolved_at=now, resolved_by="system",
         )
+        from .reconciliation import verify_saved_reconciliation
+
         check_history(
             self._session, repaired, workflows, attempts, runs, outputs, entries, now,
-            supports_retry, None, proposed_retry=decision,
+            supports_retry, verify_saved_reconciliation, proposed_retry=decision,
         )
         ExecutionBlockRepository(self._session).stage_clear_execution_block(state.ticket_id, block)
         owner.recovery_json = decision.model_dump(mode="json")

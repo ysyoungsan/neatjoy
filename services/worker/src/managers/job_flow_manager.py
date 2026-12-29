@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from backend_core.repositories.claim import VerifyReconciliation
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
 from backend_core.repositories.job_discovery import JobDiscoveryPage, JobDiscoveryRepository, TicketCandidate
+from backend_core.repositories.reconciliation import verify_saved_reconciliation
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import InputSource
 from config import WorkerConfig
@@ -17,6 +18,7 @@ from executors.step_executor import InputResolver, StepExecutor
 from handlers.registry import HandlerRegistry
 from schemas import JobResult
 from services.lease_renewal import LeaseRenewalError, LeaseRenewalService
+from services.reconciliation import ReconciliationService
 from services.step_execution import StepExecutionService
 
 
@@ -51,7 +53,10 @@ class JobFlowManager:
         self._config = config if config is not None else WorkerConfig.from_env(require_openai_key=False)
         self._handlers = handlers
         self._executor = StepExecutor(handlers, input_resolvers)
-        self.verify_reconciliation = verify_reconciliation
+        self.verify_reconciliation = verify_reconciliation or verify_saved_reconciliation
+        self._reconciliation = ReconciliationService(
+            session_factory, handlers, self._executor, self._config.recovery_budget,
+        )
 
     @contextmanager
     def discovery(self) -> Iterator[JobDiscoveryRepository]:
@@ -61,6 +66,7 @@ class JobFlowManager:
             yield JobDiscoveryRepository(
                 session,
                 supports_step=self._executor.supports_step,
+                supports_investigation=self._handlers.supports_investigation,
                 supports_retry=self._handlers.supports_retry,
                 verify_reconciliation=self.verify_reconciliation,
             )
@@ -134,6 +140,7 @@ class JobFlowManager:
             heartbeat.start()
             yield StepExecutionService(
                 self.session_factory, claim, self._executor, assert_healthy=heartbeat.assert_healthy,
+                reconciliation=self._reconciliation,
             )
             heartbeat.assert_healthy()
         finally:

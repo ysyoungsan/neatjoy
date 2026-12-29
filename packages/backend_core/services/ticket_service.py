@@ -70,8 +70,8 @@ class TicketService:
         progress = self._tickets.current_job_progress(ticket_id, block.job_id)
         if progress.ticket.type == RECONCILIATION_TYPE:
             raise ValueError("An interrupted reconciliation Ticket requires direct owner review")
-        attempt_id = RecoveryRepository(self._session).reconciliation_source(block, progress)
-        if attempt_id is None:
+        source = RecoveryRepository(self._session).reconciliation_source(block, progress)
+        if source is None:
             return None
         blocks.verify_execution_block(ticket_id, block)
 
@@ -83,7 +83,7 @@ class TicketService:
             original = ReconciliationRequest.model_validate(existing)
             initiated_by, owner_id = original.initiated_by, original.owner_id
         request = ReconciliationRequest(
-            source_ticket_id=ticket_id, source_job_id=block.job_id, source_job_attempt_id=attempt_id,
+            source_ticket_id=ticket_id, source_job_id=block.job_id, source_job_attempt_id=source.owner.id,
             source_step_run_id=block.source_step_run_id, execution_block_id=block.id,
             initiated_by=initiated_by, owner_id=owner_id,
         )

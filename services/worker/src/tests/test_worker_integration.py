@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models.input_request import InputRequest
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.reconciliation import ReconciliationResult
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
 from backend_core.services.ticket_service import TicketService
@@ -304,10 +305,15 @@ def test_poll_runs_only_the_reconciliation_ticket(postgres_engine, build, race):
         _race_requests(postgres_engine, case, started)
 
     first, second = Mock(), Mock()
-    handlers = _registry(case, first, second)
-    investigate = Mock(return_value=StepResult(status="completed"))
-    handlers.register("reconcile_step", investigate)
-    worker = build(handlers)
+    handlers = HandlerRegistry()
+    investigate = Mock(side_effect=lambda data: ReconciliationResult(
+        source_step_run_id=data["source_step_run_id"],
+        reconciliation_step_run_id=data["reconciliation_step_run_id"], outcome="unresolved",
+    ))
+    handlers.register(case.workflow.steps[0].handler, first, reconciliation_handler=investigate,
+                      verify_evidence=lambda *_: False)
+    handlers.register(case.workflow.steps[1].handler, second)
+    worker = build(handlers, recovery_budget=RecoveryBudgetConfig(reconciliation_max_attempts=1))
     assert worker.poll_once()
     held = _rows(postgres_engine, case)
     block = ExecutionBlock.model_validate(held["tickets"][0]["execution_block"])
@@ -318,10 +324,10 @@ def test_poll_runs_only_the_reconciliation_ticket(postgres_engine, build, race):
         ticket = _investigation(session, block)
         rows = _read_execution_rows(session, ticket.id)
         assert rows["states"][0]["version"] == 1
-        assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
+        assert rows["states"][-1]["data"]["jobs"][0]["status"] == "waiting"
         assert len(rows["job_attempts"]) == len(rows["step_runs"]) == 1
         assert rows["step_runs"][0]["id"] != started.step_run_id
-        assert investigate.call_args.args[0]["ticket_progress"]["id"] == str(ticket.id)
+        assert investigate.call_args.args[0]["reconciliation_ticket_id"] == ticket.id
         assert _discover(session, case) is None
     assert worker.poll_once()
     assert _rows(postgres_engine, case) == held

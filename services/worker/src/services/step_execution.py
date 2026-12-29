@@ -8,10 +8,12 @@ from backend_core.repositories.claim import entry_step
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
 from backend_core.repositories.step_run import FinalisedStepRun, StepRunRepository
 from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.reconciliation import RECONCILIATION_STEP, RECONCILIATION_TYPE
 from backend_core.schemas.state import JobProgress
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 from executors.step_executor import StepExecutor
 from schemas import StepExecutionContext
+from services.reconciliation import ReconciliationService
 
 
 def _ready_step(workflow: WorkflowDefinition, job: JobProgress) -> str | None:
@@ -29,11 +31,13 @@ class StepExecutionService:
         executor: StepExecutor,
         *,
         assert_healthy: Callable[[], None],
+        reconciliation: ReconciliationService | None = None,
     ):
         self._session_factory = session_factory
         self._claim = claim
         self._executor = executor
         self._assert_healthy = assert_healthy
+        self._reconciliation = reconciliation
 
     def load_job(self) -> tuple[WorkflowDefinition, JobProgress, int]:
         self._assert_healthy()
@@ -70,6 +74,11 @@ class StepExecutionService:
             wait_response_id=claim.wait_response_id if state_version == claim.state_version else None,
         )
         self._assert_healthy()
+        if context.state_data.ticket.type == RECONCILIATION_TYPE:
+            if (self._reconciliation is None or step.handler != RECONCILIATION_STEP
+                    or step.key != RECONCILIATION_STEP):
+                raise ValueError("Investigation requires an internal reconciliation Ticket")
+            return self._reconciliation.execute(context, started.step_run_id, self._assert_healthy)
         try:
             result = self._executor.execute(step, context)
         except Exception:
