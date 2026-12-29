@@ -40,15 +40,15 @@ def build_worker(
     from services.job_recovery import JobRecoveryService
     from worker import Worker
 
+    def session_factory() -> Session:
+        return Session(engine)
+
     if handlers is None:
-        handlers = build_handler_registry()
+        handlers = build_handler_registry(session_factory)
     if not handlers:
         logging.warning(
             "No business handlers registered. Tickets can be initialised or closed. Jobs will remain unclaimed."
         )
-
-    def session_factory():
-        return Session(engine)
 
     jobs = JobFlowManager(
         session_factory, handlers, worker_id=str(uuid4()), config=config,

@@ -157,7 +157,8 @@ def test_once_reports_an_unsuccessful_sweep_and_disposes_engine(entry_point, mon
 def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, args, method):
     engine = Mock()
     monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
-    monkeypatch.setattr(registration, "HANDLERS", (dict(key="validate_request", handler=Mock()),))
+    entries = Mock(return_value=(dict(key="validate_request", handler=Mock()),))
+    monkeypatch.setattr(registration, "handler_registrations", entries)
     factory = Mock(wraps=registration.build_handler_registry)
     monkeypatch.setattr(registration, "build_handler_registry", factory)
     inputs = Mock(wraps=input_registration.build_input_resolvers)
@@ -166,8 +167,10 @@ def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, 
     monkeypatch.setattr(f"worker.Worker.{method}", poll)
 
     assert entry_point.main(args) == 0
-    factory.assert_called_once_with()
     inputs.assert_called_once()
+    sessions = inputs.call_args.args[0]
+    factory.assert_called_once_with(sessions)
+    entries.assert_called_once_with(sessions)
     poll.assert_called_once_with()
     assert "No business handlers registered" not in caplog.text
     engine.dispose.assert_called_once_with()

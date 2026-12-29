@@ -1,5 +1,6 @@
 """Check Worker input registration and scoped reads on disposable PostgreSQL."""
 
+from dataclasses import replace
 from typing import get_args
 from unittest.mock import Mock
 from uuid import uuid4
@@ -14,7 +15,7 @@ from backend_core.db.models import (
 )
 from backend_core.schemas.workflow import InputSource, StepResult
 from executors.step_executor import MISSING_INPUT
-from schemas import StepExecutionContext
+from schemas import StepExecutionContext, StepIdentity
 from services.input_registration import build_input_resolvers
 
 from .test_job_attempt_integration import _claim, _end
@@ -45,10 +46,12 @@ def readers(db_session):
 
 
 def _context(case, started, response_id=None):
+    job = next(job for job in started.state_data.jobs if job.id == case.job_id)
+    step = next(step for step in job.steps if step.step_run_id == started.step_run_id)
     return StepExecutionContext(
-        state_data=started.state_data, state_version=started.state_version, job_id=case.job_id,
-        job_attempt_id=case.attempt_id, lease_token=case.lease_token, wait_response_id=response_id,
-        operation_key=started.operation_key,
+        state_data=started.state_data, state_version=started.state_version,
+        identity=StepIdentity(case.ticket_id, job.id, case.attempt_id, started.step_run_id, step.key, started.operation_key),
+        lease_token=case.lease_token, wait_response_id=response_id,
     )
 
 
@@ -75,7 +78,8 @@ def test_resolves_linked_records_and_reuses_only_the_attempts_pinned_context(db_
     inputs["context"](key, context)["price"] = 100
     assert inputs["context"](key, context) == {"price": 1}
     readers.assert_called_once()
-    assert inputs["context"](key, context.model_copy(update={"job_attempt_id": uuid4()})) == {"price": 1}
+    resumed = context.model_copy(update={"identity": replace(context.identity, job_attempt_id=uuid4())})
+    assert inputs["context"](key, resumed) == {"price": 1}
     assert readers.call_count == 2
     assert inputs["database"]("customer", context).email == f"{case.suffix}@example.com"
     assert inputs["database"]("property", context).street_address == "1 Test St"

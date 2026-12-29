@@ -581,7 +581,7 @@ Discovery and notifications identify candidates. JobFlowManager repeats the chec
 
 Within a live Attempt, the same Worker continues without another claim. JobFlow uses one routing loop for all three entries. It follows the pinned Workflow and committed progress. A resumed wait permits re-entry only at the selected waiting Step. A running Step alone never permits redispatch.
 
-StepExecutionService checks the live execution lease and token, absence of a block, current version and Step eligibility before starting a StepRun. It commits the start before invoking the handler, then commits the result, outputs and next snapshot together. Recheck mutable business facts before acting. The next routing decision uses the committed snapshot.
+StepExecutionService checks the live execution lease and token, absence of a block, current version and Step eligibility before starting a StepRun. It commits the start before invoking the handler, then commits the result, outputs and next snapshot together. [Business handlers](../services/worker/README.md#business-handlers) receive resolved inputs and an immutable StepIdentity. Shared services are bound at Worker startup. Recheck mutable business facts before acting. The next routing decision uses the committed snapshot.
 
 On `waiting`, `completed` or definitive `failed` progress, end the Attempt as `yielded`, `completed` or `failed` respectively. Only consider a successor after a successful result and confirmed release. If ownership is lost, stop new work and leave unfinished execution for recovery.
 

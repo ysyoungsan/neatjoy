@@ -3,9 +3,10 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 from uuid import uuid4
 
 import pytest
@@ -13,12 +14,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.input_request import InputRequest
+from backend_core.db.models.step_run import StepRun
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.reconciliation import ReconciliationResult
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
 from backend_core.services.ticket_service import TicketService
 from config import RecoveryBudgetConfig, WorkerConfig
+from handlers import registration
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from services.job_recovery import JobRecoveryService
@@ -119,7 +122,7 @@ def test_first_job_stops_the_ticket_and_only_decline_closes_it(postgres_engine, 
     assert state["ticket"].get("closure_reason") == ("declined" if declined else None)
     assert state["jobs"][1]["status"] == "idle"
     assert len(rows["job_attempts"]) == 1
-    first.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
     second.assert_not_called()
 
 
@@ -141,12 +144,48 @@ def test_later_sweep_resumes_only_after_response(postgres_engine, build):
             response_json={"answer": "Yes"}, responded_at=session.scalar(select(func.clock_timestamp())),
         ))
     assert worker.poll_once()
-    assert first.call_args_list == [call({}), call({"answer": "Yes"})]
-    second.assert_called_once_with({})
+    assert first.call_args_list == [call({}, ANY), call({"answer": "Yes"}, ANY)]
+    original, resumed = (invocation.args[1] for invocation in first.call_args_list)
+    assert original.step_run_id == waiting["step_runs"][0]["id"]
+    assert resumed.step_run_id != original.step_run_id
+    assert resumed.job_attempt_id != original.job_attempt_id
+    assert resumed.operation_key == original.operation_key
+    second.assert_called_once_with({}, ANY)
     rows = _rows(postgres_engine, case)
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
     attempts = rows["job_attempts"]
     assert sorted((a["attempt_no"], a["status"]) for a in attempts) == [(1, "yielded"), (2, "completed")]
+
+
+def test_registration_binds_a_shared_service_with_fresh_sessions(postgres_engine, build, monkeypatch):
+    case = _seed(postgres_engine)
+    first, second = case.workflow.steps
+    sessions = []
+
+    def run(inputs, identity, *, read_run):
+        assert inputs == {}
+        assert read_run(identity.step_run_id) == identity.operation_key
+        return _validation_result() if identity.step_key == first.key else StepResult(status="completed")
+
+    def registrations(session_factory):
+        def read_run(run_id):
+            with session_factory() as session:
+                sessions.append(session)
+                return session.get(StepRun, run_id).operation_key
+
+        return tuple(
+            registration.HandlerRegistration(key=step.handler, handler=partial(run, read_run=read_run))
+            for step in (first, second)
+        )
+
+    monkeypatch.setattr(registration, "handler_registrations", registrations)
+    worker = build()
+    assert not sessions
+    assert worker.poll_once()
+    assert worker.poll_once()
+    assert len(sessions) == 2 and sessions[0] is not sessions[1]
+    assert all(not session.in_transaction() for session in sessions)
+    assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
 def test_polling_provisions_default_inputs_with_one_override(postgres_engine, build):
@@ -168,7 +207,7 @@ def test_polling_provisions_default_inputs_with_one_override(postgres_engine, bu
         "validation_result": {"valid": True},
         "ticket_progress": case.initial_state.ticket.model_dump(mode="json"),
         "rules": {"version": 3},
-    })
+    }, ANY)
     assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
@@ -183,7 +222,7 @@ def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_en
     handlers = HandlerRegistry()
     handlers.register(case.workflow.steps[1].handler, second)
     assert build(handlers).poll_once()
-    second.assert_called_once_with({})
+    second.assert_called_once_with({}, ANY)
     rows = _rows(postgres_engine, case)
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
     assert len(rows["step_runs"]) == 2
@@ -214,21 +253,21 @@ def test_poll_does_not_claim_unsupported_work(postgres_engine, build, missing, m
 def test_stop_from_handler_drains_attempt_before_exit(postgres_engine, build):
     case = _seed(postgres_engine, two_jobs=True)
 
-    def request_stop(inputs):
+    def request_stop(inputs, identity):
         worker.stop()
         return _validation_result()
 
     second = Mock(return_value=StepResult(status="completed"))
     worker = build(_registry(case, request_stop, second))
     assert worker.poll_once()
-    second.assert_called_once_with({})
+    second.assert_called_once_with({}, ANY)
     rows = _rows(postgres_engine, case)
     attempt, = rows["job_attempts"]
     assert attempt["status"] == "completed" and attempt["ended_at"] is not None
     assert rows["states"][-1]["data"]["jobs"][1]["status"] == "idle"
     first = Mock(return_value=_validation_result())
     assert build(_registry(case, first, second)).poll_once()
-    first.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
     assert second.call_count == 2
     assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
@@ -268,8 +307,8 @@ def test_poll_defers_retry_until_due_then_executes_once(postgres_engine, build):
         "completed", "failed",
     ]
     assert worker.poll_once()
-    first.assert_called_once_with({})
-    second.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
+    second.assert_called_once_with({}, ANY)
 
 
 @pytest.mark.parametrize("policy", ["retry", "manual", "reconcile"])
@@ -412,8 +451,8 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, 
     workers = [build(handlers), build(handlers)]
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(lambda worker: worker.poll_once(), workers)) == [True, True]
-    first.assert_called_once_with({})
-    second.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
+    second.assert_called_once_with({}, ANY)
     rows = _rows(postgres_engine, case)
     attempts = sorted(rows["job_attempts"], key=lambda a: a["attempt_no"])
     assert [a["status"] for a in attempts] == (["failed", "completed"] if retry else ["completed"])

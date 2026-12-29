@@ -91,7 +91,7 @@ def test_polling_resumes_after_investigation_even_after_restart(postgres_engine,
     item = _setup(postgres_engine, manual=manual)
     budget = RecoveryBudgetConfig(reconciliation_max_attempts=0 if manual else 1)
     first, second = item.case.workflow.steps
-    monkeypatch.setattr(registration, "HANDLERS", (
+    monkeypatch.setattr(registration, "handler_registrations", lambda factory: (
         dict(key=first.handler, handler=item.first, reconciliation_handler=item.probe, verify_evidence=item.verify),
         dict(key=second.handler, handler=item.second),
     ))
@@ -105,8 +105,11 @@ def test_polling_resumes_after_investigation_even_after_restart(postgres_engine,
     assert _rows(postgres_engine, item.case) == closed
     item.probe.assert_called_once()
     item.verify.assert_called_once()
+    assert len(item.probe.call_args.args) == 1
+    assert len(item.verify.call_args.args) == 2
     item.first.assert_not_called()
     item.second.assert_called_once()
+    assert item.second.call_args.args[1].ticket_id == item.case.ticket_id
 
 
 @pytest.mark.parametrize("outcome", ["completed", "declined", "no_effect"])

@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 from uuid import UUID
 
 import pytest
@@ -60,7 +60,7 @@ def test_new_ticket_runs_to_committed_closure_in_one_call(factory, ticket, reaso
     if reason == "completed":
         assert first.call_count == second.call_count == 2
     else:
-        first.assert_called_once_with({})
+        first.assert_called_once_with({}, ANY)
         second.assert_not_called()
         assert states[-1]["data"]["jobs"][1]["status"] == "idle"
     assert _discover(manager, ticket) is None
@@ -91,7 +91,7 @@ def test_missing_handlers_and_late_block_leave_ticket_unclaimed(factory, ticket)
 def test_restart_after_shutdown_continues_only_the_next_job(factory, ticket):
     stop = Event()
 
-    def request_stop(inputs):
+    def request_stop(inputs, identity):
         stop.set()
         return _validation_result()
 
@@ -103,7 +103,7 @@ def test_restart_after_shutdown_continues_only_the_next_job(factory, ticket):
     first = Mock(return_value=_validation_result())
     restarted = TicketFlowManager(_manager(factory, first, second))
     assert restarted.run_ticket(ticket.ticket_id).disposition == "closed"
-    first.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
     assert second.call_count == 2
 
 

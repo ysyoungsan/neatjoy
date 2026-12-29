@@ -62,20 +62,32 @@ class TicketResult(Contract):
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class StepIdentity:
+    """Committed execution identifiers available to a business handler."""
+
+    ticket_id: UUID
+    job_id: UUID
+    job_attempt_id: UUID
+    step_run_id: UUID
+    step_key: str
+    operation_key: str
+
+
 class StepExecutionContext(Contract):
     """Provides the context required to execute a Step."""
 
     state_data: StateData
     state_version: int = Field(ge=1)
 
-    job_id: RecordId
-    job_attempt_id: RecordId
+    identity: StepIdentity
     lease_token: RecordId
     wait_response_id: RecordId | None = None
-    operation_key: str | None = None
 
     @model_validator(mode="after")
     def validate_job(self):
+        if self.identity.ticket_id != self.state_data.ticket.id:
+            raise ValueError("Step identity does not belong to this Ticket")
         if not any(
             job.id == self.job_id
             for job in self.state_data.jobs
@@ -85,6 +97,18 @@ class StepExecutionContext(Contract):
             )
 
         return self
+
+    @property
+    def job_id(self) -> UUID:
+        return self.identity.job_id
+
+    @property
+    def job_attempt_id(self) -> UUID:
+        return self.identity.job_attempt_id
+
+    @property
+    def operation_key(self) -> str:
+        return self.identity.operation_key
 
     @property
     def job(self) -> JobProgress:

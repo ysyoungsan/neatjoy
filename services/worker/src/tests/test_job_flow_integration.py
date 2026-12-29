@@ -3,7 +3,7 @@
 import os
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 from uuid import uuid4
 
 import pytest
@@ -22,6 +22,7 @@ from executors.step_executor import StepExecutor
 from flows.job_flow import JobFlow
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
+from schemas import StepIdentity
 from services.input_resolvers import OutputInputResolver
 from services.lease_renewal import LeaseRenewalError
 from services.step_execution import StepExecutionService
@@ -77,7 +78,7 @@ def test_flow_persists_each_transition_and_stops(db_session, stop):
     first = Mock(return_value=first_result)
     second = Mock(return_value=StepResult(status=stop) if stop in ("completed", "waiting", "failed") else None)
     result = _flow(db_session, claim, first, second).kickoff()
-    first.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
     rows = _check_saved(db_session, case, result)
     assert result.job.outcome == ("declined" if stop == "declined" else None)
     assert rows["job_attempts"][0]["status"] == "running"
@@ -92,7 +93,7 @@ def test_flow_persists_each_transition_and_stops(db_session, stop):
         assert result.status == "completed" and result.state_version == 4
         assert result.job.steps[1].status == ("skipped" if stop == "skip" else "idle")
     else:
-        second.assert_called_once_with({})
+        second.assert_called_once_with({}, ANY)
         assert result.status == stop and result.state_version == 6
         run = next(r for r in rows["step_runs"] if r["step_key"] == "generate_quote")
         assert run["status"] == ("yielded" if stop == "waiting" else stop)
@@ -126,7 +127,7 @@ def test_fresh_flow_continues_latest_snapshot_with_persisted_output(db_session):
     flow = _flow(db_session, claim, first, second, resolvers={"output": resolver})
     result = flow.kickoff()
     first.assert_not_called()
-    second.assert_called_once_with({"validation_result": {"valid": True}})
+    second.assert_called_once_with({"validation_result": {"valid": True}}, resolver.call_args.args[1].identity)
     key, context = resolver.call_args.args
     assert key == "validation_result" and context.state_data.outputs[key] == output_id
     assert context.state_version == 5 and context.job.steps[1].status == "running"
@@ -152,8 +153,8 @@ def test_business_resume_passes_reserved_response_only_to_waiting_step(db_sessio
     result = _flow(db_session, claim, first, second, resolvers={
         "input_request": answer, "state": state,
     }).kickoff()
-    first.assert_called_once_with({"answer": "yes"})
-    second.assert_called_once_with({"current": "current"})
+    first.assert_called_once_with({"answer": "yes"}, answer.call_args.args[1].identity)
+    second.assert_called_once_with({"current": "current"}, state.call_args.args[1].identity)
     assert answer.call_args.args[1].wait_response_id == response_id
     assert state.call_args.args[1].wait_response_id is None
     rows = _check_saved(db_session, case, result)
@@ -182,13 +183,19 @@ def test_repaired_job_uses_normal_flow(db_session, retry):
     second = Mock(return_value=StepResult(status="completed"))
     result = _flow(db_session, claim, first, second).kickoff()
     assert first.call_count == int(retry)
-    second.assert_called_once_with({})
+    second.assert_called_once_with({}, ANY)
     rows = _check_saved(db_session, case, result)
     assert result.status == "completed" and result.state_version == (8 if retry else 6)
     assert len(rows["job_attempts"]) == 2
     original = next(run for run in rows["step_runs"] if run["id"] == started.step_run_id)
     assert original["status"] == ("failed" if retry else "completed")
     assert (result.job.steps[0].step_run_id == started.step_run_id) == (not retry)
+    if retry:
+        first.assert_called_once_with({}, StepIdentity(
+            ticket_id=case.ticket_id, job_id=case.job_id, job_attempt_id=resumed.attempt_id,
+            step_run_id=result.job.steps[0].step_run_id, step_key=original["step_key"],
+            operation_key=original["operation_key"],
+        ))
     with db_session.begin():
         assert _end(db_session, resumed, result.state_version).status == "completed"
 
@@ -263,7 +270,7 @@ def test_unconfirmed_result_stops_with_running_record(db_session, unclaimed_job,
         claim = _claim(db_session, case)
     health = Mock()
 
-    def handler(inputs):
+    def handler(inputs, identity):
         if problem == "exception":
             raise RuntimeError("sensitive exception details")
         if problem == "lost_heartbeat":
@@ -303,11 +310,16 @@ def test_handlers_observe_committed_progress_without_execution_locks(postgres_en
 
     observations = []
 
-    def observe():
+    def observe(identity):
         with factory() as reader, reader.begin():
             reader.execute(select(Ticket.id).where(Ticket.id == case.ticket_id).with_for_update(nowait=True))
             rows = _read_execution_rows(reader, case.ticket_id)
             attempt, = rows["job_attempts"]
+            current, = (run for run in rows["step_runs"] if run["status"] == "running")
+            assert identity == StepIdentity(
+                ticket_id=case.ticket_id, job_id=case.job_id, job_attempt_id=attempt["id"],
+                step_run_id=current["id"], step_key=current["step_key"], operation_key=current["operation_key"],
+            )
             original_expiry = attempt["started_at"] + timedelta(seconds=90)
             observations.append((
                 rows["states"][-1]["version"],
@@ -317,12 +329,12 @@ def test_handlers_observe_committed_progress_without_execution_locks(postgres_en
                 len(rows["job_outputs"]),
             ))
 
-    def validate(inputs):
-        observe()
+    def validate(inputs, identity):
+        observe(identity)
         return _validation_result()
 
-    def quote(inputs):
-        observe()
+    def quote(inputs, identity):
+        observe(identity)
         return StepResult(status="completed")
 
     registry = HandlerRegistry()

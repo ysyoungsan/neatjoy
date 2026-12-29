@@ -1,4 +1,5 @@
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -8,7 +9,7 @@ import pytest
 from backend_core.schemas.state import StateData
 
 from executors.step_executor import MISSING_INPUT
-from schemas import StepExecutionContext
+from schemas import StepExecutionContext, StepIdentity
 
 from dataclasses import replace
 
@@ -51,8 +52,9 @@ def context():
     return StepExecutionContext(
         state_data=state_data,
         state_version=1,
-        job_id=job_id,
-        job_attempt_id=uuid4(),
+        identity=StepIdentity(
+            state_data.ticket.id, job_id, uuid4(), uuid4(), "validate_request", f"{job_id}:validate_request",
+        ),
         lease_token=uuid4(),
     )
 
@@ -201,7 +203,7 @@ def context_with_job_context(context):
         "job_context_id"
     ] = str(uuid4())
 
-    return StepExecutionContext.model_validate(data)
+    return StepExecutionContext.model_validate_json(json.dumps(data))
 
 
 @pytest.fixture
@@ -457,8 +459,9 @@ def test_context_version_pinning(context_with_job_context):
     new_job_id = str(uuid4())
     new_job_context_id = str(uuid4())
 
-    data["job_id"] = new_job_id
-    data["job_attempt_id"] = str(uuid4())
+    data["identity"]["job_id"] = new_job_id
+    data["identity"]["operation_key"] = f"{new_job_id}:validate_request"
+    data["identity"]["job_attempt_id"] = str(uuid4())
     data["lease_token"] = str(uuid4())
 
     data["state_data"]["jobs"][0].update(
@@ -466,7 +469,7 @@ def test_context_version_pinning(context_with_job_context):
         job_context_id=new_job_context_id,
     )
 
-    new_context = StepExecutionContext.model_validate(data)
+    new_context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     # Previously selected ContextItem version.
     old_item = SimpleNamespace(
@@ -526,12 +529,10 @@ def test_context_version_pinning(context_with_job_context):
     # Simulate resuming the existing Job in a new JobAttempt.
     resume_data = old_context.model_dump(mode="json")
 
-    resume_data["job_attempt_id"] = str(uuid4())
+    resume_data["identity"]["job_attempt_id"] = str(uuid4())
     resume_data["lease_token"] = str(uuid4())
 
-    resumed_context = StepExecutionContext.model_validate(
-        resume_data
-    )
+    resumed_context = StepExecutionContext.model_validate_json(json.dumps(resume_data))
 
     # Resumed Job must still use version 1.
     assert resolver("pricing_rules", resumed_context) == {
@@ -562,7 +563,7 @@ def output_case(context):
         output_id
     )
 
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     output = SimpleNamespace(
         id=output_id,
@@ -717,7 +718,7 @@ def test_output_from_earlier_job(output_case, outcome):
         },
     )
 
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     case.output.job_id = earlier_job_id
 
@@ -928,7 +929,7 @@ def test_resolve_state_input(context, key):
 
     data["state_data"]["outputs"]["quote"] = output_id
 
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     resolver = StateInputResolver()
 
@@ -972,7 +973,7 @@ def test_resolve_current_job_progress(context):
         },
     )
 
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     resolver = StateInputResolver()
 
@@ -990,7 +991,7 @@ def test_state_input_isolation(context):
 
     data["state_data"]["outputs"]["quote"] = str(uuid4())
 
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     original = context.model_dump(mode="json")
 
@@ -1274,7 +1275,7 @@ def test_resolve_lifecycle_fields(
         step_run_id=None if job_status == "idle" else str(uuid4()),
         outcome=job_outcome,
     )
-    snapshot = StepExecutionContext.model_validate(data)
+    snapshot = StepExecutionContext.model_validate_json(json.dumps(data))
     before = snapshot.model_dump(mode="json")
     resolver = StateInputResolver()
 
@@ -1297,7 +1298,7 @@ def test_resolve_approval_decision(output_case, decision):
     job = data["state_data"]["jobs"][0]
     job["status"] = "waiting"
     job["steps"][0].update(status="waiting", step_run_id=str(uuid4()))
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
 
     approval_id = uuid4()
     case.output.type = "reference"
@@ -1327,7 +1328,7 @@ def test_output_from_later_job_is_not_available(output_case):
         "status": "idle",
         "steps": [{"key": "arrange_appointment", "status": "idle"}],
     })
-    context = StepExecutionContext.model_validate(data)
+    context = StepExecutionContext.model_validate_json(json.dumps(data))
     case.output.job_id = later_job_id
 
     with pytest.raises(ValueError, match="current or earlier Job"):

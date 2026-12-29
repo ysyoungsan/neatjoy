@@ -12,7 +12,7 @@ from backend_core.schemas.reconciliation import RECONCILIATION_STEP, RECONCILIAT
 from backend_core.schemas.state import JobProgress
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 from executors.step_executor import StepExecutor
-from schemas import StepExecutionContext
+from schemas import StepExecutionContext, StepIdentity
 from services.reconciliation import ReconciliationService
 
 
@@ -67,10 +67,15 @@ class StepExecutionService:
         context = StepExecutionContext(
             state_data=started.state_data,
             state_version=started.state_version,
-            job_id=claim.job_id,
-            job_attempt_id=claim.job_attempt_id,
+            identity=StepIdentity(
+                ticket_id=started.state_data.ticket.id,
+                job_id=claim.job_id,
+                job_attempt_id=claim.job_attempt_id,
+                step_run_id=started.step_run_id,
+                step_key=step.key,
+                operation_key=started.operation_key,
+            ),
             lease_token=claim.lease_token,
-            operation_key=started.operation_key,
             wait_response_id=claim.wait_response_id if state_version == claim.state_version else None,
         )
         self._assert_healthy()

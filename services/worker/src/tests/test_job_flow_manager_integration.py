@@ -2,7 +2,7 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 from uuid import UUID, uuid4
 
 import pytest
@@ -82,8 +82,8 @@ def test_competing_managers_dispatch_only_once(factory):
         candidates = [pool.submit(compete) for _ in range(2)]
         assert sorted(f.result() for f in candidates) == ["completed", "stale"]
 
-    first.assert_called_once_with({})
-    second.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
+    second.assert_called_once_with({}, ANY)
     rows = _rows(factory, case)
     assert len(rows["job_attempts"]) == 1 and len(rows["step_runs"]) == 2
 
@@ -112,7 +112,7 @@ def test_definitive_stopping_point_is_released(factory, stop):
 
     with pytest.raises(ValueError, match="State version mismatch"):
         _run(manager, case)
-    first.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
     second.assert_not_called()
     assert _rows(factory, case) == rows
 
@@ -149,8 +149,8 @@ def test_yield_and_resume_with_the_reserved_response(factory):
     result = manager.run_job(**candidate)
     assert result.status == "completed" and result.state_version == 9
     assert _candidate(manager, case) is None
-    assert first.call_args_list == [call({}), call({"answer": "Yes"})]
-    second.assert_called_once_with({})
+    assert first.call_args_list == [call({}, ANY), call({"answer": "Yes"}, ANY)]
+    second.assert_called_once_with({}, ANY)
     rows = _rows(factory, case)
     old, new = sorted(rows["job_attempts"], key=lambda a: a["attempt_no"])
     assert old == previous and new["status"] == "completed"
@@ -187,7 +187,7 @@ def test_claim_after_repair_uses_registered_retry_capability(factory, retry):
     result = manager.run_job(**candidate)
     assert result.status == "completed" and result.state_version == (8 if retry else 6)
     assert first.call_count == int(retry)
-    second.assert_called_once_with({})
+    second.assert_called_once_with({}, ANY)
     rows = _rows(factory, case)
     old, new = sorted(rows["job_attempts"], key=lambda a: a["attempt_no"])
     assert old["id"] == case.attempt_id and old["recovery_json"] is not None
@@ -202,7 +202,7 @@ def test_interruption_leaves_unconfirmed_work_for_recovery(factory, problem):
     with factory() as session, session.begin():
         case = _custom_case(session)
 
-    def interrupt(inputs):
+    def interrupt(inputs, identity):
         if problem == "exception":
             raise RuntimeError("sensitive handler details")
         with factory() as session, session.begin():

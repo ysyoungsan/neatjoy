@@ -11,7 +11,7 @@ Each sweep has two passes. Both follow all discovery pages, including empty page
 
 A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
 
-Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `HANDLERS` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
+Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `handler_registrations(session_factory)` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
 
 The production list is currently empty. The Worker warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
@@ -21,6 +21,14 @@ The [Worker configuration](src/config.py) accepts two positive integers for poll
 | --- | ---: | --- |
 | `WORKER_POLL_INTERVAL_SECONDS` | 30 | Seconds to wait after each sweep or discovery error |
 | `WORKER_POLL_BATCH_SIZE` | 50 | Maximum Tickets inspected per page |
+
+## Business handlers
+
+After the StepRun start commits, the [executor](src/executors/step_executor.py) calls `handler(inputs, identity)` and expects a `StepResult`. The frozen [StepIdentity](src/schemas.py) carries `ticket_id`, `job_id`, `job_attempt_id`, `step_run_id`, `step_key` and `operation_key`. The Worker keeps the execution lease private.
+
+Use the StepRun ID to link an Approval or InputRequest to the run that created it. Retries and resumptions get fresh Attempt and StepRun IDs while keeping the same operation key. Business services must enforce idempotency for the underlying operation.
+
+Bind shared services with `functools.partial` during registration. Give database services the session factory so each operation can open a short transaction and close it before waiting for external calls.
 
 ## Step inputs
 
@@ -51,15 +59,20 @@ The [setup script](../../infra/local/reconciliation.sql) adds a versioned `recon
 The normal pass can initialise the investigation Ticket (T2) in the same sweep. The [investigation Step](src/services/reconciliation.py) uses the interrupted Step's pinned handler key. Keep `reconcile_step` reserved for the Worker. For operations that support investigation, register a read-only probe and a separate verifier together. Here is an illustrative entry in [registration.py](src/handlers/registration.py).
 
 ```python
-HANDLERS = (
-    HandlerRegistration(
-        key="charge_customer",
-        handler=charge_customer,
-        reconciliation_handler=lookup_charge,
-        verify_evidence=verify_charge,
-        retry_safe=False,  # Verify replay safety before enabling automatic retries.
-    ),
-)
+from functools import partial
+
+
+def handler_registrations(session_factory):
+    payments = PaymentService(session_factory)
+    return (
+        HandlerRegistration(
+            key="charge_customer",
+            handler=partial(charge_customer, payments=payments),
+            reconciliation_handler=lookup_charge,
+            verify_evidence=verify_charge,
+            retry_safe=False,
+        ),
+    )
 ```
 
 - `lookup_charge(inputs)` receives the [request IDs](../../packages/backend_core/schemas/reconciliation.py), original `request_json`, stable `operation_key`, `reconciliation_ticket_id` and `reconciliation_step_run_id`. It returns a `ReconciliationResult`. Record when the evidence was observed during this probe.

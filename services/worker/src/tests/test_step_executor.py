@@ -1,3 +1,4 @@
+from dataclasses import FrozenInstanceError, replace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -16,7 +17,7 @@ from executors.step_executor import (
     StepExecutor,
 )
 from handlers.registry import HandlerRegistry
-from schemas import StepExecutionContext
+from schemas import StepExecutionContext, StepIdentity
 
 
 # Fixtures
@@ -39,6 +40,7 @@ def step():
 @pytest.fixture
 def context(step):
     job_id = uuid4()
+    run_id = uuid4()
 
     state_data = StateData.model_validate({
         "ticket": {
@@ -54,7 +56,8 @@ def context(step):
                 "steps": [
                     {
                         "key": step.key,
-                        "status": "idle",
+                        "status": "running",
+                        "step_run_id": str(run_id),
                     }
                 ],
             }
@@ -65,8 +68,9 @@ def context(step):
     return StepExecutionContext(
         state_data=state_data,
         state_version=1,
-        job_id=job_id,
-        job_attempt_id=uuid4(),
+        identity=StepIdentity(
+            state_data.ticket.id, job_id, uuid4(), run_id, step.key, f"{job_id}:{step.key}",
+        ),
         lease_token=uuid4(),
     )
 
@@ -217,9 +221,22 @@ def test_execute_handler(
         context,
     )
 
-    handler.assert_called_once_with(
-        provisioner.return_value
-    )
+    handler.assert_called_once_with(provisioner.return_value, context.identity)
+    identity = handler.call_args.args[1]
+    assert not hasattr(identity, "lease_token") and not hasattr(identity, "state_data")
+    with pytest.raises(FrozenInstanceError):
+        identity.step_key = "other"
+
+
+@pytest.mark.parametrize("change", [{"step_key": "other"}, {"step_run_id": uuid4()}])
+def test_rejects_mismatched_identity_before_resolving_inputs(step, context, registry, executor, provisioner, change):
+    handler = Mock()
+    registry.register(step.handler, handler)
+    context.identity = replace(context.identity, **change)
+    with pytest.raises(ValueError, match="running Step"):
+        executor.execute(step, context)
+    provisioner.assert_not_called()
+    handler.assert_not_called()
 
 
 # Test 2: Unknown handler
@@ -385,7 +402,7 @@ def test_provision_multiple_inputs(
         "booking_request": {"bathrooms": 2},
         "pricing_rules": {"price_per_bathroom": 75},
         "condition_assessment": {"condition": "regular"},
-    })
+    }, context.identity)
 
 
 # Test 7: Required and optional missing inputs
@@ -427,7 +444,7 @@ def test_missing_input(
     else:
         executor.execute(step, context)
 
-        handler.assert_called_once_with({})
+        handler.assert_called_once_with({}, context.identity)
 
 
 # Test 8: Unregistered input resolver
@@ -516,7 +533,7 @@ def test_no_declared_inputs(
 
     executor.execute(step, context)
 
-    handler.assert_called_once_with({})
+    handler.assert_called_once_with({}, context.identity)
 
 
 # Test 11: Valid conditional outcomes
@@ -1003,13 +1020,11 @@ def approval_step():
 
 @pytest.fixture
 def approval_context(context, approval_step):
-    data = context.model_dump(mode="json")
-    data["state_data"]["jobs"][0]["steps"][0].update(
-        key=approval_step.key,
-        status="running",
-        step_run_id=str(uuid4()),
+    context.job.steps[0].key = approval_step.key
+    context.identity = replace(
+        context.identity, step_key=approval_step.key, operation_key=f"{context.job_id}:{approval_step.key}",
     )
-    return StepExecutionContext.model_validate(data)
+    return context
 
 
 @pytest.mark.parametrize("outcome", ["approved", "declined"])
@@ -1025,7 +1040,7 @@ def test_approval_business_outcome(approval_step, registry, executor, approval_c
     assert result.status == "completed"
     assert result.outcome == outcome
     assert result.outputs == {"approval": approval}
-    handler.assert_called_once_with({})
+    handler.assert_called_once_with({}, approval_context.identity)
 
 
 def test_declined_approval_requires_declared_outputs(approval_step, registry, executor, approval_context):
@@ -1068,7 +1083,7 @@ def test_pinned_approval_outcome_compatibility(
     else:
         with pytest.raises(ValueError, match="missing or unknown outcome"):
             executor.execute(pinned_step, approval_context)
-    handler.assert_called_once_with({})
+    handler.assert_called_once_with({}, approval_context.identity)
 
 
 # Test 27: Invalid lifecycle values cannot bypass StepResult validation.

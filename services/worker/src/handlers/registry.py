@@ -6,10 +6,11 @@ from pydantic import TypeAdapter
 
 from backend_core.schemas.reconciliation import ReconciliationResult
 from backend_core.schemas.workflow import Key, StepResult
+from schemas import StepIdentity
 
 
 StepHandler = Callable[
-    [dict[str, Any]],
+    [dict[str, Any], StepIdentity],
     StepResult,
 ]
 

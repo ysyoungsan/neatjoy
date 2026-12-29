@@ -1,6 +1,9 @@
 """Business handlers enabled for this Worker deployment."""
 
+from collections.abc import Callable
 from typing import NotRequired, TypedDict
+
+from sqlalchemy.orm import Session
 
 from backend_core.schemas.reconciliation import RECONCILIATION_STEP
 from handlers.registry import EvidenceVerifier, HandlerRegistry, ReconciliationHandler, StepHandler
@@ -14,14 +17,15 @@ class HandlerRegistration(TypedDict):
     verify_evidence: NotRequired[EvidenceVerifier]
 
 
-# Add one entry per implemented Workflow handler key. Keep incompatible versions under distinct keys.
-HANDLERS: tuple[HandlerRegistration, ...] = ()
+def handler_registrations(session_factory: Callable[[], Session]) -> tuple[HandlerRegistration, ...]:
+    """Bind each operation's services here once per Worker, without opening a Session."""
+    return ()
 
 
-def build_handler_registry() -> HandlerRegistry:
+def build_handler_registry(session_factory: Callable[[], Session]) -> HandlerRegistry:
     """Build a fresh registry at startup without invoking any handler."""
     registry = HandlerRegistry()
-    for entry in HANDLERS:
+    for entry in handler_registrations(session_factory):
         if entry["key"] == RECONCILIATION_STEP:
             raise ValueError("reconcile_step is reserved for internal investigations")
         if (entry.get("reconciliation_handler") is None) != (entry.get("verify_evidence") is None):

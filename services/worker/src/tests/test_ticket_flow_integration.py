@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 from uuid import UUID
 
 import pytest
@@ -72,7 +72,7 @@ def test_terminal_job_never_starts_successor_or_writes_closure(factory, ticket, 
     assert state["version"] == result.state_version
     assert state["data"]["ticket"]["status"] == "in_progress"
     assert state["data"]["jobs"][1]["status"] == "idle"
-    first.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
     second.assert_not_called()
 
 
@@ -97,8 +97,8 @@ def test_fresh_flow_resumes_only_after_exact_input_response(factory):
         ))
     result = TicketFlow(case.ticket_id, manager).kickoff()
     assert result.disposition == "finalise" and result.closure_reason == "completed"
-    assert first.call_args_list == [call({}), call({"answer": "Yes"})]
-    second.assert_called_once_with({})
+    assert first.call_args_list == [call({}, ANY), call({"answer": "Yes"}, ANY)]
+    second.assert_called_once_with({}, ANY)
 
 
 def test_repair_resumes_interrupted_job_then_runs_successor(factory, ticket):
@@ -113,7 +113,7 @@ def test_repair_resumes_interrupted_job_then_runs_successor(factory, ticket):
         _repair(session, ticket)
     result = TicketFlow(ticket.ticket_id, manager).kickoff()
     assert result.closure_reason == "completed"
-    first.assert_called_once_with({})  # Only the successor needs the first Step.
+    first.assert_called_once_with({}, ANY)  # Only the successor needs the first Step.
     assert second.call_count == 2
     attempts = _rows(factory, ticket)["job_attempts"]
     assert len(attempts) == 3 and sum(a["status"] == "completed" for a in attempts) == 2
@@ -122,7 +122,7 @@ def test_repair_resumes_interrupted_job_then_runs_successor(factory, ticket):
 def test_stop_drains_claimed_job_and_restart_continues_next_job(factory, ticket):
     stop = Event()
 
-    def request_stop(inputs):
+    def request_stop(inputs, identity):
         stop.set()
         return _validation_result()
 
@@ -152,8 +152,8 @@ def test_block_between_jobs_prevents_immediate_successor(factory, ticket):
     assert TicketFlow(ticket.ticket_id, manager).kickoff().disposition == "no_work"
     attempt, = _rows(factory, ticket)["job_attempts"]
     assert attempt["job_id"] == ticket.job_id and attempt["status"] == "completed"
-    first.assert_called_once_with({})
-    second.assert_called_once_with({})
+    first.assert_called_once_with({}, ANY)
+    second.assert_called_once_with({}, ANY)
 
 
 def test_competing_flows_dispatch_each_job_once(factory, ticket):

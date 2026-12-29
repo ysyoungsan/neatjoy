@@ -74,6 +74,12 @@ class StepExecutor:
 
         if not isinstance(context, StepExecutionContext):
             raise TypeError("Normal execution requires StepExecutionContext")
+        identity = context.identity
+        if identity.step_key != step.key or not any(
+            saved.key == step.key and saved.status == "running" and saved.step_run_id == identity.step_run_id
+            for saved in context.job.steps
+        ):
+            raise ValueError("Step identity does not match the running Step")
 
         handler = self._handler_registry.resolve(
             step.handler
@@ -84,7 +90,7 @@ class StepExecutor:
             context,
         )
 
-        result = handler(inputs)
+        result = handler(inputs, identity)
 
         if not isinstance(result, StepResult):
             raise TypeError(
