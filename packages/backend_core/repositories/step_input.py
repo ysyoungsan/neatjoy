@@ -53,22 +53,29 @@ def reserved_response(
     definition = next((s for s in workflow.steps if s.key == step.key), None)
     if definition is None or definition.type != source:
         raise ValueError("Response source does not match the resumed Step")
-    model = Approval if source == "approval" else InputRequest
-    response = session.scalar(
-        select(model).join(StepRun).join(JobAttempt).join(Job).where(
-            model.id == response_id, StepRun.status == "yielded", StepRun.step_key == step.key,
-            Job.id == job.id, Job.ticket_id == ticket_id,
-        )
+    run = select(StepRun.id).join(JobAttempt).join(Job).where(
+        StepRun.status == "yielded", StepRun.step_key == step.key,
+        Job.id == job.id, Job.ticket_id == ticket_id,
     )
-    if response is None:
+    if source == "approval":
+        # Follow the actual wait publication, even if an earlier run created the request.
+        run = run.join_from(StepRun, JobOutput).where(
+            JobOutput.id.in_(state.outputs.values()), JobOutput.type == "reference",
+            JobOutput.value_json == {"entity": "Approval", "id": str(response_id)},
+        )
+    else:
+        run = run.join_from(StepRun, InputRequest).where(InputRequest.id == response_id)
+    run_id = session.scalar(run)
+    if run_id is None:
         raise ValueError("Reserved response does not belong to the resumed Step")
-    run_id = response.requested_by_step_run_id if isinstance(response, Approval) else response.step_run_id
+    # Keep the same instance that wait_responses refreshes during verification.
+    response = session.get(Approval if source == "approval" else InputRequest, response_id)
     outputs = list(session.scalars(
         select(JobOutput).join(Job).where(
             Job.ticket_id == ticket_id, JobOutput.id.in_(state.outputs.values()), JobOutput.type == "reference",
         )
     )) if state.outputs else []
     wait = PendingWait(definition, run_id, outputs)
-    if wait_responses(session, {ticket_id: wait}).get(ticket_id) != response_id:
+    if response is None or wait_responses(session, {ticket_id: wait}).get(ticket_id) != response_id:
         raise ValueError("Reserved response is no longer valid")
     return response

@@ -1,0 +1,235 @@
+"""Quote approval waits, decisions and interrupted requests on disposable PostgreSQL."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from functools import partial
+from threading import Barrier
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from backend_core.db.models import Approval, Customer, Quote
+from backend_core.schemas.workflow import StepResult
+from flows.job_flow import JobFlow
+from handlers.registration import build_handler_registry
+from services.input_registration import build_input_resolvers
+from services.job_recovery import JobRecoveryService
+
+from .test_booking_request import booking_request
+from .test_booking_rules import _booking_case
+from .test_generate_quote import _execution
+from .test_input_registration import _context, readers
+from .test_job_attempt_integration import _end, _expire_lease, _snapshot
+from .test_job_resumption import _discover, _finish, _next, _quote, _resume, _start
+from .test_step_retry_recovery import _recover
+
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
+    reason="Booking policy tests require disposable PostgreSQL",
+)
+
+
+def _start_approval(session, sessions, request):
+    with session.begin():
+        case, claim = _booking_case(session, request, approval=True)
+    execution = _execution(sessions, claim)
+    valid = execution.execute(case.workflow.steps[0], claim.state_version)
+    draft = execution.execute(case.workflow.steps[1], valid.state_version)
+    with session.begin():
+        started = _start(session, case, draft.state_version, 2)
+    context = _context(case, started)
+    resolve = build_input_resolvers(sessions)
+    inputs = {"quote": resolve["output"]("quote", context), "customer": resolve["database"]("customer", context)}
+    return case, started, context.identity, inputs
+
+
+@pytest.fixture
+def started_approval(db_session, readers, booking_request):
+    return _start_approval(db_session, readers, booking_request)
+
+
+def _decide(session, case, decision):
+    # Simulate Flask committing the authorised customer's response.
+    with session.begin():
+        row = session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
+        row.decided_at = session.scalar(select(func.clock_timestamp()))
+        row.decision = decision
+        return row.id
+
+
+def _resume_decision(session, readers, case, version, approval_id, decision):
+    supports_retry = build_handler_registry(readers).supports_retry
+    found = _discover(session, case, supports_retry=supports_retry)
+    assert found["wait_response_id"] == approval_id
+    resumed = _next(case)
+    with session.begin():
+        claim = _resume(session, resumed, case.attempt_id, version, approval_id, supports_retry=supports_retry)
+    result = JobFlow(execution=_execution(readers, claim)).kickoff()
+    assert result.status == "completed" and result.job.steps[2].outcome == decision
+    assert result.job.outcome == ("declined" if decision == "declined" else None)
+    with session.begin():
+        _end(session, resumed, result.state_version)
+        quote = session.scalars(select(Quote).where(Quote.ticket_id == case.ticket_id)).one()
+        assert quote.status == ("accepted" if decision == "approved" else "declined")
+    saved = _snapshot(session, case)
+    assert len(saved["job_outputs"]) == 2
+    assert saved["states"][-1]["data"]["outputs"]["approval"] == str(claim.state_data.outputs["approval"])
+    assert _discover(session, case) is None
+
+
+@pytest.mark.parametrize("decision", ["approved", "declined"])
+def test_booking_waits_then_resumes_once_with_the_selected_approval(db_session, readers, booking_request, decision):
+    with db_session.begin():
+        case, claim = _booking_case(db_session, booking_request, approval=True)
+    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
+    assert waiting.status == "waiting"
+    with db_session.begin():
+        _end(db_session, case, waiting.state_version)
+        quote = db_session.scalars(select(Quote).where(Quote.ticket_id == case.ticket_id)).one()
+        row = db_session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
+        assert quote.status == "offered"
+        assert (row.target_type, row.target_id, row.decision_maker) == ("Quote", quote.id, "customer")
+        assert row.requested_by_step_run_id == waiting.job.steps[2].step_run_id
+        assert row.decision == "pending" and row.decided_at is None and row.expires_at is None
+    assert _discover(db_session, case) is None
+    approval_id = _decide(db_session, case, decision)
+    _resume_decision(db_session, readers, case, waiting.state_version, approval_id, decision)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_decision_before_wait_commit_survives_retry(db_session, readers, started_approval, interrupted):
+    case, started, identity, inputs = started_approval
+    registry = build_handler_registry(readers)
+    handler = registry.resolve("request_quote_approval")
+    first = handler(inputs, identity)
+    assert first.status == "waiting" and registry.supports_retry("request_quote_approval")
+    assert handler(inputs, identity) == first
+    approval_id = _decide(db_session, case, "approved")
+    assert first.outputs == {"approval": {"entity": "Approval", "id": str(approval_id)}}
+    if interrupted:
+        with db_session.begin():
+            _expire_lease(db_session, case)
+        recovery = JobRecoveryService(
+            db_session, JobFlow().determine_eligible_step, supports_retry=registry.supports_retry,
+        )
+        _recover(db_session, recovery, case, started)
+        previous = case.attempt_id
+        case = _next(case)
+        with db_session.begin():
+            claim = _resume(db_session, case, previous, started.state_version + 1, supports_retry=registry.supports_retry)
+        waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
+        assert waiting.status == "waiting"
+    else:
+        with db_session.begin():
+            waiting = _finish(db_session, case, started, first)
+    with db_session.begin():
+        _end(db_session, case, waiting.state_version)
+        row = db_session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
+        assert row.id == approval_id and row.requested_by_step_run_id == started.step_run_id
+    _resume_decision(db_session, readers, case, waiting.state_version, approval_id, "approved")
+
+
+def test_crash_after_accepting_quote_reuses_the_same_decision(db_session, readers, booking_request):
+    with db_session.begin():
+        case, claim = _booking_case(db_session, booking_request, approval=True)
+    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
+    with db_session.begin():
+        _end(db_session, case, waiting.state_version)
+    approval_id = _decide(db_session, case, "approved")
+    resumed = _next(case)
+    with db_session.begin():
+        claim = _resume(db_session, resumed, case.attempt_id, waiting.state_version, approval_id)
+        started = _start(db_session, resumed, claim.state_version, 2)
+    context = _context(resumed, started, approval_id)
+    resolve = build_input_resolvers(readers)
+    inputs = {i.key: resolve[i.source](i.key, context) for i in case.workflow.steps[2].inputs}
+    registry = build_handler_registry(readers)
+    result = registry.resolve("request_quote_approval")(inputs, context.identity)
+    assert result.outcome == "approved"
+    with db_session.begin():
+        assert db_session.get(Quote, inputs["quote"].id).status == "accepted"
+        _expire_lease(db_session, resumed)
+    recovery = JobRecoveryService(
+        db_session, JobFlow().determine_eligible_step, supports_retry=registry.supports_retry,
+    )
+    _recover(db_session, recovery, resumed, started)
+    _resume_decision(db_session, readers, resumed, started.state_version + 1, approval_id, "approved")
+
+
+@pytest.mark.parametrize("problem", ["owner", "late", "new_revision"])
+def test_stale_or_unrelated_decision_cannot_accept_the_quote(db_session, readers, booking_request, problem):
+    with db_session.begin():
+        case, claim = _booking_case(db_session, booking_request, approval=True)
+    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
+    with db_session.begin():
+        _end(db_session, case, waiting.state_version)
+    approval_id = _decide(db_session, case, "approved")
+    with db_session.begin():
+        request = db_session.get(Approval, approval_id)
+        quote_id = request.target_id
+        if problem == "owner":
+            request.decision_maker = "owner"
+        elif problem == "late":
+            request.expires_at = request.decided_at
+        else:
+            claim = _resume(db_session, _next(case), case.attempt_id, waiting.state_version, approval_id)
+            _quote(db_session, case, revision=2)
+    if problem == "new_revision":
+        # The Quote changed between reserving the decision and running the handler.
+        assert JobFlow(execution=_execution(readers, claim)).kickoff().status == "failed"
+    else:
+        assert _discover(db_session, case) is None
+    with db_session.begin():
+        assert db_session.get(Quote, quote_id).status == "offered"
+
+
+@pytest.mark.parametrize("problem", ["customer", "quote", "operation", "lease", "expired", "revision", "approval"])
+def test_invalid_request_never_offers_a_draft(db_session, readers, started_approval, problem):
+    case, _, identity, inputs = started_approval
+    quote_id = inputs["quote"].id
+    with db_session.begin():
+        if problem == "customer":
+            inputs["customer"] = Customer(id=uuid4())
+        elif problem == "quote":
+            inputs["quote"] = Quote(id=uuid4())
+        elif problem == "operation":
+            identity = replace(identity, operation_key="another-step")
+        elif problem == "lease":
+            _expire_lease(db_session, case)
+        elif problem == "expired":
+            now = db_session.scalar(select(func.clock_timestamp()))
+            db_session.get(Quote, quote_id).expires_at = now - timedelta(seconds=1)
+        elif problem == "revision":
+            _quote(db_session, case, revision=2)
+        else:
+            inputs["approval"] = Approval(id=uuid4())
+    handler = build_handler_registry(readers).resolve("request_quote_approval")
+    assert handler(inputs, identity) == StepResult(status="failed")
+    with db_session.begin():
+        assert db_session.get(Quote, quote_id).status == "draft"
+        assert db_session.scalar(select(Approval).where(Approval.ticket_id == case.ticket_id)) is None
+
+
+def test_concurrent_requests_issue_one_approval(fresh_postgres_engine, booking_request):
+    sessions = partial(Session, fresh_postgres_engine)
+    with sessions() as session:
+        case, _, identity, inputs = _start_approval(session, sessions, booking_request)
+    handler = build_handler_registry(sessions).resolve("request_quote_approval")
+    ready = Barrier(2, timeout=10)
+
+    def request():
+        ready.wait()
+        return handler(inputs, identity)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(request) for _ in range(2)]
+        first, second = [call.result() for call in calls]
+    assert first == second and first.status == "waiting"
+    with sessions() as session:
+        row = session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
+        assert row.id == UUID(first.outputs["approval"]["id"])

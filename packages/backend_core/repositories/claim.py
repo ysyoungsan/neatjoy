@@ -18,6 +18,7 @@ from backend_core.db.models.payment import Payment
 from backend_core.db.models.quote import Quote
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
+from backend_core.schemas.booking import QUOTE_APPROVAL_HANDLER
 from backend_core.schemas.reconciliation import RECONCILIATION_OUTPUT, RECONCILIATION_STEP, InvestigationRecord
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import JobProgress, StateData
@@ -413,6 +414,21 @@ class PendingWait:
                 return record_id if row.value_json["id"] == str(record_id) else None
         return None
 
+    def matches_approval(self, approval: Approval, requester: StepRun, job_id: UUID) -> bool:
+        """A retry may have published a request committed by its interrupted predecessor."""
+        if self.step.handler == QUOTE_APPROVAL_HANDLER and approval.decision_maker != "customer":
+            return False
+        for output in self.outputs:
+            if (output.job_id == job_id and output.produced_by_step_run_id == self.run_id
+                    and any(d.key == output.key and d.entity == "Approval" for d in self.step.outputs)
+                    and self.reference(output.key, "Approval") == approval.id):
+                return requester.id == self.run_id or (
+                    self.step.handler == QUOTE_APPROVAL_HANDLER and requester.status == "failed"
+                    and requester.step_key == self.step.key
+                    and requester.operation_key == f"{job_id}:{self.step.key}"
+                )
+        return False
+
 
 def wait_responses(
     session: Session, waits: dict[UUID, PendingWait], *, lock_response_id: UUID | None = None,
@@ -467,9 +483,11 @@ def wait_responses(
             select(latest.id).where(latest.ticket_id == Approval.ticket_id)
             .order_by(latest.revision.desc()).limit(1).correlate(Approval).scalar_subquery()
         )
-        query = select(Approval, Quote).join(Quote, Quote.id == current_quote).where(
-            Approval.ticket_id.in_(approvals),
-            Approval.requested_by_step_run_id.in_([w.run_id for w in approvals.values()]),
+        query = (
+            select(Approval, Quote, StepRun, JobAttempt.job_id)
+            .join_from(Approval, StepRun).join_from(StepRun, JobAttempt)
+            .join_from(Approval, Quote, Quote.id == current_quote)
+            .where(Approval.ticket_id.in_(approvals), Approval.target_type == "Quote", Approval.target_id == Quote.id)
         )
         if lock_response_id is not None:
             query = query.where(Approval.id == lock_response_id)
@@ -479,11 +497,9 @@ def wait_responses(
             approval = row.Approval
             quote = row.Quote
             wait = approvals[approval.ticket_id]
-            if (approval.requested_by_step_run_id == wait.run_id
-                    and approval.decision in ("approved", "declined") and approval.target_type == "Quote"
-                    and approval.target_id == quote.id == wait.reference("quote", "Quote")
-                    and any(wait.reference(d.key, "Approval") == approval.id
-                            for d in wait.step.outputs if d.entity == "Approval")
+            if (wait.matches_approval(approval, row.StepRun, row.job_id)
+                    and approval.decision in ("approved", "declined")
+                    and quote.id == wait.reference("quote", "Quote")
                     and quote.status in ("offered", "accepted" if approval.decision == "approved" else "declined")
                     and approval.decided_at <= now
                     and all(expiry is None or approval.decided_at < expiry

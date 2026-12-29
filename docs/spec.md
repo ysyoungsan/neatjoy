@@ -398,13 +398,13 @@ A StepRun can produce zero, one or many JobOutputs. Output types are `value` (st
     {"key": "approval", "source": "output", "required": false}
   ],
   "outputs": [{"key": "approval", "type": "reference", "entity": "Approval", "required": true}],
-  "transitions": {"approved": "$next", "rejected": "$declined"}
+  "transitions": {"approved": "$next", "declined": "$declined"}
 }
 ```
 
 `$next` means proceed to the next Step or successful Job completion at the end. `$declined` means stop the Job without business success and do not activate the next Job. `$` is our reserved instruction prefix, not JSON or CrewAI syntax. Named Step targets are reserved for supported and validated conditional routes; backward loops, optional skipping and parallelism are deferred for this MVP. Do not interpret an unknown outcome or target as success. Exact unsuccessful Ticket statuses and alternative business paths need definition.
 
-Execution `status` is different from routing `outcome`. A Step can successfully process a rejection (`status: completed`, `outcome: rejected`) while the Job's requested business outcome is not achieved. Save State and StepRun outcome together; derive approval outcomes from the real Approval record, not AI guesses.
+Execution `status` is different from routing `outcome`. When a customer declines a Quote, the Step completes with `status: completed` and `outcome: declined`. Save State and StepRun outcome together. The [approval handler](../services/worker/README.md#customer-quote-approval) uses the decision recorded on the Approval for that Quote revision.
 
 ### 7.5 Consolidated illustrative Workflow definitions
 
@@ -426,7 +426,7 @@ The older WF1 example below predates the [three validation outcomes](../services
     {"key":"send_quote","name":"Send quote","type":"function","handler":"send_quote",
      "inputs":[{"key":"quote","source":"output","required":true},{"key":"customer","source":"database","required":true}],"outputs":[]},
     {"key":"customer_approval","name":"Customer approval","type":"approval","handler":"request_quote_approval",
-     "inputs":[{"key":"quote","source":"output","required":true},{"key":"customer","source":"database","required":true},{"key":"approval","source":"output","required":false}],"outputs":[{"key":"approval","type":"reference","entity":"Approval","required":true}],"transitions":{"approved":"$next","rejected":"$declined"}}
+     "inputs":[{"key":"quote","source":"output","required":true},{"key":"customer","source":"database","required":true},{"key":"approval","source":"output","required":false}],"outputs":[{"key":"approval","type":"reference","entity":"Approval","required":true}],"transitions":{"approved":"$next","declined":"$declined"}}
   ]
 }
 ```
@@ -617,7 +617,7 @@ If ownership is lost or execution raises, the manager stops renewal and propagat
 
 **Current polling implementation.** Each [Worker](../services/worker/src/worker.py) sweep runs [recovery discovery](#recovery-discovery) first, then calls `TicketFlowManager.discover_tickets` from the beginning. Both passes follow their own cursors through every page, including empty pages. Only normal Ticket discovery sends a Ticket to `run_ticket`. A single sweep can repair a Job, resume it, run successive eligible Jobs and commit closure. A stale claim returns `no_work`. Shutdown lets the active recovery transaction or Job finish and prevents new work.
 
-The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The registry includes `validate_request` and [generate_quote](../services/worker/README.md#draft-quote-generation). Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
+The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The registry includes `validate_request`, [generate_quote](../services/worker/README.md#draft-quote-generation) and [request_quote_approval](../services/worker/README.md#customer-quote-approval). Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
 
 ### 9.2 Consistency and recovery requirements
 
@@ -779,7 +779,7 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | First booking | One Ticket has ordered Jobs and immutable State versions. Verify the accepted quote, confirmed appointment and payment outcome. |
 | Approval wait/resume | An unanswered AP1 leaves J1 waiting. An authorised decision recorded before or after the wait commit allows one resume using OUT3 and AP1, including after restart. No second approval is sent. |
 | Stale response | A decision for an earlier quote revision or a response to a different InputRequest cannot resume the selected Step. |
-| Rejection | Step records outcome `rejected`; no appointment Job starts. |
+| Customer declines | The Step records `declined` and the appointment Job stays idle. |
 | Payment wait/resume | Verified payment wakes existing Job; no repeated charge; expired hold handled without false confirmation. |
 | Failed/unknown outcome | Later Job is blocked; unknown transition fails safely; owner can see the error. |
 | Worker interruption | An expired lease blocks a new claim until recovery resolves ownership. Preserve saved stopping results and verify uncertain effects before retrying. |

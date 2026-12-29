@@ -69,7 +69,7 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
         ServiceRules.model_validate(data | {"review_only_services": [REGULAR]})
 
 
-def _booking_case(session, request, postcode="2000"):
+def _booking_case(session, request, postcode="2000", *, approval=False):
     case = _new_claim_case()
     case.workflow.schema_version = 3
     validation, quote = case.workflow.steps
@@ -86,7 +86,21 @@ def _booking_case(session, request, postcode="2000"):
     ]
     quote.outputs = [StepOutput(key="quote", type="reference", entity="Quote")]
     quote.recovery = RecoveryConfig(policy="retry", max_retries=1)
-    quote.next = "$completed"
+    if approval:
+        case.workflow.steps.append(StepDefinition(
+            key="customer_approval", type="approval", handler="request_quote_approval",
+            inputs=[
+                StepInput(source="output", key="quote"),
+                StepInput(source="database", key="customer"),
+                StepInput(source="output", key="approval", required=False),
+            ],
+            outputs=[StepOutput(key="approval", type="reference", entity="Approval")],
+            transitions={"approved": "$completed", "declined": "$declined"},
+            recovery=RecoveryConfig(policy="retry", max_retries=1),
+        ))
+        case.initial_state.jobs[0].steps.append(StepProgress(key="customer_approval", status="idle"))
+    else:
+        quote.next = "$completed"
     case.workflow.steps.append(StepDefinition(key="owner_review", type="approval", handler="owner_review"))
     case.initial_state.jobs[0].steps.append(StepProgress(key="owner_review", status="idle"))
 

@@ -13,7 +13,7 @@ A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invoke
 
 Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `handler_registrations(session_factory)` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
 
-The default registry includes the retry-safe [booking handlers](src/handlers/booking.py) `validate_request` and `generate_quote`. A Worker with an empty registry warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
+The default registry includes the retry-safe [booking handlers](src/handlers/booking.py) `validate_request`, `generate_quote` and `request_quote_approval`. A Worker with an empty registry warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
 The [Worker configuration](src/config.py) accepts two positive integers for polling.
 
@@ -46,7 +46,15 @@ The Workflow must route all three outcomes. Only `valid` should proceed directly
 
 `generate_quote` requires `ticket.booking_request` and `context.pricing_rules`. Declare `quote` as a required reference output with entity `Quote`. The [Quote service](../../packages/backend_core/services/quote_service.py) requires a saved `valid` outcome for `validate_request` in the same Job. It checks the live StepRun, Ticket request and pinned price list before writing. Only an exact service and bathroom-count match supplies a price. The draft includes a duration only when the rate provides one.
 
-Revision 1 stays in `draft` with empty terms and no expiry. The Ticket ID and stable operation key determine its ID. If the Worker stops after the draft commits, a retry can reuse the identical draft and publish its reference. A conflicting draft, an issued offer or a later revision stops generation. The Workflow's recovery policy still controls whether the Worker may retry.
+Revision 1 starts in `draft` with empty terms and no expiry. The Ticket ID and stable operation key determine its ID. If the Worker stops after the draft commits, a retry can reuse the identical draft and publish its reference. A conflicting draft, an issued offer or a later revision stops generation. The Workflow's recovery policy still controls whether the Worker may retry.
+
+### Customer Quote approval
+
+Declare `request_quote_approval` as an `approval` Step with required `output.quote` and `database.customer` inputs, optional `output.approval` and a required `approval` reference output. Route `approved` to the next Step or successful completion and `declined` to `$declined`.
+
+The [Approval service](../../packages/backend_core/services/approval_service.py) marks the current Quote as `offered` and creates a pending customer Approval in one transaction. It copies any Quote expiry. The Step returns `waiting` with the Approval reference. A retry reuses the request and retains the original requesting StepRun.
+
+Flask is responsible for recording the authorised decision. On resumption the Worker checks the decision against the same Quote revision and expiry, sets the Quote to `accepted` or `declined`, and reuses the saved reference. Customer notification is a separate operation.
 
 ## Step inputs
 

@@ -1,4 +1,4 @@
-"""The original one-off booking request stored in Ticket.request_json."""
+"""Shared contracts for the one-off booking Workflow."""
 
 from datetime import date
 from typing import Annotated, Literal
@@ -9,6 +9,7 @@ from pydantic.experimental.missing_sentinel import MISSING
 from .workflow import Contract
 
 
+QUOTE_APPROVAL_HANDLER = "request_quote_approval"
 BookingFrequency = Literal["one_off"]
 ConditionFlag = Literal[
     "heavy_buildup", "oversized_bathroom", "fragile_surfaces",

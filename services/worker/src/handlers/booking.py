@@ -4,10 +4,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from backend_core.db.models import Property
+from backend_core.db.models import Approval, Customer, Property, Quote
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PRICING_RULES_KEY, PricingRules, ServiceRules
 from backend_core.schemas.workflow import StepResult
+from backend_core.services.approval_service import ApprovalService
 from backend_core.services.quote_service import QuoteService
 from schemas import StepIdentity
 
@@ -44,3 +45,26 @@ def generate_quote(inputs: dict[str, Any], identity: StepIdentity, *, quotes: Qu
     if quote_id is None:
         return StepResult(status="failed")
     return StepResult(status="completed", outputs={"quote": {"entity": "Quote", "id": str(quote_id)}})
+
+
+def request_quote_approval(
+    inputs: dict[str, Any], identity: StepIdentity, *, approvals: ApprovalService,
+) -> StepResult:
+    """Publish the request while waiting and reuse its reference on resumption."""
+    quote = inputs.get("quote")
+    customer = inputs.get("customer")
+    approval = inputs.get("approval")
+    if (not isinstance(quote, Quote) or not isinstance(customer, Customer)
+            or ("approval" in inputs and (not isinstance(approval, Approval) or approval.id is None))):
+        return StepResult(status="failed")
+
+    result = approvals.request_quote_approval(
+        ticket_id=identity.ticket_id, step_run_id=identity.step_run_id, operation_key=identity.operation_key,
+        customer_id=customer.id, quote_id=quote.id, approval_id=approval.id if approval else None,
+    )
+    if result is None:
+        return StepResult(status="failed")
+    outputs = {"approval": {"entity": "Approval", "id": str(result.id)}}
+    if result.decision == "pending":
+        return StepResult(status="waiting", outputs=outputs)
+    return StepResult(status="completed", outcome=result.decision, outputs=outputs)

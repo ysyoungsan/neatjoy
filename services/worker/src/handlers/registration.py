@@ -6,9 +6,11 @@ from typing import NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
+from backend_core.schemas.booking import QUOTE_APPROVAL_HANDLER
 from backend_core.schemas.reconciliation import RECONCILIATION_STEP
+from backend_core.services.approval_service import ApprovalService
 from backend_core.services.quote_service import QuoteService
-from handlers.booking import generate_quote, validate_request
+from handlers.booking import generate_quote, request_quote_approval, validate_request
 from handlers.registry import EvidenceVerifier, HandlerRegistry, ReconciliationHandler, StepHandler
 
 
@@ -26,6 +28,11 @@ def handler_registrations(session_factory: Callable[[], Session]) -> tuple[Handl
         HandlerRegistration(key="validate_request", handler=validate_request, retry_safe=True),
         HandlerRegistration(
             key="generate_quote", handler=partial(generate_quote, quotes=QuoteService(session_factory)),
+            retry_safe=True,
+        ),
+        HandlerRegistration(
+            key=QUOTE_APPROVAL_HANDLER,
+            handler=partial(request_quote_approval, approvals=ApprovalService(session_factory)),
             retry_safe=True,
         ),
     )
