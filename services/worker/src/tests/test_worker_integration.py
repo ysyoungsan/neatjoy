@@ -10,9 +10,10 @@ from unittest.mock import ANY, Mock, call
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from backend_core.db.models.context_item import ContextItem
 from backend_core.db.models.input_request import InputRequest
 from backend_core.db.models.step_run import StepRun
 from backend_core.schemas.execution_block import ExecutionBlock
@@ -82,6 +83,12 @@ def _rows(engine, case):
         return _read_execution_rows(session, case.ticket_id)
 
 
+def _publish_rules(engine, key, version):
+    with Session(engine) as session, session.begin():
+        session.execute(update(ContextItem).where(ContextItem.key == key).values(is_active=False))
+        session.add(ContextItem(key=key, version=version, kind="rule", content_json={"version": version}, is_active=True))
+
+
 def _registry(case, first, second, *, retry_safe=False):
     handlers = HandlerRegistry()
     handlers.register(case.workflow.steps[0].handler, first, retry_safe=retry_safe)
@@ -127,7 +134,9 @@ def test_first_job_stops_the_ticket_and_only_decline_closes_it(postgres_engine, 
 
 
 def test_later_sweep_resumes_only_after_response(postgres_engine, build):
-    case = _seed(postgres_engine, wait=True)
+    key = f"pricing_{uuid4().hex}"
+    _publish_rules(postgres_engine, key, 1)
+    case = _seed(postgres_engine, wait=True, inputs=[StepInput(key=key, source="context")])
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
 
@@ -138,6 +147,9 @@ def test_later_sweep_resumes_only_after_response(postgres_engine, build):
     assert worker.poll_once()
     assert _rows(postgres_engine, case) == waiting
 
+    # The second Step has not read its input yet. A fresh Worker must still use version 1.
+    _publish_rules(postgres_engine, key, 2)
+    worker = build(_registry(case, first, second))
     with Session(postgres_engine) as session, session.begin():
         session.add(InputRequest(
             step_run_id=waiting["step_runs"][0]["id"], question="Access?", status="responded",
@@ -150,7 +162,7 @@ def test_later_sweep_resumes_only_after_response(postgres_engine, build):
     assert resumed.step_run_id != original.step_run_id
     assert resumed.job_attempt_id != original.job_attempt_id
     assert resumed.operation_key == original.operation_key
-    second.assert_called_once_with({}, ANY)
+    second.assert_called_once_with({key: {"version": 1}}, ANY)
     rows = _rows(postgres_engine, case)
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
     attempts = rows["job_attempts"]
@@ -189,24 +201,26 @@ def test_registration_binds_a_shared_service_with_fresh_sessions(postgres_engine
 
 
 def test_polling_provisions_default_inputs_with_one_override(postgres_engine, build):
+    key = f"rules_{uuid4().hex}"
+    _publish_rules(postgres_engine, key, 3)
     case = _seed(postgres_engine, inputs=[
         StepInput(key="booking_request", source="ticket"),
         StepInput(key="validation_result", source="output"),
         StepInput(key="ticket_progress", source="state"),
         StepInput(key="property", source="database", required=False),
-        StepInput(key="rules", source="context"),
+        StepInput(key=key, source="context"),
     ])
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
-    rules = Mock(return_value={"version": 3})
-    worker = build(_registry(case, first, second), input_resolvers={"context": rules})
+    ticket = Mock(return_value={"bathrooms": 3})
+    worker = build(_registry(case, first, second), input_resolvers={"ticket": ticket})
     assert worker.poll_once()
-    rules.assert_called_once()
+    ticket.assert_called_once()
     second.assert_called_once_with({
-        "booking_request": {"bathrooms": 2},
+        "booking_request": {"bathrooms": 3},
         "validation_result": {"valid": True},
         "ticket_progress": case.initial_state.ticket.model_dump(mode="json"),
-        "rules": {"version": 3},
+        key: {"version": 3},
     }, ANY)
     assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
@@ -425,12 +439,15 @@ def test_recovery_rolls_back_one_ticket_and_continues_the_sweep(postgres_engine,
 @pytest.mark.parametrize("retry", [False, True], ids=["new", "interrupted"])
 def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, build, monkeypatch, retry):
     policy = RecoveryConfig(policy="retry", max_retries=1) if retry else None
-    case = _seed(postgres_engine, recovery=policy)
+    key = f"rules_{uuid4().hex}"
+    _publish_rules(postgres_engine, key, 1)
+    case = _seed(postgres_engine, recovery=policy, inputs=[StepInput(key=key, source="context")])
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
     handlers = _registry(case, first, second, retry_safe=True)
     if retry:
         _interrupt_step(postgres_engine, case)
+        _publish_rules(postgres_engine, key, 2)
         discovered = Barrier(2, timeout=15)
         recover = JobRecoveryService.recover_candidate
 
@@ -452,8 +469,11 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(lambda worker: worker.poll_once(), workers)) == [True, True]
     first.assert_called_once_with({}, ANY)
-    second.assert_called_once_with({}, ANY)
+    second.assert_called_once_with({key: {"version": 1}}, ANY)
     rows = _rows(postgres_engine, case)
+    contexts = [s["data"]["jobs"][0]["job_context_id"] for s in rows["states"]]
+    assert contexts[0] is None and contexts[1] is not None
+    assert set(contexts[1:]) == {contexts[1]}
     attempts = sorted(rows["job_attempts"], key=lambda a: a["attempt_no"])
     assert [a["status"] for a in attempts] == (["failed", "completed"] if retry else ["completed"])
     assert len(rows["step_runs"]) == (3 if retry else 2)

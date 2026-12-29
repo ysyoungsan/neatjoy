@@ -10,8 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import (
-    Approval, ContextItem, Customer, CustomerProperty, JobContext, JobContextItem,
-    JobOutput, Property, Ticket,
+    Approval, ContextItem, Customer, CustomerProperty, JobOutput, Property, Ticket,
 )
 from backend_core.schemas.workflow import InputSource, StepResult
 from executors.step_executor import MISSING_INPUT
@@ -57,26 +56,30 @@ def _context(case, started, response_id=None):
 
 def test_resolves_linked_records_and_reuses_only_the_attempts_pinned_context(db_session, readers):
     with db_session.begin():
-        case = _custom_case(db_session)
+        key = f"pricing_{uuid4().hex}"
+        service_key = f"service_{uuid4().hex}"
+        case = _custom_case(db_session, {"inputs": [
+            {"source": "context", "key": key}, {"source": "context", "key": service_key},
+        ]})
         customer = Customer(name="Test", email=f"{case.suffix}@example.com")
         address = Property(street_address="1 Test St", suburb="Test", postcode="2000", region="NSW")
-        selected = JobContext(job_id=case.job_id)
-        key = f"rules_{case.suffix}"
-        pinned = ContextItem(key=key, version=1, kind="rule", content_json={"price": 1}, is_active=False)
-        active = ContextItem(key=key, version=2, kind="rule", content_json={"price": 2}, is_active=True)
-        db_session.add_all([customer, address, selected, pinned, active])
+        pinned = ContextItem(key=key, version=1, kind="rule", content_json={"price": 1}, is_active=True)
+        service = ContextItem(key=service_key, version=3, kind="rule", content_json={"included": True}, is_active=True)
+        db_session.add_all([customer, address, pinned, service])
         db_session.flush()
         link = CustomerProperty(customer_id=customer.id, property_id=address.id, role="owner")
-        db_session.add_all([link, JobContextItem(job_context_id=selected.id, context_item_id=pinned.id)])
+        db_session.add(link)
         db_session.flush()
         db_session.get(Ticket, case.ticket_id).customer_property_id = link.id
         _claim(db_session, case)
         context = _context(case, _start(db_session, case, 2))
-        context.job.job_context_id = selected.id
+        pinned.is_active = False
+        db_session.add(ContextItem(key=key, version=2, kind="rule", content_json={"price": 2}, is_active=True))
 
     inputs = build_input_resolvers(readers)
     inputs["context"](key, context)["price"] = 100
     assert inputs["context"](key, context) == {"price": 1}
+    assert inputs["context"](service_key, context) == {"included": True}
     readers.assert_called_once()
     resumed = context.model_copy(update={"identity": replace(context.identity, job_attempt_id=uuid4())})
     assert inputs["context"](key, resumed) == {"price": 1}

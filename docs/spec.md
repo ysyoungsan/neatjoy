@@ -315,7 +315,7 @@ Illustrative booking Ticket T1. J1 and J2 are already created in this example. J
       ]
     },
     {
-      "id": "J2", "workflow_id": "WF2", "job_context_id": "JC2",
+      "id": "J2", "workflow_id": "WF2", "job_context_id": null,
       "status": "idle",
       "steps": [
         {"key": "prepare_appointment", "status": "idle"},
@@ -355,7 +355,9 @@ Ordinary Python functions handle deterministic rules, API calls, pricing, capaci
 
 ### 7.2 Input provisioning
 
-Hybrid provisioning is agreed: load shared JobContext once per JobAttempt, then load the additional required inputs for each Step. Use the saved context selection on resume; do not silently substitute newer policy versions. Check current business facts when they matter.
+At its first claim, each Job [selects context](../packages/backend_core/repositories/job_context.py) for all Steps in its pinned Workflow. A key is required if any Step requires it. Missing required keys or multiple active versions of a requested key prevent the claim. The Worker saves the exact ContextItem links and the JobContext ID in the same transaction as the first JobAttempt and new State. Jobs without context inputs need no JobContext.
+
+Retries and resumptions reuse the original selection, including any absent optional inputs. Later Jobs select their own versions when first claimed. The Worker loads shared context once per JobAttempt and checks current business facts when each Step needs them.
 
 | Input `source` | Resolution |
 | --- | --- |
@@ -366,7 +368,7 @@ Hybrid provisioning is agreed: load shared JobContext once per JobAttempt, then 
 | `database` | Business records found through authorised, explicit references. |
 | `approval`, `input_request` | The requested decision or answer, possibly loaded through a JobOutput reference. |
 
-If a required input cannot be loaded or validated, do not run the handler with incomplete data. Wait, ask for information through a defined Step, or record a provisioning failure. The [Worker input resolvers](../services/worker/README.md#step-inputs) cover all seven sources. They use the selected JobContext versions and recheck reserved responses on resumption. File access needs an authorised reader. How later JobContext selections are made remains open.
+If a required input cannot be loaded or validated, do not run the handler with incomplete data. Wait, ask for information through a defined Step, or record a provisioning failure. The [Worker input resolvers](../services/worker/README.md#step-inputs) cover all seven sources. They use the selected JobContext versions and recheck reserved responses on resumption. File access needs an authorised reader.
 
 ### 7.3 Output handling
 
@@ -812,7 +814,7 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | Initial Job planning | Whether an initialised plan can ever be extended. Current execution uses the saved plan unchanged. |
 | Final schema | Reconcile all 22 entities against latest ERD, including optional links, generic output target validation, Complaint/Feedback relationships, Appointment/Quote references, constraints and indexes. |
 | State and execution | Exact status enums, claim/lease design, work discovery, retry limits, version checks, outcome recording and unsuccessful Ticket endings. |
-| Provisioning and outputs | Context selection/versioning, exact resolver keys and validation, multiple expected outputs and output key namespaces. |
+| Provisioning and outputs | Exact resolver keys and validation, multiple expected outputs and output key namespaces. |
 | Approval and input requests | Expiry, reminders, repeated requests, decision authority, quote revisions, and what happens when a quote is declined or amended. |
 | Appointment and payment | Service duration, travel buffers, cancellation notice/fees, hold expiry, deposit/full/after-service payment, refunds and reconciliation. |
 | Recurring generation | Source of scheduled triggers, rolling horizon, exact occurrence identity, system Ticket granularity and conflict/exception handling. |

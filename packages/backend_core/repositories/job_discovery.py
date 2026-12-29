@@ -24,6 +24,7 @@ from .claim import (
     PendingWait, VerifyReconciliation, check_attempts, check_history, check_job_order,
     entry_step, selected_wait, wait_responses,
 )
+from .job_context import select_contexts
 from .ticket import automatic_closure
 
 
@@ -128,6 +129,7 @@ class JobDiscoveryRepository:
         self._load_evidence(snapshots)
         now = session.scalar(select(func.clock_timestamp()))
         waits: dict[UUID, PendingWait] = {}
+        context_jobs = {}
         for ticket, evidence in snapshots.items():
             progress, index = evidence.progress, evidence.index
             if evidence.plan != {j.id: j.workflow_id for j in progress.jobs}:
@@ -174,11 +176,18 @@ class JobDiscoveryRepository:
                 continue
             if wait_id is not None:
                 waits[ticket] = PendingWait(step, wait_id, evidence.outputs)
+            context_jobs[ticket] = (job, workflows[job.workflow_id])
             candidate = JobCandidate(
                 ticket_id=ticket, job_id=job.id, expected_state_version=evidence.version,
                 expected_previous_attempt_id=previous.id if previous else None, wait_response_id=None,
             )
             candidates[ticket] = TicketCandidate(ticket, "execute", evidence.version, job=candidate)
+
+        eligible = select_contexts(session, context_jobs.values())
+        for ticket, (job, _) in context_jobs.items():
+            if job.id not in eligible:
+                del candidates[ticket]
+                waits.pop(ticket, None)
 
         responses = wait_responses(session, waits)
         for ticket in waits:

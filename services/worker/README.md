@@ -46,6 +46,12 @@ The Worker builds the [input resolvers](src/services/input_registration.py) once
 
 Declare a response input as optional when its Step can run before a response exists. On resumption only the first Step receives the reserved response. Missing required inputs, unsupported references and file outputs without an authorised reader stop execution before the handler runs.
 
+### Context versions
+
+On the first claim, the Worker [pins one active version per context key](../../packages/backend_core/repositories/job_context.py) across all Steps. Discovery skips a Job when a required key is missing or a requested key has multiple active versions. The claim checks again under the Ticket lock and saves the selection with the JobAttempt and State. Workflows without context inputs need no JobContext.
+
+To publish a rule change, insert a new version and deactivate the old one in the same transaction. The [database permissions](../../migrations/database/versions/c3be42f6a910_protect_pinned_job_context.py) let the app change `is_active` while protecting version contents and saved links. Retries and resumptions keep the original versions, even if they are now inactive. Optional keys absent at first claim stay absent for that Job.
+
 ## Reconciliation Tickets
 
 For local setup, apply the [application migrations](../../infra/local/README.md) first. From the repository root, run this once in PowerShell with the database running.

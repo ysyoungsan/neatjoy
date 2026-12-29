@@ -23,6 +23,7 @@ from .claim import (
     check_job_order, entry_step, load_workflows, lock_attempts, lock_runs_and_outputs,
     selected_wait, wait_responses,
 )
+from .job_context import pin_job_context
 from .state import StateRepository
 
 
@@ -183,13 +184,15 @@ class JobAttemptRepository:
         elif wait_response_id is not None:
             raise ValueError("Unexpected wait response ID")
 
+        context_id = pin_job_context(session, job, workflows[job.workflow_id])
         if job.status != "running":
             progress = activate_job(progress, index, wait_id)
+            progress.jobs[index].job_context_id = context_id
             state = self._states.stage_next(state, progress)
 
-        # Resumption checks may have waited on business records. Grant the
+        # Context selection and resumption may wait on other writers. Grant the
         # full lease from fresh database time, after all checks have passed.
-        if previous is not None:
+        if previous is not None or context_id is not None:
             now = session.scalar(select(func.clock_timestamp()))
         attempt_no = previous.attempt_no + 1 if previous else 1
         expires_at = now + duration
