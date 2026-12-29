@@ -52,19 +52,22 @@ class TicketRepository:
         """Only return a replay of the same request, including all target references."""
         self._require_transaction()
         row = self._session.execute(
-            select(Ticket, TicketType.key, Ticket.request_json == request.request_json)
+            select(
+                Ticket,
+                TicketType.key.label("ticket_type_key"),
+                (Ticket.request_json == request.request_json).label("same_request"),
+            )
             .join(TicketType, TicketType.id == Ticket.ticket_type_id)
             .where(Ticket.request_key == request.request_key)
             .execution_options(populate_existing=True)
         ).one_or_none()
         if row is None:
             return None
-        ticket, key, same_json = row
         references = request.model_dump(exclude={"request_key", "request_json", "ticket_type_key"})
-        if (key != request.ticket_type_key or not same_json
-                or any(getattr(ticket, name) != value for name, value in references.items())):
+        if (row.ticket_type_key != request.ticket_type_key or not row.same_request
+                or any(getattr(row.Ticket, name) != value for name, value in references.items())):
             raise ValueError("Request key already used for a different Ticket request")
-        return ticket
+        return row.Ticket
 
     def active_type_id(self, key: str) -> UUID:
         self._require_transaction()
@@ -93,21 +96,26 @@ class TicketRepository:
     def _lock_ticket(self, ticket_id: UUID) -> TicketType:
         self._require_transaction()
         row = self._session.execute(
-            select(TicketType, Ticket.execution_block.is_not(None))
+            select(
+                TicketType,
+                Ticket.execution_block.is_not(None).label("is_blocked"),
+            )
             .join_from(Ticket, TicketType, TicketType.id == Ticket.ticket_type_id)
-            .where(Ticket.id == ticket_id).with_for_update(of=Ticket)
+            .where(Ticket.id == ticket_id)
+            .with_for_update(of=Ticket)
             .execution_options(populate_existing=True)
         ).one_or_none()
         if row is None:
             raise LookupError("Ticket not found")
-        if row[1]:
+        if row.is_blocked:
             raise ValueError("Ticket execution is blocked")
-        return row[0]
+        return row.TicketType
 
     def _jobs(self, ticket_id: UUID) -> dict[UUID, UUID]:
-        return dict(self._session.execute(
+        rows = self._session.execute(
             select(Job.id, Job.workflow_id).where(Job.ticket_id == ticket_id)
-        ).all())
+        )
+        return {row.id: row.workflow_id for row in rows}
 
     @staticmethod
     def _validate_state(state: State, type_key: str, jobs: dict[UUID, UUID]) -> StateData:

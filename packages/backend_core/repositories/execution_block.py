@@ -37,7 +37,7 @@ class ExecutionBlockRepository:
         from an existing unblocked Ticket.
         """
         query = (
-            select(Ticket, Ticket.execution_block.is_not(None))
+            select(Ticket, Ticket.execution_block.is_not(None).label("is_blocked"))
             .where(Ticket.id == ticket_id)
             .execution_options(populate_existing=True)
         )
@@ -48,8 +48,7 @@ class ExecutionBlockRepository:
         if row is None:
             raise LookupError("Ticket not found")
 
-        ticket, has_block = row
-        return ticket, has_block
+        return row.Ticket, row.is_blocked
 
     @staticmethod
     def _validate_block(block: ExecutionBlock) -> ExecutionBlock:

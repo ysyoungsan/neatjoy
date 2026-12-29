@@ -202,7 +202,12 @@ class JobDiscoveryRepository:
         # The prior snapshot is evidence only for an interrupted wait reservation.
         before = aliased(State)
         query = (
-            select(Ticket.id, State.version, State.data, before.data)
+            select(
+                Ticket.id.label("ticket_id"),
+                State.version,
+                State.data,
+                before.data.label("previous_data"),
+            )
             .select_from(Ticket).join(State, State.id == latest, isouter=lifecycle)
             .outerjoin(before, (before.ticket_id == Ticket.id) & (before.version == State.version - 1))
             .where(Ticket.execution_block.is_(None), ~occupied, eligible)
@@ -213,25 +218,26 @@ class JobDiscoveryRepository:
         if after_ticket_id is not None:
             query = query.where(Ticket.id > after_ticket_id)
         rows = session.execute(query).all()
-        cursor = rows[limit - 1][0] if len(rows) > limit else None
+        cursor = rows[limit - 1].ticket_id if len(rows) > limit else None
         snapshots = {}
         candidates = {}
-        for ticket, version, data, previous in rows[:limit]:
-            if version is None:
-                candidates[ticket] = TicketCandidate(ticket, "initialise")
+        for row in rows[:limit]:
+            ticket_id = row.ticket_id
+            if row.version is None:
+                candidates[ticket_id] = TicketCandidate(ticket_id, "initialise")
                 continue
             try:
-                progress = StateData.model_validate(data)
-                if progress.ticket.id != ticket:
+                progress = StateData.model_validate(row.data)
+                if progress.ticket.id != ticket_id:
                     continue
                 if lifecycle and automatic_closure(progress):
-                    snapshots[ticket] = _TicketEvidence(version, progress, None, previous)
+                    snapshots[ticket_id] = _TicketEvidence(row.version, progress, None, row.previous_data)
                     continue
                 index = next((i for i, job in enumerate(progress.jobs) if job.status != "completed"), None)
                 if index is None or progress.jobs[index].status not in ("idle", "waiting", "running"):
                     continue
-                check_job_order(progress, index, version)
-                snapshots[ticket] = _TicketEvidence(version, progress, index, previous)
+                check_job_order(progress, index, row.version)
+                snapshots[ticket_id] = _TicketEvidence(row.version, progress, index, row.previous_data)
             except ValueError:
                 # Bad progress belongs to recovery. Do not stall unrelated Tickets.
                 continue
@@ -241,20 +247,20 @@ class JobDiscoveryRepository:
         session = self._session
         # Batch each kind of evidence across the page. Scope by the persisted Job
         # plan so references in another Ticket's JSON cannot supply evidence.
-        for ticket, job_id, workflow_id, definition in session.execute(
-            select(Job.ticket_id, Job.id, Job.workflow_id, Workflow.definition)
+        for row in session.execute(
+            select(Job.ticket_id, Job.id.label("job_id"), Job.workflow_id, Workflow.definition)
             .join(Workflow, Workflow.id == Job.workflow_id).where(Job.ticket_id.in_(snapshots))
         ):
-            snapshots[ticket].plan[job_id] = workflow_id
-            snapshots[ticket].definitions[workflow_id] = definition
+            snapshots[row.ticket_id].plan[row.job_id] = row.workflow_id
+            snapshots[row.ticket_id].definitions[row.workflow_id] = row.definition
 
         owners = {}
-        for ticket, attempt in session.execute(
+        for row in session.execute(
             select(Job.ticket_id, JobAttempt).join(JobAttempt, JobAttempt.job_id == Job.id)
             .where(Job.ticket_id.in_(snapshots)).execution_options(populate_existing=True)
         ):
-            snapshots[ticket].attempts.append(attempt)
-            owners[attempt.id] = ticket
+            snapshots[row.ticket_id].attempts.append(row.JobAttempt)
+            owners[row.JobAttempt.id] = row.ticket_id
 
         if owners:
             for run in session.scalars(
@@ -264,9 +270,11 @@ class JobDiscoveryRepository:
 
         ids = {value for item in snapshots.values() for value in item.progress.outputs.values()}
         if ids:
-            for ticket, output in session.execute(
+            for row in session.execute(
                 select(Job.ticket_id, JobOutput).join(JobOutput, JobOutput.job_id == Job.id)
                 .where(Job.ticket_id.in_(snapshots), JobOutput.id.in_(ids)).execution_options(populate_existing=True)
             ):
-                if snapshots[ticket].progress.outputs.get(output.key) == output.id:
-                    snapshots[ticket].outputs.append(output)
+                snapshot = snapshots[row.ticket_id]
+                output = row.JobOutput
+                if snapshot.progress.outputs.get(output.key) == output.id:
+                    snapshot.outputs.append(output)

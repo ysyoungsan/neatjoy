@@ -51,7 +51,10 @@ def claim_case():
     })
     now = datetime(2026, 12, 23, tzinfo=timezone.utc)
     plan = Mock()
-    plan.all.return_value = [(previous_id, workflow_id), (job_id, workflow_id), (future_id, workflow_id)]
+    plan.all.return_value = [
+        SimpleNamespace(id=record_id, workflow_id=workflow_id)
+        for record_id in (previous_id, job_id, future_id)
+    ]
     previous = SimpleNamespace(id=uuid4(), job_id=previous_id, attempt_no=1, lease_token=uuid4(),
                                status="completed", started_at=now, ended_at=now, recovery_json=None)
     run = SimpleNamespace(id=prior_run_id, job_attempt_id=previous.id, status="completed",
@@ -62,7 +65,7 @@ def claim_case():
     runs = Mock()
     runs.all.return_value = [run]
     definitions = Mock()
-    definitions.all.return_value = [(workflow_id, workflow.model_dump(mode="json"))]
+    definitions.all.return_value = [SimpleNamespace(id=workflow_id, definition=workflow.model_dump(mode="json"))]
     session = Mock(spec=Session)
     session.in_transaction.return_value = True
     session.scalar.side_effect = [False, state, now]
@@ -285,9 +288,9 @@ def test_claim_validates_persisted_job_plan(claim_case, problem):
     if problem == "missing":
         records.pop(1)
     elif problem == "extra":
-        records.append((uuid4(), uuid4()))
+        records.append(SimpleNamespace(id=uuid4(), workflow_id=uuid4()))
     else:
-        records[1] = (records[1][0], uuid4())
+        records[1].workflow_id = uuid4()
     reject(claim_case, ValueError, "Persisted Jobs do not match State")
     claim_case.session.get.assert_not_called()
 
@@ -298,7 +301,7 @@ def test_claim_requires_pinned_workflow(claim_case):
 
 
 def test_claim_rejects_invalid_pinned_workflow(claim_case):
-    claim_case.definitions.all.return_value[0][1].update(schema_version=999, steps=[])
+    claim_case.definitions.all.return_value[0].definition.update(schema_version=999, steps=[])
     reject(claim_case, ValidationError, "schema_version")
 
 
@@ -579,11 +582,15 @@ def set_finalisation_progress(case, status, *, declined=False):
                            step_run_id=None if declined else str(case.run_ids[1]),
                            outcome=None)
     mapped = {"completed": "completed", "waiting": "yielded", "failed": "failed"}
-    rows = [(case.run_ids[0], "validate_request", "completed",
-             job["steps"][0]["outcome"], case.now - timedelta(seconds=2))]
+    rows = [SimpleNamespace(
+        id=case.run_ids[0], step_key="validate_request", status="completed",
+        outcome=job["steps"][0]["outcome"], ended_at=case.now - timedelta(seconds=2),
+    )]
     if not declined:
-        rows.append((case.run_ids[1], "generate_quote", mapped[status], None,
-                     case.now - timedelta(seconds=1)))
+        rows.append(SimpleNamespace(
+            id=case.run_ids[1], step_key="generate_quote", status=mapped[status],
+            outcome=None, ended_at=case.now - timedelta(seconds=1),
+        ))
     case.run_rows.all.return_value = rows
     case.args["error"] = (ErrorData(code="handler_error", message=" Handler failed. ")
                           if status == "failed" else None)
@@ -834,18 +841,18 @@ def test_finalisation_rejects_inconsistent_current_attempt_history(finalisation_
     elif problem == "stale_stop":
         rows.pop()
     elif problem == "extra_run":
-        rows.append((uuid4(), "validate_request", "completed", None, case.now))
+        rows.append(SimpleNamespace(
+            id=uuid4(), step_key="validate_request", status="completed", outcome=None, ended_at=case.now,
+        ))
     elif problem == "duplicate_reference":
         case.state.data["jobs"][1]["steps"][1]["step_run_id"] = str(case.run_ids[0])
     else:
-        row = list(rows[-1])
-        index, value = {
-            "running": (2, "running"), "missing_end": (4, None),
-            "wrong_id": (0, uuid4()), "wrong_key": (1, "wrong_step"),
-            "wrong_status": (2, "failed"), "wrong_outcome": (3, "different"),
+        field, value = {
+            "running": ("status", "running"), "missing_end": ("ended_at", None),
+            "wrong_id": ("id", uuid4()), "wrong_key": ("step_key", "wrong_step"),
+            "wrong_status": ("status", "failed"), "wrong_outcome": ("outcome", "different"),
         }[problem]
-        row[index] = value
-        rows[-1] = tuple(row)
+        setattr(rows[-1], field, value)
     reject_finalisation(case, ValueError, message, 3)
     case.session.execute.assert_called_once()
 
@@ -864,7 +871,7 @@ def test_finalisation_rejects_end_before_execution(finalisation_case, problem):
         case.attempt.started_at = case.now + timedelta(seconds=1)
     else:
         rows = case.run_rows.all.return_value
-        rows[-1] = (*rows[-1][:4], case.now + timedelta(seconds=1))
+        rows[-1].ended_at = case.now + timedelta(seconds=1)
     reject_finalisation(case, ValueError, "end time precedes execution history", 4)
 
 
@@ -891,8 +898,9 @@ def test_finalisation_after_first_step(finalisation_case, status, suffix_status)
     steps[0].update(status=status, outcome=None)
     steps[1].update(status=suffix_status, step_run_id=None, outcome=None)
     expected = {"completed": "completed", "waiting": "yielded", "failed": "failed"}[status]
-    case.run_rows.all.return_value = [(
-        case.run_ids[0], "validate_request", expected, None, case.now - timedelta(seconds=1),
+    case.run_rows.all.return_value = [SimpleNamespace(
+        id=case.run_ids[0], step_key="validate_request", status=expected,
+        outcome=None, ended_at=case.now - timedelta(seconds=1),
     )]
     assert case.repository.finalise_attempt(**case.args).status == expected
     case.session.flush.assert_called_once_with()

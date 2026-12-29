@@ -51,9 +51,9 @@ def case():
     now = datetime(2026, 12, 24, tzinfo=timezone.utc)
     ticket = SimpleNamespace(execution_block=None)
     block_read, plan, definitions, attempt_read, run_read = (Mock() for _ in range(5))
-    block_read.one_or_none.return_value = (ticket, False)
-    plan.all.return_value = [(job_id, workflow_id)]
-    definitions.all.return_value = [(workflow_id, workflow.model_dump(mode="json"))]
+    block_read.one_or_none.return_value = SimpleNamespace(Ticket=ticket, is_blocked=False)
+    plan.all.return_value = [SimpleNamespace(id=job_id, workflow_id=workflow_id)]
+    definitions.all.return_value = [SimpleNamespace(id=workflow_id, definition=workflow.model_dump(mode="json"))]
     attempts, runs = [], []
     attempt_read.all.return_value = attempts
     run_read.all.return_value = runs
@@ -224,7 +224,7 @@ def test_existing_block_precedes_state_and_history(case, policy):
                            error=ErrorData(code="external_result_unknown", message="Fixture block."),
                            **fields)
     case.ticket.execution_block = block.model_dump(mode="json")
-    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     case.state.data = {}
     result = assess(case, "execution_blocked")
     assert result.block == block
@@ -240,7 +240,7 @@ def test_existing_block_precedes_state_and_history(case, policy):
 def test_malformed_nonnull_block_is_quarantined(case, malformed):
     case.ticket.execution_block = malformed
     # SQL non-null predicate remains authoritative even if JSON decodes to None.
-    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     quarantine(case, "invalid_execution_block")
     case.session.scalar.assert_not_called()
     case.session.execute.assert_called_once()
@@ -271,9 +271,9 @@ def test_invalid_state_or_job_plan(case, invalid):
     elif invalid == "missing_job":
         case.plan.all.return_value.clear()
     elif invalid == "extra_job":
-        case.plan.all.return_value.append((uuid4(), case.workflow_id))
+        case.plan.all.return_value.append(SimpleNamespace(id=uuid4(), workflow_id=case.workflow_id))
     else:
-        case.plan.all.return_value[0] = (case.job_id, uuid4())
+        case.plan.all.return_value[0].workflow_id = uuid4()
     code = "invalid_state" if invalid in ("schema", "ticket_id", "version") else "inconsistent_job_plan"
     result = quarantine(case, code)
     assert "must not leak" not in result.error.message
@@ -285,7 +285,9 @@ def test_invalid_workflow_or_routing(case, invalid):
     if invalid == "missing":
         case.definitions.all.return_value = []
     elif invalid == "version":
-        case.definitions.all.return_value = [(case.workflow_id, {"schema_version": 999, "steps": []})]
+        case.definitions.all.return_value = [
+            SimpleNamespace(id=case.workflow_id, definition={"schema_version": 999, "steps": []}),
+        ]
     elif invalid == "step_order":
         job(case)["steps"].reverse()
     elif invalid == "outcome":
@@ -347,7 +349,7 @@ def test_legacy_workflow_defaults_to_manual(case):
     for step in data["steps"]:
         step.pop("recovery")
     case.workflow = WorkflowDefinition.model_validate(data)
-    case.definitions.all.return_value = [(case.workflow_id, data)]
+    case.definitions.all.return_value = [SimpleNamespace(id=case.workflow_id, definition=data)]
     prepare_running(case, phase="during_step")
     result = assess(case, "expired_attempt_with_running_step")
     assert result.recovery_config == RecoveryConfig()
@@ -457,7 +459,7 @@ def add_successor(case):
     next_job = {"id": str(successor), "workflow_id": str(case.workflow_id), "status": "idle",
                 "steps": [{"key": step.key, "status": "idle"} for step in case.workflow.steps]}
     case.state.data["jobs"].append(next_job)
-    case.plan.all.return_value.append((successor, case.workflow_id))
+    case.plan.all.return_value.append(SimpleNamespace(id=successor, workflow_id=case.workflow_id))
     original = case.route.return_value
     case.route.side_effect = lambda workflow, progress: (
         original if progress.id == case.job_id else SimpleNamespace(
@@ -760,7 +762,7 @@ def test_recover_finalisation_respects_block(clean_case, policy):
                            step_key=run.step_key, source_step_run_id=run.id,
                            error=ErrorData(code="external_result_unknown", message="Fixture block."))
     case.ticket.execution_block = block.model_dump(mode="json")
-    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     reject_finalisation(case, finalisation_arguments(case, attempt), ValueError, "execution_blocked")
     case.session.scalar.assert_not_called()
 
@@ -772,7 +774,7 @@ def test_recover_finalisation_rejects_quarantine(clean_case, problem):
     attempt, run = prepare_stopping(case, "completed")
     if problem == "invalid_block":
         case.ticket.execution_block = {}
-        case.block_read.one_or_none.return_value = (case.ticket, True)
+        case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     elif problem == "invalid_state":
         case.state.data = {}
     elif problem == "invalid_lineage":
@@ -974,7 +976,7 @@ def test_recovered_boundary_is_blocked_and_cannot_be_recovered_twice(clean_case)
     case = clean_case
     attempt = prepare_running(case)
     finalise_blocked_and_verify(case, attempt, 0)
-    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     reset_inspection(case)
     finding = assess(case, "execution_blocked")
     assert finding.block == ExecutionBlock.model_validate(case.ticket.execution_block)
@@ -1027,7 +1029,7 @@ def test_boundary_recovery_rechecks_fresh_inspection(clean_case, problem, messag
             error=ErrorData(code="invalid_state", message="Existing guard."),
             created_at=case.now,
         ).model_dump(mode="json")
-        case.block_read.one_or_none.return_value = (case.ticket, True)
+        case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     reject_boundary(case, args, ValueError, message)
 
 
@@ -1063,7 +1065,7 @@ def test_boundary_block_staging_failure_does_not_close_attempt(clean_case, probl
     if problem == "conflict":
         # A competing change should be impossible under cooperating locks,
         # but the non-overwrite guard must still fail closed.
-        block_result.one_or_none.return_value = (case.ticket, True)
+        block_result.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
         error_type, message = ValueError, "Ticket already has an execution block"
     elif problem == "missing_ticket":
         block_result.one_or_none.return_value = None
@@ -1163,7 +1165,7 @@ def configure_recovery(case, index, policy):
         if policy == "retry":
             definition["steps"][index]["recovery"].update(max_retries=2, retry_delay_seconds=15)
     case.workflow = WorkflowDefinition.model_validate(definition)
-    case.definitions.all.return_value = [(case.workflow_id, definition)]
+    case.definitions.all.return_value = [SimpleNamespace(id=case.workflow_id, definition=definition)]
 
 
 @pytest.mark.parametrize("phase,index", [("during_step", 0), ("during_second_step", 1)])
@@ -1186,7 +1188,7 @@ def test_recover_expired_attempt_with_running_step(clean_case, phase, index, pol
     assert case.ticket.execution_block["error"] is not source.error_json
     assert case.route.call_count == 1
     # Pinned Workflow and retry budget configuration are not rewritten.
-    assert case.workflow == WorkflowDefinition.model_validate(case.definitions.all.return_value[0][1])
+    assert case.workflow == WorkflowDefinition.model_validate(case.definitions.all.return_value[0].definition)
 
 
 @pytest.mark.parametrize("policy", ["legacy", "default"])
@@ -1225,7 +1227,7 @@ def test_recovered_running_step_is_blocked_and_cannot_be_closed_twice(clean_case
     attempt = prepare_running(case, phase="during_second_step")
     source = case.runs[-1]
     finalise_blocked_and_verify(case, attempt, 1, source_run=source)
-    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     reset_inspection(case)
     finding = assess(case, "execution_blocked")
     assert finding.block.source_step_run_id == source.id
@@ -1280,7 +1282,7 @@ def test_running_step_recovery_rechecks_fresh_inspection(clean_case, problem, me
         case.ticket.execution_block = {} if problem == "malformed_block" else ExecutionBlock(
             error=ErrorData(code="invalid_state", message="Existing guard."), created_at=case.now,
         ).model_dump(mode="json")
-        case.block_read.one_or_none.return_value = (case.ticket, True)
+        case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     reject_running(case, args, ValueError, message)
 
 
@@ -1310,7 +1312,7 @@ def test_running_step_block_staging_failure_does_not_close_history(clean_case, p
     attempt = prepare_running(case, phase="during_second_step")
     block_result = Mock()
     if problem == "conflict":
-        block_result.one_or_none.return_value = (case.ticket, True)
+        block_result.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
         error_type, message = ValueError, "Ticket already has an execution block"
     elif problem == "missing_ticket":
         block_result.one_or_none.return_value = None
@@ -1421,7 +1423,7 @@ def test_legacy_block_is_still_a_read_only_hold(case, policy):
     payload = legacy.model_dump(mode="json")
     del payload["id"]
     case.ticket.execution_block = payload
-    case.block_read.one_or_none.return_value = (case.ticket, True)
+    case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     with patch("services.job_recovery.uuid4") as allocate_id:
         finding = assess(case, "execution_blocked")
     assert finding.block == legacy and finding.block.id is None

@@ -34,15 +34,16 @@ class RecoveryRepository:
 
     def load_plan(self, ticket_id: UUID) -> tuple[State | None, dict[UUID, UUID]]:
         state = StateRepository(self._session).latest(ticket_id)
-        jobs = dict(self._session.execute(
+        rows = self._session.execute(
             select(Job.id, Job.workflow_id).where(Job.ticket_id == ticket_id)
-        ).all())
-        return state, jobs
+        ).all()
+        return state, {row.id: row.workflow_id for row in rows}
 
     def load_workflows(self, workflow_ids: set[UUID]) -> dict[UUID, dict]:
-        return dict(self._session.execute(
+        rows = self._session.execute(
             select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
-        ).all())
+        ).all()
+        return {row.id: row.definition for row in rows}
 
     def load_history(
         self, job_ids: set[UUID], selected_run_ids: set[UUID],

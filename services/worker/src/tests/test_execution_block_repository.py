@@ -29,7 +29,7 @@ def case():
     session = Mock(spec=Session)
     session.in_transaction.return_value = True
     result = session.execute.return_value
-    result.one_or_none.return_value = (ticket, False)
+    result.one_or_none.return_value = SimpleNamespace(Ticket=ticket, is_blocked=False)
     return SimpleNamespace(
         ticket=ticket, ticket_id=ticket_id, block=block, session=session,
         result=result, repository=ExecutionBlockRepository(session),
@@ -38,7 +38,7 @@ def case():
 
 def save_block(case, payload, *, present=True):
     case.ticket.execution_block = deepcopy(payload)
-    case.result.one_or_none.return_value = (case.ticket, present)
+    case.result.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=present)
 
 
 def assert_query(case, *, locked):
@@ -47,7 +47,7 @@ def assert_query(case, *, locked):
     compiled = query.compile(dialect=postgresql.dialect())
     sql = str(compiled).upper()
     assert "NEATJOY.TICKETS" in sql
-    assert "EXECUTION_BLOCK IS NOT NULL" in sql
+    assert "EXECUTION_BLOCK IS NOT NULL AS IS_BLOCKED" in sql
     assert "WHERE NEATJOY.TICKETS.ID =" in sql
     assert case.ticket_id in compiled.params.values()
     assert ("FOR UPDATE" in sql) == locked

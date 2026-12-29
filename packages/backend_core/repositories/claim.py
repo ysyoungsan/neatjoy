@@ -55,8 +55,8 @@ def check_job_order(progress: StateData, index: int, version: int) -> None:
 
 def load_workflows(session: Session, workflow_ids: set[UUID]) -> dict[UUID, WorkflowDefinition]:
     workflows = {
-        key: WorkflowDefinition.model_validate(definition)
-        for key, definition in session.execute(
+        row.id: WorkflowDefinition.model_validate(row.definition)
+        for row in session.execute(
             select(Workflow.id, Workflow.definition).where(Workflow.id.in_(workflow_ids))
         ).all()
     }
@@ -414,7 +414,9 @@ def wait_responses(
             query = query.where(Approval.id == lock_response_id)
         rows = read(query).all()
         now = session.scalar(select(func.clock_timestamp()))
-        for approval, quote in rows:
+        for row in rows:
+            approval = row.Approval
+            quote = row.Quote
             wait = approvals[approval.ticket_id]
             if (approval.requested_by_step_run_id == wait.run_id
                     and approval.decision in ("approved", "declined") and approval.target_type == "Quote"
@@ -438,11 +440,12 @@ def wait_responses(
             query = query.where(Payment.id == lock_response_id)
         rows = read(query).all()
         now = session.scalar(select(func.clock_timestamp()))
-        for payment, ticket in rows:
-            wait = payments[ticket]
+        for row in rows:
+            payment = row.Payment
+            wait = payments[row.ticket_id]
             if (wait.reference("payment", "Payment") == payment.id
                     and wait.reference("appointment", "Appointment") == payment.appointment_id
                     and payment.status == "succeeded" and payment.purpose == "charge"
                     and payment.provider_reference and payment.paid_at is not None and payment.paid_at <= now):
-                responses[ticket] = payment.id
+                responses[row.ticket_id] = payment.id
     return responses

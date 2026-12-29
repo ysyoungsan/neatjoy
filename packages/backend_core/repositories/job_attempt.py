@@ -141,7 +141,8 @@ class JobAttemptRepository:
             select(Job.id, Job.workflow_id).where(Job.ticket_id == ticket_id)
             .order_by(Job.id)
         ).all()
-        if dict(records) != {item.id: item.workflow_id for item in progress.jobs}:
+        plan = {row.id: row.workflow_id for row in records}
+        if plan != {item.id: item.workflow_id for item in progress.jobs}:
             raise ValueError("Persisted Jobs do not match State")
         workflow_ids = {item.workflow_id for item in progress.jobs}
         workflows = load_workflows(session, workflow_ids)
@@ -293,9 +294,9 @@ class JobAttemptRepository:
             select(StepRun.step_key, StepRun.id, StepRun.status, StepRun.outcome)
             .where(StepRun.job_attempt_id == attempt.id)
         )
-        for key, run_id, status, outcome in runs:
-            logical_status = "waiting" if status == "yielded" else status
-            if selected.get(key) != (run_id, logical_status, outcome):
+        for run in runs:
+            logical_status = "waiting" if run.status == "yielded" else run.status
+            if selected.get(run.step_key) != (run.id, logical_status, run.outcome):
                 raise ValueError("State does not match this Attempt's StepRuns")
 
         definition = session.scalar(
@@ -505,8 +506,7 @@ class JobAttemptRepository:
             .where(StepRun.job_attempt_id == job_attempt_id)
             .order_by(StepRun.id).with_for_update(of=StepRun)
         ).all()
-        if any(status == "running" or ended_at is None
-               for _, _, status, _, ended_at in runs):
+        if any(run.status == "running" or run.ended_at is None for run in runs):
             raise ValueError("JobAttempt has an unfinished StepRun")
         if not runs:
             raise ValueError("JobAttempt has no StepRun history")
@@ -515,10 +515,10 @@ class JobAttemptRepository:
         if len(selected) != sum(step.step_run_id is not None for step in job.steps):
             raise ValueError("Duplicate StepRun reference in Job progress")
         expected_status = {"completed": "completed", "waiting": "yielded", "failed": "failed"}
-        for run_id, key, status, outcome, _ in runs:
-            step = selected.get(run_id)
-            if (step is None or step.key != key or expected_status.get(step.status) != status
-                    or step.outcome != outcome):
+        for run in runs:
+            step = selected.get(run.id)
+            if (step is None or step.key != run.step_key or expected_status.get(step.status) != run.status
+                    or step.outcome != run.outcome):
                 raise ValueError("JobAttempt StepRun history does not match State")
 
         # Require the stopping result to be produced by this Attempt, not
@@ -526,7 +526,7 @@ class JobAttemptRepository:
         # prefix may be from previous Attempts, but the last executed Step
         # must be part of this Attempt's normal finalisation.
         last_executed = next((step for step in reversed(job.steps) if step.step_run_id is not None), None)
-        run_ids = {row[0] for row in runs}
+        run_ids = {run.id for run in runs}
         if (last_executed is None or last_executed.status != job.status
                 or last_executed.step_run_id not in run_ids):
             raise ValueError("Job stopping result is not from this JobAttempt")
@@ -541,7 +541,7 @@ class JobAttemptRepository:
         now = session.scalar(select(func.clock_timestamp()))
         if attempt.lease_expires_at is None or attempt.lease_expires_at <= now:
             raise ValueError("Execution lease has expired")
-        if now < attempt.started_at or any(row[4] > now for row in runs):
+        if now < attempt.started_at or any(run.ended_at > now for run in runs):
             raise ValueError("JobAttempt end time precedes execution history")
 
         attempt.status = final_status
