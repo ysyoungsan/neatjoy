@@ -20,13 +20,16 @@ from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import JobAttemptRepository
 from backend_core.repositories.job_discovery import JobDiscoveryRepository
 from backend_core.repositories.step_run import StepRunRepository
+from backend_core.repositories.ticket import TicketRepository
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.workflow import StepResult, WorkflowDefinition
+from flows.job_flow import JobFlow
+from services.job_recovery import JobRecoveryService
 
 from .test_job_attempt_integration import (
-    _assert_rejected, _claim, _end, _finalise_arguments, _manual_block, _new_claim_case,
-    _ownership, _renew, _seed_unclaimed_job, _snapshot, _start_arguments, _validation_result,
-    unclaimed_job,
+    _assert_rejected, _claim, _end, _expire_lease, _finalise_arguments, _finish_steps,
+    _manual_block, _new_claim_case, _ownership, _renew, _seed_unclaimed_job, _snapshot,
+    _start_arguments, _validation_result, unclaimed_job,
 )
 
 
@@ -61,6 +64,13 @@ def _finish(session, case, started, result):
     ))
 
 
+def _release(session, case, version, *, stopping=False):
+    _expire_lease(session, case)
+    service = JobRecoveryService(session, JobFlow().determine_eligible_step)
+    release = service.finalise_pending_attempt if stopping else service.finalise_expired_attempt_without_running_step
+    release(ticket_id=case.ticket_id, job_attempt_id=case.attempt_id, expected_state_version=version)
+
+
 def _repair(session, case, source=None, *, resolution="expired_ownership_released", ticket=None):
     """Seed the committed decision a separate recovery transaction would record."""
     now = session.scalar(select(func.clock_timestamp()))
@@ -88,8 +98,11 @@ def test_resume_after_ownership_release_keeps_snapshot(db_session, unclaimed_job
         if between_steps:
             started = _start(db_session, case, last.state_version)
             last = _finish(db_session, case, started, _validation_result())
-        _repair(db_session, case)
+        _release(db_session, case, last.state_version)
 
+    found = _discover(db_session, case)
+    assert found["expected_previous_attempt_id"] == case.attempt_id
+    assert found["expected_state_version"] == last.state_version
     before = _snapshot(db_session, case)
     with db_session.begin():
         resumed = _resume(db_session, next_case, case.attempt_id, last.state_version)
@@ -108,6 +121,29 @@ def test_resume_after_ownership_release_keeps_snapshot(db_session, unclaimed_job
         if between_steps:
             done = _finish(db_session, next_case, started, StepResult(status="completed"))
             assert _end(db_session, next_case, done.state_version).status == "completed"
+
+
+@pytest.mark.parametrize("stopping", ["completed", "declined", "failed"])
+def test_release_preserves_terminal_result_for_ticket_closure(db_session, unclaimed_job, stopping):
+    case = unclaimed_job
+    with db_session.begin():
+        claim = _claim(db_session, case)
+    last, _ = _finish_steps(db_session, case, claim.state_version, stopping)
+    before = _snapshot(db_session, case)
+    with db_session.begin():
+        _release(db_session, case, last.state_version, stopping=True)
+    assert _discover(db_session, case) is None
+    after = _snapshot(db_session, case)
+    for table in ("states", "step_runs", "job_outputs"):
+        assert before[table] == after[table]
+    assert after["job_attempts"][0]["recovery_json"]["resolution"] == "expired_ownership_released"
+    reason = "unable_to_complete" if stopping == "failed" else stopping
+    with db_session.begin():
+        closed = TicketRepository(db_session).finalise_ticket(
+            case.ticket_id, expected_state_version=last.state_version, closure_reason=reason,
+            verify_decision=lambda *_: stopping == "failed",
+        )
+        assert closed.data["ticket"]["closure_reason"] == reason
 
 
 @pytest.mark.parametrize("fault,message", [
@@ -167,9 +203,9 @@ def test_resume_requires_latest_attempt_even_when_version_unchanged(db_session, 
     second, third = _next(first), _next(first)
     with db_session.begin():
         _claim(db_session, first)
-        _repair(db_session, first)
+        _release(db_session, first, 2)
         _resume(db_session, second, first.attempt_id, 2)
-        _repair(db_session, second)
+        _release(db_session, second, 2)
     _assert_rejected(db_session, first, lambda: _resume(
         db_session, third, first.attempt_id, 2,
     ), "Previous JobAttempt mismatch")
@@ -233,13 +269,17 @@ def test_retry_survives_another_expiry_before_start(db_session):
         case = _custom_case(db_session, {"recovery": {"policy": "retry", "max_retries": 1}})
         _claim(db_session, case)
         first = _start(db_session, case, 2)
-        _repair(db_session, case, first, resolution="step_retry_allowed")
-        _retry_state(db_session, case, first)
+        _expire_lease(db_session, case)
+        service = JobRecoveryService(db_session, JobFlow().determine_eligible_step,
+                                     supports_retry=lambda key: key == "validate_request")
+        service.finalise_expired_attempt_with_running_step(
+            ticket_id=case.ticket_id, job_attempt_id=case.attempt_id, expected_state_version=first.state_version,
+        )
     second, third = _next(case), _next(case)
     checks = dict(supports_retry=lambda key: key == "validate_request")
     with db_session.begin():
         _resume(db_session, second, case.attempt_id, 4, **checks)
-        _repair(db_session, second)
+        _release(db_session, second, 4)
     _assert_rejected(db_session, case, lambda: _resume(
         db_session, third, second.attempt_id, 4,
     ), "Step retry is not permitted")
@@ -252,7 +292,7 @@ def test_retry_survives_another_expiry_before_start(db_session):
         assert db_session.get(StepRun, first.step_run_id).status == "failed"
 
 
-def _input_wait(session, case):
+def _input_wait(session, case, *, expired=False):
     _claim(session, case)
     started = _start(session, case, 2)
     now = session.scalar(select(func.clock_timestamp()))
@@ -260,22 +300,26 @@ def _input_wait(session, case):
                            status="responded", response_json={"answer": "Yes"}, responded_at=now)
     session.add(request)
     waiting = _finish(session, case, started, StepResult(status="waiting"))
-    _end(session, case, waiting.state_version)
+    if expired:
+        _release(session, case, waiting.state_version, stopping=True)
+    else:
+        _end(session, case, waiting.state_version)
     return request.id
 
 
-@pytest.mark.parametrize("problem", [None, "pending", "cancelled", "no_data", "other", "missing", "expired_owner"])
+@pytest.mark.parametrize("problem", [
+    None, "pending", "cancelled", "no_data", "other", "missing", "expired_owner", "legacy_expiry",
+])
 def test_only_exact_responded_input_resumes(db_session, problem):
     with db_session.begin():
         case = _custom_case(db_session, {"type": "input_request"})
-        response = _input_wait(db_session, case)
+        response = _input_wait(db_session, case, expired=problem in ("expired_owner", "legacy_expiry"))
         request = db_session.get(InputRequest, response)
         if problem in ("pending", "cancelled"):
             request.status = problem
         if problem == "no_data":
             request.response_json = None
-        if problem == "expired_owner":
-            _repair(db_session, case)
+        if problem == "legacy_expiry":
             db_session.get(JobAttempt, case.attempt_id).recovery_json = None
     candidate = _next(case)
     found = _discover(db_session, case)
@@ -283,7 +327,7 @@ def test_only_exact_responded_input_resumes(db_session, problem):
         assert found is None
     else:
         assert found["wait_response_id"] == response
-    if problem not in (None, "expired_owner"):
+    if problem not in (None, "expired_owner", "legacy_expiry"):
         response = uuid4() if problem == "other" else None if problem == "missing" else response
         _assert_rejected(db_session, case, lambda: _resume(
             db_session, candidate, case.attempt_id, 4, response,
@@ -330,7 +374,7 @@ def test_interruption_after_reserving_response_before_step_start(db_session):
         response = _input_wait(db_session, first)
         second, third = _next(first), _next(first)
         accepted = _resume(db_session, second, first.attempt_id, 4, response)
-        _repair(db_session, second)
+        _release(db_session, second, accepted.state_version)
     found = _discover(db_session, first)
     assert found["expected_previous_attempt_id"] == second.attempt_id
     assert found["expected_state_version"] == 5 and found["wait_response_id"] == response

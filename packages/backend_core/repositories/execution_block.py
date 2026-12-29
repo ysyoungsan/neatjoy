@@ -132,10 +132,14 @@ class ExecutionBlockRepository:
         Preserve diagnostics and recovery accounting in durable history before
         commit. Clearing is not itself permission to start or replay a Step.
         """
+        self.stage_clear_execution_block(ticket_id, expected_block)
+        self._session.flush()
+
+    def stage_clear_execution_block(self, ticket_id: UUID, expected_block: ExecutionBlock) -> None:
+        """Check the locked block before staging a repair and flush all changes together later."""
         ticket = self._require_expected_block(ticket_id, expected_block)
         # JSONB(none_as_null=True) on Ticket maps this to SQL NULL.
         ticket.execution_block = None
-        self._session.flush()
 
     def verify_execution_block(self, ticket_id: UUID, expected_block: ExecutionBlock) -> None:
         """Require the exact locked block to remain present without changing it.

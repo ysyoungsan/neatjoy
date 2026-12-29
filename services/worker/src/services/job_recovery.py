@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, get_args
 from uuid import UUID, uuid4
 
@@ -12,7 +12,9 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.job_attempt import JobAttempt
+from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
+from backend_core.repositories.claim import can_retry_step, check_attempts, read_recovery_resolution
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryDiscoveryPage, RecoveryRepository
@@ -20,7 +22,7 @@ from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.statuses import ExecutionStatus
-from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 from schemas import RecoveryAssessment, RecoveryDisposition
 
 if TYPE_CHECKING:
@@ -35,13 +37,15 @@ class _RecoveryInspection:
     attempt: JobAttempt | None = None
     runs: tuple[StepRun, ...] = ()
     now: datetime | None = None
+    step: StepDefinition | None = None
 
 
 @dataclass(frozen=True)
 class _LockedRecoveryPlan:
     """Validated latest State and routing under the Ticket lock."""
 
-    version: int
+    state: State
+    workflows: dict[UUID, WorkflowDefinition]
     progress: StateData
     selected: dict[UUID, tuple[UUID, StepProgress]]
     decisions: dict[UUID, RoutingDecision]
@@ -70,11 +74,13 @@ class JobRecoveryService:
         self,
         session: Session,
         determine_eligible_step: Callable[[WorkflowDefinition, JobProgress], RoutingDecision],
+        *, supports_retry: Callable[[str], bool] | None = None,
     ):
         self._session = session
         self._blocks = ExecutionBlockRepository(session)
         self._repository = RecoveryRepository(session)
         self._determine_eligible_step = determine_eligible_step
+        self._supports_retry = supports_retry
 
     def discover_candidates(
         self, *, limit: int, after_ticket_id: UUID | None = None,
@@ -120,8 +126,8 @@ class JobRecoveryService:
     ) -> FinalisedJobAttempt:
         """Close an expired Attempt before the first Step or between Steps.
 
-        Preserve State and StepRuns. Keep the Ticket blocked until the
-        interrupted ownership has been resolved.
+        Record the release on this Attempt. Normal execution can then
+        claim the same State version and recheck the next idle Step.
         """
         return self._finalise_expired_attempt(
             ticket_id=ticket_id, job_attempt_id=job_attempt_id,
@@ -138,13 +144,30 @@ class JobRecoveryService:
     ) -> FinalisedJobAttempt:
         """Close an expired Attempt and its selected unfinished StepRun.
 
-        Keep the logical Job/Step running and preserve the source StepRun ID.
-        Lease expiry alone cannot establish the outcome of a business effect.
+        Authorise a safe immediate retry or retain the exact block for
+        delayed retry, reconciliation or owner review. Never dispatch a Step.
         """
         return self._finalise_expired_attempt(
             ticket_id=ticket_id, job_attempt_id=job_attempt_id,
             expected_state_version=expected_state_version,
             disposition="expired_attempt_with_running_step",
+        )
+
+    def resolve_step_retry(self, *, ticket_id: UUID, block_id: UUID) -> int:
+        """Recheck a due Step block under lock and return the repaired State version."""
+        if not isinstance(ticket_id, UUID) or not isinstance(block_id, UUID):
+            raise TypeError("ticket_id and block_id must be UUIDs")
+        if self._session.new or self._session.dirty or self._session.deleted:
+            raise RuntimeError("A clean Session is required for recovery finalisation")
+        block = self._blocks.get_execution_block(ticket_id, for_update=True)
+        if block is None or block.id != block_id or block.policy != "retry" or block.source_step_run_id is None:
+            raise ValueError("Expected Step retry block is no longer present")
+        plan = self._load_locked_plan(ticket_id)
+        if isinstance(plan, RecoveryAssessment):
+            raise ValueError(f"Step retry is not permitted: {plan.disposition}")
+        return self._repository.resolve_step_retry(
+            block=block, state=plan.state, progress=plan.progress, workflows=plan.workflows,
+            supports_retry=self._supports_retry,
         )
 
     def _finalise_expired_attempt(
@@ -171,36 +194,53 @@ class JobRecoveryService:
             raise ValueError("Recovery JobAttempt mismatch")
         if finding.state_version != expected_state_version:
             raise ValueError("State version mismatch")
-        # The private inspection retains the exact ORM rows and DB time from
-        # the assessment. Locks remain held; no second history query is needed.
+        # Keep the inspected rows locked through the entire transition.
         attempt, now = inspection.attempt, inspection.now
         if attempt is None or now is None or finding.error is None:
             raise RuntimeError("Incomplete locked recovery inspection")
-        if disposition == "expired_attempt_pending_finalisation":
-            return self._repository.stage_expired_attempt_finalisation(
+        if disposition in ("expired_attempt_pending_finalisation", "expired_attempt_without_running_step"):
+            if disposition == "expired_attempt_without_running_step" and (
+                finding.job_id is None or finding.step_key is None or finding.source_step_run_id is not None
+            ):
+                raise RuntimeError("Incomplete locked Step-boundary inspection")
+            return self._repository.stage_ownership_release(
                 attempt, runs=inspection.runs, ended_at=now, error=finding.error,
+                stopping_point=disposition == "expired_attempt_pending_finalisation",
             )
 
-        if finding.job_id is None or finding.step_key is None:
-            raise RuntimeError("Incomplete locked recovery inspection")
-        if disposition == "expired_attempt_without_running_step":
-            if finding.source_step_run_id is not None:
-                raise RuntimeError("Incomplete locked Step-boundary inspection")
-            stage = self._repository.stage_expired_attempt_without_running_step
-        elif disposition == "expired_attempt_with_running_step":
-            if finding.source_step_run_id is None or finding.recovery_config is None:
-                raise RuntimeError("Incomplete locked running-Step inspection")
-            stage = self._repository.stage_expired_attempt_with_running_step
-        else:
-            raise RuntimeError("Unsupported recovery finalisation disposition")
+        if (disposition != "expired_attempt_with_running_step" or finding.job_id is None
+                or finding.step_key is None or finding.source_step_run_id is None or finding.recovery_config is None):
+            raise RuntimeError("Incomplete locked running-Step inspection")
 
-        # Cleanup alone cannot verify retry safety, remaining budgets or effects.
+        step = inspection.step
+        if step is None or step.key != finding.step_key:
+            raise RuntimeError("Missing interrupted Step definition")
+        policy = finding.recovery_config.policy
+        not_before = None
+        if policy == "retry":
+            # Only prior failures followed by a new run of this operation can
+            # consume a retry. Recheck their exact decisions before release.
+            used = sum(run.status == "failed" and run.operation_key == f"{attempt.job_id}:{step.key}"
+                       for run in inspection.runs)
+            if not can_retry_step(step, used, self._supports_retry):
+                policy = "manual"
+            elif finding.recovery_config.retry_delay_seconds:
+                try:
+                    not_before = now + timedelta(seconds=finding.recovery_config.retry_delay_seconds)
+                except OverflowError:
+                    # An unrepresentable delay must never become an immediate retry.
+                    policy = "manual"
         block = ExecutionBlock(
-            id=uuid4(), job_id=finding.job_id, step_key=finding.step_key,
+            id=uuid4(), job_id=finding.job_id, step_key=step.key,
             source_step_run_id=finding.source_step_run_id,
-            error=finding.error, policy="manual", created_at=now,
+            error=finding.error, policy=policy, created_at=now, not_before=not_before,
         )
-        return stage(attempt, ticket_id=ticket_id, runs=inspection.runs, ended_at=now, block=block)
+        result = self._repository.stage_expired_attempt_with_running_step(
+            attempt, ticket_id=ticket_id, runs=inspection.runs, ended_at=now, block=block,
+        )
+        if block.policy == "retry" and block.not_before is None:
+            self.resolve_step_retry(ticket_id=ticket_id, block_id=block.id)
+        return result
 
     def _inspect(self, ticket_id: UUID) -> _RecoveryInspection:
         if not self._session.in_transaction():
@@ -231,12 +271,13 @@ class JobRecoveryService:
             attempts, runs, now = self._repository.load_history(
                 {job.id for job in plan.progress.jobs}, set(plan.selected),
             )
-            attempt = self._validate_history(plan.progress, plan.selected, attempts, runs)
-            finding = self._classify(ticket_id, plan.version, plan.progress, plan.decisions, attempt, now)
-            return _RecoveryInspection(finding, attempt=attempt, runs=tuple(runs), now=now)
+            attempt = self._validate_history(plan.progress, plan.selected, attempts, runs, now)
+            finding = self._classify(ticket_id, plan.state.version, plan.progress, plan.decisions, attempt, now)
+            step = plan.decisions[attempt.job_id].step if attempt else None
+            return _RecoveryInspection(finding, attempt=attempt, runs=tuple(runs), now=now, step=step)
         except _InconsistentExecution as exc:
             return _RecoveryInspection(self._quarantine(
-                ticket_id, plan.version, "inconsistent_execution", str(exc),
+                ticket_id, plan.state.version, "inconsistent_execution", str(exc),
             ))
 
     def _load_locked_plan(self, ticket_id: UUID) -> _LockedRecoveryPlan | RecoveryAssessment:
@@ -278,7 +319,7 @@ class JobRecoveryService:
             selected, decisions = self._validate_progress(progress, workflows)
         except _InconsistentExecution as exc:
             return self._quarantine(ticket_id, version, "inconsistent_execution", str(exc))
-        return _LockedRecoveryPlan(version, progress, selected, decisions)
+        return _LockedRecoveryPlan(state, workflows, progress, selected, decisions)
 
     def _validate_progress(
         self, progress: StateData, workflows: dict[UUID, WorkflowDefinition],
@@ -351,7 +392,7 @@ class JobRecoveryService:
     @staticmethod
     def _validate_history(
         progress: StateData, selected: dict[UUID, tuple[UUID, StepProgress]],
-        attempts: list[JobAttempt], runs: list[StepRun],
+        attempts: list[JobAttempt], runs: list[StepRun], now: datetime,
     ) -> JobAttempt | None:
         jobs = {job.id: job for job in progress.jobs}
         attempts_by_id = {attempt.id: attempt for attempt in attempts}
@@ -391,8 +432,31 @@ class JobRecoveryService:
         running_jobs = [job for job in progress.jobs if job.status == "running"]
         if attempt is None:
             if running_jobs:
-                raise _InconsistentExecution("Running Job has no unfinished JobAttempt.")
+                # A boundary release leaves the running Job on the same State
+                # version. Only the latest Attempt can authorise continuation.
+                try:
+                    previous = check_attempts(progress, running_jobs[0], attempts)
+                    decision = read_recovery_resolution(previous, now) if previous is not None else None
+                except ValueError:
+                    raise _InconsistentExecution("Running Job has no unfinished JobAttempt or valid release.") from None
+                if (progress.ticket.status != "in_progress" or previous is None or decision is None
+                        or decision.resolution not in ("expired_ownership_released", "step_retry_allowed")):
+                    raise _InconsistentExecution("Invalid ownership release for running Job.")
+                own = [run for run in runs if run.job_attempt_id == previous.id]
+                if decision.resolution == "step_retry_allowed":
+                    source = next((run for run in own if run.id == decision.source_step_run_id), None)
+                    if (source is None or source.status != "failed"
+                            or (source.error_json or {}).get("code") != "lease_expired"
+                            or source.operation_key != f"{previous.job_id}:{source.step_key}"
+                            or not any(s.key == source.step_key and s.status == "idle" for s in running_jobs[0].steps)):
+                        raise _InconsistentExecution("Invalid Step retry resolution.")
+                    own.remove(source)
+                if any(run.status != "completed" or run.id not in selected for run in own):
+                    raise _InconsistentExecution("Invalid ownership release for running Job.")
             return None
+        numbers = [a.attempt_no for a in attempts if a.job_id == attempt.job_id]
+        if attempt.attempt_no != len(numbers) or attempt.attempt_no != max(numbers):
+            raise _InconsistentExecution("Unfinished JobAttempt is out of sequence.")
         job = jobs[attempt.job_id]
         if running_jobs and any(item.id != job.id for item in running_jobs):
             raise _InconsistentExecution("Unfinished JobAttempt belongs to a different Job.")

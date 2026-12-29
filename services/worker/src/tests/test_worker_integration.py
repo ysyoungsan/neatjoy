@@ -12,19 +12,22 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.input_request import InputRequest
+from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
 from config import WorkerConfig
 from executors.step_executor import MISSING_INPUT
+from flows.job_flow import JobFlow
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from managers.ticket_flow_manager import TicketFlowManager
+from services.job_recovery import JobRecoveryService
 from worker import Worker
 
 from .test_job_attempt_integration import (
-    _claim, _end, _finish_steps, _new_claim_case, _read_execution_rows,
+    _claim, _end, _expire_lease, _finish_steps, _new_claim_case, _read_execution_rows,
     _seed_ticket, _seed_unclaimed_job, _validation_result,
 )
-from .test_job_resumption import _finish, _repair, _start
+from .test_job_resumption import _finish, _release, _start
 
 
 pytestmark = pytest.mark.skipif(
@@ -47,12 +50,15 @@ def build(monkeypatch, postgres_engine):
     return create
 
 
-def _seed(engine, *, two_jobs=False, wait=False, initialised=True):
+def _seed(engine, *, two_jobs=False, wait=False, initialised=True, retry=False):
     # Each polling test can dispatch only its own synthetic Workflow.
     case = _new_claim_case(two_jobs=two_jobs)
     first, second = case.workflow.steps
     first.handler = f"validate_{case.suffix}"
     second.handler = f"quote_{case.suffix}"
+    if retry:
+        case.workflow.schema_version = 3
+        first.recovery = RecoveryConfig(policy="retry", max_retries=1)
     if wait:
         first.type = "input_request"
         first.inputs = [StepInput(key="answer", source="input_request", required=False)]
@@ -149,8 +155,9 @@ def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_en
     case = _seed(postgres_engine)
     with Session(postgres_engine) as session, session.begin():
         _claim(session, case)
-        _finish(session, case, _start(session, case, 2), _validation_result())
-        _repair(session, case)
+        last = _finish(session, case, _start(session, case, 2), _validation_result())
+    with Session(postgres_engine) as session, session.begin():
+        _release(session, case, last.state_version)
 
     second = Mock(return_value=StepResult(status="completed"))
     handlers = HandlerRegistry()
@@ -201,10 +208,25 @@ def test_stop_from_handler_drains_attempt_before_exit(postgres_engine, build):
     assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
-def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine):
-    case = _seed(postgres_engine)
+@pytest.mark.parametrize("retry", [False, True], ids=["new", "repaired"])
+def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, retry):
+    case = _seed(postgres_engine, retry=retry)
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
+    handlers = HandlerRegistry()
+    handlers.register(case.workflow.steps[0].handler, first, retry_safe=True)
+    handlers.register(case.workflow.steps[1].handler, second)
+    if retry:
+        with Session(postgres_engine) as session, session.begin():
+            _claim(session, case)
+            started = _start(session, case, 2)
+            _expire_lease(session, case)
+        with Session(postgres_engine) as session, session.begin():
+            service = JobRecoveryService(session, JobFlow().determine_eligible_step, supports_retry=handlers.supports_retry)
+            service.finalise_expired_attempt_with_running_step(
+                ticket_id=case.ticket_id, job_attempt_id=case.attempt_id, expected_state_version=started.state_version,
+            )
+        first.assert_not_called()
     ready = Barrier(2, timeout=15)
 
     class RacingManager(JobFlowManager):
@@ -215,7 +237,7 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine):
     def sweep(number):
         config = WorkerConfig(openai_api_key="")
         manager = RacingManager(
-            lambda: Session(postgres_engine), _registry(case, first, second),
+            lambda: Session(postgres_engine), handlers,
             worker_id=f"poller-{number}", config=config,
         )
         return Worker(TicketFlowManager(manager), config).poll_once()
@@ -224,8 +246,11 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine):
         assert list(pool.map(sweep, [1, 2])) == [True, True]
     first.assert_called_once_with({})
     second.assert_called_once_with({})
-    attempt, = _rows(postgres_engine, case)["job_attempts"]
-    assert attempt["status"] == "completed"
+    rows = _rows(postgres_engine, case)
+    attempts = sorted(rows["job_attempts"], key=lambda a: a["attempt_no"])
+    assert [a["status"] for a in attempts] == (["failed", "completed"] if retry else ["completed"])
+    assert len(rows["step_runs"]) == (3 if retry else 2)
+    assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
 def test_once_initialises_and_closes_pending_tickets_without_handlers(postgres_engine, monkeypatch):

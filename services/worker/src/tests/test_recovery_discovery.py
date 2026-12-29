@@ -14,6 +14,7 @@ from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.recovery import RecoveryCandidate, RecoveryRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
+from flows.job_flow import JobFlow
 from services.job_recovery import JobRecoveryService
 
 from .test_job_attempt_integration import (
@@ -77,6 +78,35 @@ def test_only_expired_unfinished_attempts_are_discovered_without_writes(db_sessi
         expected = RecoveryCandidate(case.ticket_id, "expired_attempt", job_attempt_id=case.attempt_id)
         assert _discover(db_session, case) == _discover(db_session, case) == expected
     assert _snapshot(db_session, case) == before
+
+
+def test_rolled_back_release_can_be_rediscovered_and_committed_once(db_session, unclaimed_job):
+    case = unclaimed_job
+    service = JobRecoveryService(db_session, JobFlow().determine_eligible_step)
+    with db_session.begin():
+        claim = _claim(db_session, case)
+        _expire_lease(db_session, case)
+    with db_session.begin():
+        candidate = _discover(db_session, case)
+    args = dict(ticket_id=candidate.ticket_id, job_attempt_id=candidate.job_attempt_id,
+                expected_state_version=claim.state_version)
+    release = service.finalise_expired_attempt_without_running_step
+    before = _snapshot(db_session, case)
+    with pytest.raises(RuntimeError, match="rollback"), db_session.begin():
+        release(**args)
+        assert _discover(db_session, case) is None
+        raise RuntimeError("rollback")
+    assert _snapshot(db_session, case) == before
+
+    with db_session.begin():
+        assert _discover(db_session, case) == candidate
+        release(**args)
+    after = _snapshot(db_session, case)
+    with db_session.begin():
+        assert _discover(db_session, case) is None
+    with pytest.raises(ValueError, match="recovery_not_required"), db_session.begin():
+        release(**args)
+    assert _snapshot(db_session, case) == after
 
 
 def test_ended_attempt_is_ignored_even_when_lease_time_has_passed(db_session, unclaimed_job):

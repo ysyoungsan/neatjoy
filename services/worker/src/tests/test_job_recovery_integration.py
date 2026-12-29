@@ -1,6 +1,5 @@
 """Lease ownership and interrupted execution against migrated PostgreSQL."""
 
-from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -8,6 +7,7 @@ from sqlalchemy import func, select
 
 from backend_core.db.models import JobAttempt, State, StepRun
 from backend_core.repositories.job_attempt import JobAttemptRepository
+from backend_core.schemas.recovery_resolution import RecoveryResolution
 from flows.job_flow import JobFlow
 from services.job_recovery import JobRecoveryService
 
@@ -37,7 +37,7 @@ def test_lease_renewal_requires_current_token(db_session, seeded_job):
 
 
 @pytest.mark.parametrize("during_step", [False, True], ids=["before_step", "during_step"])
-def test_expiry_blocks_without_creating_replacement_work(db_session, seeded_job, during_step, request):
+def test_expiry_only_blocks_an_interrupted_step(db_session, seeded_job, during_step, request):
     job = seeded_job
     service = JobRecoveryService(db_session, JobFlow().determine_eligible_step)
     run_id = request.getfixturevalue("constraint_step_run_id") if during_step else None
@@ -57,13 +57,19 @@ def test_expiry_blocks_without_creating_replacement_work(db_session, seeded_job,
 
     with db_session.begin():
         finding = service.assess(job.ticket_id)
-        assert finding.disposition == "execution_blocked"
-        assert finding.block.policy == "manual"
-        assert finding.block.source_step_run_id == run_id
         attempt = db_session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.job_id)).one()
         assert attempt.id == job.attempt_id and attempt.status == "failed"
         assert attempt.error_json["code"] == "lease_expired"
-        assert attempt.recovery_json is None
+        if during_step:
+            assert finding.disposition == "execution_blocked"
+            assert finding.block.policy == "manual"
+            assert finding.block.source_step_run_id == run_id
+            assert attempt.recovery_json is None
+        else:
+            assert finding.disposition == "recovery_not_required"
+            assert RecoveryResolution.model_validate(attempt.recovery_json) == RecoveryResolution(
+                resolution="expired_ownership_released", resolved_by="system", resolved_at=attempt.ended_at,
+            )
         runs = db_session.execute(
             select(StepRun.id, StepRun.status).where(StepRun.job_attempt_id == job.attempt_id)
         ).all()
@@ -93,7 +99,9 @@ def test_expiry_after_saved_wait_only_closes_attempt(db_session, seeded_job, con
 
     with db_session.begin():
         assert service.assess(job.ticket_id).disposition == "recovery_not_required"
-        assert db_session.get(JobAttempt, job.attempt_id).status == "failed"
+        attempt = db_session.get(JobAttempt, job.attempt_id)
+        assert attempt.status == "failed"
+        assert attempt.recovery_json["resolution"] == "expired_ownership_released"
         assert db_session.get(StepRun, constraint_step_run_id).status == "yielded"
         latest = db_session.scalar(
             select(State).where(State.ticket_id == job.ticket_id).order_by(State.version.desc()).limit(1)

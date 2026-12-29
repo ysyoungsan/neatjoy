@@ -1,5 +1,6 @@
 """Read-only recovery discovery and Ticket-scoped repair in the caller's transaction."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -17,7 +18,14 @@ from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.recovery_resolution import RecoveryResolution
+from backend_core.schemas.state import StateData, StepProgress
+from backend_core.schemas.workflow import WorkflowDefinition
 
+from .claim import (
+    check_attempts, check_history, entry_step, lock_attempts, lock_runs_and_outputs,
+    read_recovery_resolution,
+)
 from .execution_block import ExecutionBlockRepository
 from .job_attempt import FinalisedJobAttempt
 from .state import StateRepository
@@ -146,11 +154,10 @@ class RecoveryRepository:
         attempt_ids = {attempt.id for attempt in attempts}
         history_attempt_ids = {
             attempt.id for attempt in attempts
-            if attempt.status == "running" or attempt.ended_at is None
+            if attempt.status == "running" or attempt.ended_at is None or attempt.recovery_json is not None
         }
-        # Avoid loading unrelated historical StepRuns: selected lineage,
-        # unfinished runs anywhere on the Ticket and the current Attempt's
-        # complete history suffice for this assessment stage.
+        # Include unselected runs when checking an unfinished or recovered
+        # Attempt. A release cannot hide an interrupted Step.
         runs = list(self._session.scalars(
             select(StepRun).where(
                 StepRun.job_attempt_id.in_(attempt_ids),
@@ -166,58 +173,78 @@ class RecoveryRepository:
         now = self._session.scalar(select(func.clock_timestamp()))
         return attempts, runs, now
 
-    def stage_expired_attempt_finalisation(
+    def stage_ownership_release(
         self,
         attempt: JobAttempt,
         *,
         runs: tuple[StepRun, ...],
         ended_at: datetime,
         error: ErrorData,
+        stopping_point: bool,
     ) -> FinalisedJobAttempt:
-        """Persist cleanup authorised by a fresh, locked recovery inspection.
+        """Record a release at an idle Step boundary or after a saved result.
 
-        The caller MUST hold the Ticket, Attempt and relevant StepRun
-        locks, verify the block is absent, and establish that the Job's saved
-        stopping result belongs to this expired normal Attempt. The supplied
-        rows and ended_at must come from load_history in this transaction.
-        This write boundary does not establish recovery authority by itself.
+        The caller has verified State and the absence of a block under the
+        Ticket lock. Use the locked history and database time from load_history.
         """
         error_json, _ = self._validate_expired_attempt_end(
             attempt, runs=runs, ended_at=ended_at, error=error,
-            stopping_point=True,
+            stopping_point=stopping_point,
         )
+        attempt.recovery_json = RecoveryResolution(
+            resolution="expired_ownership_released", resolved_at=ended_at, resolved_by="system",
+        ).model_dump(mode="json")
         return self._close_expired_attempt(attempt, ended_at, error_json)
 
-    def stage_expired_attempt_without_running_step(
-        self,
-        attempt: JobAttempt,
-        *,
-        ticket_id: UUID,
-        runs: tuple[StepRun, ...],
-        ended_at: datetime,
-        block: ExecutionBlock,
-    ) -> FinalisedJobAttempt:
-        """Close an expired Attempt at a Step boundary and establish its block.
+    def resolve_step_retry(
+        self, *, block: ExecutionBlock, state: State, progress: StateData,
+        workflows: dict[UUID, WorkflowDefinition], supports_retry: Callable[[str], bool] | None,
+    ) -> int:
+        """Repair the selected interrupted Step under the caller's Ticket lock."""
+        if (block.policy != "retry" or block.source_step_run_id is None
+                or block.error.code != "lease_expired" or progress.ticket.status != "in_progress"):
+            raise ValueError("Expected an interrupted Step retry block")
+        repaired = progress.model_copy(deep=True)
+        job = next((item for item in repaired.jobs if item.id == block.job_id), None)
+        if job is None or job.status != "running":
+            raise ValueError("Retry block does not match the running Job")
+        index = next((i for i, step in enumerate(job.steps) if step.key == block.step_key), None)
+        if (index is None or job.steps[index].status != "running"
+                or job.steps[index].step_run_id != block.source_step_run_id):
+            raise ValueError("Retry block does not match the interrupted Step")
 
-        Caller MUST hold the Ticket, Attempt and relevant StepRun
-        locks, and verify the Job is running with an idle next Step and no
-        unfinished StepRun. The block identifies the next idle Step.
-        Flush the block and expired Attempt together.
-        """
-        if not isinstance(block, ExecutionBlock):
-            raise TypeError("block must be ExecutionBlock")
-        if (block.policy not in ("manual", "retry") or block.job_id != attempt.job_id
-                or block.step_key is None or block.source_step_run_id is not None
-                or block.created_at != ended_at):
-            raise ValueError("Invalid execution block for expired attempt without running Step")
-        error_json, _ = self._validate_expired_attempt_end(
-            attempt, runs=runs, ended_at=ended_at, error=block.error,
-            stopping_point=False,
+        attempts = lock_attempts(self._session, progress)
+        check_attempts(progress, None, attempts)
+        owner = max((a for a in attempts if a.job_id == job.id), key=lambda a: a.attempt_no)
+        runs, outputs = lock_runs_and_outputs(self._session, progress)
+        now = self._session.scalar(select(func.clock_timestamp()))
+        if now < (block.not_before or block.created_at):
+            raise ValueError("Step retry is not due")
+        source = next((run for run in runs if run.id == block.source_step_run_id), None)
+        if (source is None or source.job_attempt_id != owner.id or source.step_key != block.step_key
+                or source.status != "failed" or source.ended_at != owner.ended_at
+                or source.ended_at != block.created_at or source.error_json != owner.error_json
+                or source.error_json != block.error.model_dump(mode="json")
+                or read_recovery_resolution(owner, now) is not None):
+            raise ValueError("Retry block does not match the latest interrupted execution")
+
+        # Validate the proposed snapshot with the same rules as a normal claim
+        # before changing any persistent record. Only this Step returns to idle.
+        job.steps[index] = StepProgress(key=source.step_key, status="idle")
+        entries = {item.id: entry_step(workflows[item.workflow_id], item) for item in repaired.jobs}
+        decision = RecoveryResolution(
+            resolution="step_retry_allowed", source_step_run_id=source.id,
+            resolved_at=now, resolved_by="system",
         )
-        # Reuse the block repository's locked non-overwrite guard. Stage the
-        # block first; never leave a closed Attempt without a durable guard.
-        ExecutionBlockRepository(self._session).stage_execution_block(ticket_id, block)
-        return self._close_expired_attempt(attempt, ended_at, error_json)
+        check_history(
+            self._session, repaired, workflows, attempts, runs, outputs, entries, now,
+            supports_retry, None, proposed_retry=decision,
+        )
+        ExecutionBlockRepository(self._session).stage_clear_execution_block(state.ticket_id, block)
+        owner.recovery_json = decision.model_dump(mode="json")
+        snapshot = StateRepository(self._session).stage_next(state, repaired)
+        self._session.flush()
+        return snapshot.version
 
     def stage_expired_attempt_with_running_step(
         self,
@@ -278,6 +305,7 @@ class RecoveryRepository:
         # Validate the expired lease again before changing any history.
         if (
             attempt.status != "running" or attempt.ended_at is not None
+            or attempt.error_json is not None or attempt.recovery_json is not None
             or attempt.lease_expires_at is None
             or attempt.lease_expires_at > ended_at
         ):
@@ -301,6 +329,9 @@ class RecoveryRepository:
             raise ValueError("JobAttempt has missing or unfinished StepRun history")
         if not stopping_point and any(run.status != "completed" for run in ended_runs):
             raise ValueError("Unresolved Job requires completed StepRun history before the interrupted Step")
+        if any(run.status == "failed" and (run.error_json or {}).get("code") == "lease_expired"
+               for run in ended_runs):
+            raise ValueError("Ownership release cannot resolve an interrupted Step")
         if ended_at < attempt.started_at or any(
             run.started_at < attempt.started_at or run.started_at > ended_at
             or (run.ended_at is not None and (

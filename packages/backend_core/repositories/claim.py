@@ -148,14 +148,27 @@ def selected_wait(
     wait_id = None
     if job.status == "waiting":
         wait_id = next(s.step_run_id for s in job.steps if s.key == step.key)
-        if (previous is None or previous.status not in ("yielded", "failed") or previous.recovery_json is not None
-                or not any(r.id == wait_id and r.job_attempt_id == previous.id for r in runs)):
+        # check_history already verified any ownership release after a saved wait.
+        if (previous is None or previous.status not in ("yielded", "failed")
+                or not any(r.id == wait_id and r.job_attempt_id == previous.id and r.status == "yielded"
+                           for r in runs)):
             raise ValueError("Wait does not belong to the previous JobAttempt")
     elif reserved_run_id is not None:
-        # Crash after accepting a response but before starting its Step.
-        # Only the original reservation can be resumed at this version.
+        # Verify the snapshot immediately before reservation or repair. Both
+        # paths must recheck the response belonging to the original yield.
         prior = StateData.model_validate(before_data) if before_data is not None else None
-        if (prior is None or activate_job(prior, index, reserved_run_id) != progress):
+        if prior is None or index >= len(prior.jobs):
+            raise ValueError("Missing prior wait reservation")
+        if prior.jobs[index].status == "waiting":
+            prior = activate_job(prior, index, reserved_run_id)
+        else:
+            interrupted = next((s for s in prior.jobs[index].steps if s.key == step.key), None)
+            if (interrupted is None or interrupted.status != "running"
+                    or not any(r.id == interrupted.step_run_id and r.status == "failed"
+                               and r.operation_key == f"{job.id}:{step.key}" for r in runs)):
+                raise ValueError("Missing interrupted wait execution")
+            interrupted.status, interrupted.step_run_id = "idle", None
+        if prior != progress:
             raise ValueError("Missing prior wait reservation")
         wait_id = reserved_run_id
     return wait_id
@@ -194,14 +207,42 @@ def entry_step(
     return None
 
 
+def read_recovery_resolution(attempt: JobAttempt, now: datetime) -> RecoveryResolution | None:
+    """Validate the failed owner's lease and the timing of its recorded decision."""
+    if (attempt.status != "failed" or attempt.ended_at is None
+            or attempt.lease_expires_at > attempt.ended_at
+            or (attempt.error_json or {}).get("code") != "lease_expired"):
+        raise ValueError("Failed JobAttempt requires investigation")
+    if attempt.recovery_json is None:
+        return None
+    decision = RecoveryResolution.model_validate(attempt.recovery_json)
+    if not attempt.ended_at <= decision.resolved_at <= now:
+        raise ValueError("Invalid recovery resolution time")
+    return decision
+
+
+def can_retry_step(
+    step: StepDefinition, retries_used: int, supports_retry: Callable[[str], bool] | None,
+    *, reconciled: bool = False,
+) -> bool:
+    """Check the pinned limit and capability before authorising another execution."""
+    policy = step.get_recovery_config()
+    if retries_used >= policy.max_retries:
+        return False
+    if policy.policy == "reconcile":
+        return reconciled
+    return policy.policy == "retry" and supports_retry is not None and supports_retry(step.handler) is True
+
+
 def check_history(
     session: Session, progress: StateData, workflows: dict[UUID, WorkflowDefinition],
     attempts: list[JobAttempt], runs: list[StepRun], outputs: list[JobOutput],
     entries: dict[UUID, StepDefinition | None], now: datetime,
     supports_retry: Callable[[str], bool] | None,
     verify_reconciliation: VerifyReconciliation | None,
+    *, proposed_retry: RecoveryResolution | None = None,
 ) -> UUID | None:
-    """Check selected results and any previous executions of the next idle Step."""
+    """Validate normal execution evidence, including a proposed repair before it is written."""
     owners = {a.id: a for a in attempts}
     by_attempt = defaultdict(list)
     by_step = defaultdict(list)
@@ -228,31 +269,34 @@ def check_history(
             if jobs[attempt.job_id].status != "completed" or not own or any(r.status != "completed" for r in own):
                 raise ValueError("Invalid completed JobAttempt")
             continue
+        stops = [run for run in own if run.status != "completed"]
+        stop = stops[0] if len(stops) == 1 else None
+        saved_wait = stop is not None and stop.status == "yielded"
         if attempt.status == "yielded":
-            if sum(r.status == "yielded" for r in own) != 1 or any(r.status == "failed" for r in own):
+            if not saved_wait:
                 raise ValueError("Invalid yielded JobAttempt")
             continue
         # Only an explicit closure decision can reach this case. A definitive
         # failure is never an entry point for another normal claim.
         job = jobs[attempt.job_id]
-        if (job.status == "failed" and attempt.status == "failed" and attempt.recovery_json is None
-                and any(r.status == "failed" and r.id == s.step_run_id
-                        for r in own for s in job.steps if s.status == "failed")):
+        saved_failure = (
+            job.status == "failed" and stop is not None and stop.status == "failed"
+            and (stop.error_json or {}).get("code") != "lease_expired"
+            and any(s.status == "failed" and s.step_run_id == stop.id for s in job.steps)
+        )
+        if saved_failure and attempt.recovery_json is None:
             continue
-        if (attempt.lease_expires_at > attempt.ended_at
-                or (attempt.error_json or {}).get("code") != "lease_expired"):
-            raise ValueError("Failed JobAttempt requires investigation")
-        if attempt.recovery_json is None:
-            # Expiry after a saved wait/completion only releases ownership.
-            if ((sum(r.status == "yielded" for r in own) == 1 and all(r.status != "failed" for r in own)) or
-                    (job.status == "completed" and own and all(r.status == "completed" for r in own))):
+        decision = read_recovery_resolution(attempt, now)
+        if (decision is None and proposed_retry is not None and stop is not None
+                and proposed_retry.resolution == "step_retry_allowed" and proposed_retry.source_step_run_id == stop.id):
+            decision = proposed_retry
+        if decision is None:
+            # Older releases after a saved result have no recovery_json.
+            if saved_wait or (job.status == "completed" and own and not stops):
                 continue
             raise ValueError("Missing recovery resolution")
-        decision = RecoveryResolution.model_validate(attempt.recovery_json)
-        if not attempt.ended_at <= decision.resolved_at <= now:
-            raise ValueError("Invalid recovery resolution time")
         if decision.resolution == "expired_ownership_released":
-            if any(run.status != "completed" for run in own):
+            if stops and not (saved_wait or saved_failure):
                 raise ValueError("Ownership release cannot resolve an interrupted Step")
             continue
 
@@ -298,14 +342,14 @@ def check_history(
                     continue
                 if last.id not in retries:
                     raise ValueError("Idle Step has no verified retry decision")
-                policy = step.get_recovery_config()
-                decision = retries[last.id]
-                if (policy.policy == "manual" or sum(r.id in retries for r in history) > policy.max_retries
-                        or (now - last.ended_at).total_seconds() < policy.retry_delay_seconds
-                        or (policy.policy == "retry" and
-                            (supports_retry is None or supports_retry(step.handler) is not True))
-                        or (policy.policy == "reconcile" and decision.reconciliation_ticket_id is None)):
+                # Each earlier approved failure has a subsequent execution.
+                # The latest decision is still pending its first retry run.
+                used = sum(r.id in retries for r in history[:-1])
+                reconciled = retries[last.id].reconciliation_ticket_id is not None
+                if ((now - last.ended_at).total_seconds() < step.get_recovery_config().retry_delay_seconds
+                        or not can_retry_step(step, used, supports_retry, reconciled=reconciled)):
                     raise ValueError("Step retry is not permitted")
+                reserved_wait = next((r.id for r in reversed(history) if r.status == "yielded"), None)
                 continue
 
             status = "completed" if last.id in confirmed else last.status

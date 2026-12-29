@@ -709,11 +709,19 @@ Call [JobRecoveryService.discover_candidates](../services/worker/src/services/jo
 
 Discovery takes no row locks and changes no records. Before acting, recheck the candidate's Attempt or block ID and current evidence under the Ticket lock in a fresh transaction. The Worker polling loop still runs normal Ticket discovery only.
 
+#### Interrupted Step recovery
+
+Call `JobRecoveryService.finalise_expired_attempt_with_running_step` in a clean transaction with the Ticket ID, Attempt ID and expected State version. Supply `HandlerRegistry.supports_retry` when constructing the service. Recovery closes the original Attempt and StepRun as `failed` with `lease_expired` diagnostics. The pinned Workflow determines what happens next.
+
+- A `retry` Step requires an explicitly retry-safe handler and remaining `max_retries`. A missing or unsafe handler, exhausted limit, manual policy or unrepresentable delay leaves a manual block. A `reconcile` Step stays blocked for investigation.
+- A zero delay permits repair in the same transaction. For a positive `retry_delay_seconds`, the retry block stores `not_before` measured from the failed StepRun's end time. When discovery finds a due block, call `resolve_step_retry(ticket_id=..., block_id=...)` in a fresh transaction. Both paths recheck the exact block, source, ownership, policy, handler, budget and PostgreSQL time before release.
+- A successful repair records `step_retry_allowed` and the failed `source_step_run_id` on the original Attempt. It appends a State version resetting only that Step to `idle` and clears the block atomically. Normal execution rechecks eligibility and any reserved response before creating the next Attempt and StepRun with the original operation key.
+
 #### Migration and verification
 
 - Keep existing Alembic history. The State upgrade preserves each current row's ID, Ticket, version, data and creation time. It drops `updated_at` and its trigger and limits the application role to reading and inserting snapshots. Earlier overwritten versions cannot be reconstructed. Downgrade requires at most one snapshot per Ticket and restores `updated_at` from `created_at`.
 - Keep the policies `retry`, `reconcile` and `manual`. Use the current block for scheduling, the original Attempt's resolution for Job recovery limits and T2's investigation history for reconciliation limits. For Step retries, count a new committed StepRun following a failed run of the same operation with a verified retry decision. Exclude ordinary waits, duplicate notifications and crashes before Step start.
-- **Current Worker.** [JobRecoveryService](../services/worker/src/services/job_recovery.py) inspects leases and closes expired execution records. It preserves saved stopping results and places unresolved work on manual hold. Automatic resolution, retry accounting and reconciliation Tickets remain pending.
+- **Current Worker.** [JobRecoveryService](../services/worker/src/services/job_recovery.py) handles expired ownership and interrupted Step retries under the Ticket lock. Before or between Steps, or after a saved result, it records `lease_expired` and `expired_ownership_released` on the original failed Attempt. State, StepRuns and outputs stay unchanged in that case. Recovery polling and reconciliation Tickets remain pending.
 - **Before deployment.** Verify recovery counts across repeated crashes at one version. Before retiring any legacy rows, preserve outstanding delays, used budgets and historical evidence, including reconciliation target links needed for a rollback of `8482c6e65778`. Resolve or safely transfer active investigations.
 
 ## 10. Website and dashboard requirements
