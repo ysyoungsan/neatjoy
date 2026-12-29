@@ -16,10 +16,14 @@ from backend_core.schemas.statuses import TicketClosureReason
 from backend_core.schemas.ticket import JobPlan, TicketRequest
 
 from .claim import (
-    VerifyReconciliation, check_attempts, check_history, entry_step, load_workflows,
+    VerifyReconciliation, check_attempts, check_history, check_job_order, entry_step, load_workflows,
     lock_attempts, lock_runs_and_outputs,
 )
 from .state import StateRepository
+
+
+class InactiveTicketType(LookupError):
+    """A request cannot be accepted until its Ticket type is configured."""
 
 
 def automatic_closure(progress: StateData) -> TicketClosureReason | None:
@@ -48,6 +52,11 @@ class TicketRepository:
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
 
+    def request_data(self, request_key: str) -> dict | None:
+        """Read the original initiator before checking a reconciliation replay."""
+        self._require_transaction()
+        return self._session.scalar(select(Ticket.request_json).where(Ticket.request_key == request_key))
+
     def find_request(self, request: TicketRequest) -> Ticket | None:
         """Only return a replay of the same request, including all target references."""
         self._require_transaction()
@@ -75,7 +84,7 @@ class TicketRepository:
             select(TicketType.id).where(TicketType.key == key, TicketType.is_active).with_for_update(read=True)
         )
         if type_id is None:
-            raise LookupError("Active TicketType not found")
+            raise InactiveTicketType("Active TicketType not found")
         return type_id
 
     def insert_ticket(self, request: TicketRequest, ticket_type_id: UUID) -> Ticket:
@@ -128,6 +137,23 @@ class TicketRepository:
             if state.version != 1:
                 raise ValueError("An open Ticket requires version 1")
             progress.require_initial()
+        return progress
+
+    def current_job_progress(self, ticket_id: UUID, job_id: UUID) -> StateData:
+        """Validate the latest progress after the caller locks the source Ticket."""
+        self._require_transaction()
+        state = self._states.latest(ticket_id)
+        if state is None:
+            raise LookupError("State not found")
+        type_key = self._session.scalar(
+            select(TicketType.key).join_from(Ticket, TicketType, TicketType.id == Ticket.ticket_type_id)
+            .where(Ticket.id == ticket_id)
+        )
+        progress = self._validate_state(state, type_key, self._jobs(ticket_id))
+        index = next((i for i, job in enumerate(progress.jobs) if job.id == job_id), None)
+        if index is None:
+            raise ValueError("Job does not belong to this Ticket")
+        check_job_order(progress, index, state.version)
         return progress
 
     def initialise_ticket(self, ticket_id: UUID) -> State:

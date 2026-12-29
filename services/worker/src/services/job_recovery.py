@@ -18,11 +18,14 @@ from backend_core.repositories.claim import can_retry_step, check_attempts, read
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
 from backend_core.repositories.recovery import RecoveryCandidate, RecoveryDiscoveryPage, RecoveryRepository
+from backend_core.repositories.ticket import InactiveTicketType
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.reconciliation import RECONCILIATION_TYPE
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
+from backend_core.services.ticket_service import TicketService
 from schemas import RecoveryAssessment, RecoveryDisposition
 
 if TYPE_CHECKING:
@@ -38,6 +41,7 @@ class _RecoveryInspection:
     runs: tuple[StepRun, ...] = ()
     now: datetime | None = None
     step: StepDefinition | None = None
+    ticket_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,12 +79,14 @@ class JobRecoveryService:
         session: Session,
         determine_eligible_step: Callable[[WorkflowDefinition, JobProgress], RoutingDecision],
         *, supports_retry: Callable[[str], bool] | None = None,
+        automatic_reconciliation: bool = True,
     ):
         self._session = session
         self._blocks = ExecutionBlockRepository(session)
         self._repository = RecoveryRepository(session)
         self._determine_eligible_step = determine_eligible_step
         self._supports_retry = supports_retry
+        self._automatic_reconciliation = automatic_reconciliation
 
     def discover_candidates(
         self, *, limit: int, after_ticket_id: UUID | None = None,
@@ -94,12 +100,11 @@ class JobRecoveryService:
 
     def recover_candidate(
         self, candidate: RecoveryCandidate,
-    ) -> Literal["no_work", "resolved", "delayed", "manual", "reconcile"]:
+    ) -> Literal["no_work", "resolved", "delayed", "manual", "reconcile", "requested"]:
         """Recheck one discovery identity in a fresh transaction. The caller commits."""
         self._require_clean_session()
         if candidate.kind == "reconcile":
-            # Reconciliation needs a separate Ticket and verified evidence.
-            return "no_work"
+            return self._request_reconciliation(candidate.ticket_id, candidate.block_id)
 
         inspection = self._inspect(candidate.ticket_id)
         finding = inspection.assessment
@@ -121,7 +126,23 @@ class JobRecoveryService:
         _, block = self._stage_expired_attempt(inspection)
         if block is None:
             return "resolved"
-        return "delayed" if block.policy == "retry" else block.policy
+        if block.policy == "reconcile":
+            return self._request_reconciliation(candidate.ticket_id, block.id)
+        return "delayed" if block.policy == "retry" else "manual"
+
+    def _request_reconciliation(
+        self, ticket_id: UUID, block_id: UUID | None,
+    ) -> Literal["no_work", "reconcile", "requested"]:
+        if block_id is None or not self._automatic_reconciliation:
+            return "no_work"
+        try:
+            ticket = TicketService(self._session).create_reconciliation_ticket(
+                ticket_id=ticket_id, block_id=block_id, initiated_by="system",
+            )
+        except InactiveTicketType:
+            # Keep a newly staged hold durable. Discovery retries after setup.
+            return "reconcile"
+        return "requested" if ticket is not None else "no_work"
 
     def _require_clean_session(self) -> None:
         if self._session.new or self._session.dirty or self._session.deleted:
@@ -259,6 +280,10 @@ class JobRecoveryService:
             raise RuntimeError("Missing interrupted Step definition")
         policy = finding.recovery_config.policy
         not_before = None
+        if policy == "reconcile" and (
+            not self._automatic_reconciliation or inspection.ticket_type == RECONCILIATION_TYPE
+        ):
+            policy = "manual"
         if policy == "retry":
             # Only prior failures followed by a new run of this operation can
             # consume a retry. Recheck their exact decisions before release.
@@ -317,7 +342,9 @@ class JobRecoveryService:
             attempt = self._validate_history(plan.progress, plan.selected, attempts, runs, now)
             finding = self._classify(ticket_id, plan.state.version, plan.progress, plan.decisions, attempt, now)
             step = plan.decisions[attempt.job_id].step if attempt else None
-            return _RecoveryInspection(finding, attempt=attempt, runs=tuple(runs), now=now, step=step)
+            return _RecoveryInspection(
+                finding, attempt=attempt, runs=tuple(runs), now=now, step=step, ticket_type=plan.progress.ticket.type,
+            )
         except _InconsistentExecution as exc:
             return _RecoveryInspection(self._quarantine(
                 ticket_id, plan.state.version, "inconsistent_execution", str(exc),

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, call
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -15,7 +16,8 @@ from backend_core.db.models.input_request import InputRequest
 from backend_core.schemas.execution_block import ExecutionBlock
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
-from config import WorkerConfig
+from backend_core.services.ticket_service import TicketService
+from config import RecoveryBudgetConfig, WorkerConfig
 from executors.step_executor import MISSING_INPUT
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
@@ -26,7 +28,9 @@ from .test_job_attempt_integration import (
     _seed_ticket, _seed_unclaimed_job, _validation_result,
 )
 from .test_job_resumption import _finish, _start
-from .test_step_retry_recovery import _make_due
+from .test_reconciliation_ticket import _configure, _investigation
+from .test_recovery_discovery import _discover
+from .test_step_retry_recovery import _make_due, _recover, _service
 
 
 pytestmark = pytest.mark.skipif(
@@ -42,8 +46,8 @@ def build(monkeypatch, postgres_engine):
     monkeypatch.syspath_prepend(str(WORKER_ROOT))
     from src.app import build_worker
 
-    def create(handlers, **kwargs):
-        config = WorkerConfig(openai_api_key="", poll_batch_size=3)
+    def create(handlers, *, recovery_budget=RecoveryBudgetConfig(), **kwargs):
+        config = WorkerConfig(openai_api_key="", poll_batch_size=3, recovery_budget=recovery_budget)
         return build_worker(postgres_engine, config, handlers=handlers, **kwargs)
 
     return create
@@ -247,20 +251,81 @@ def test_poll_defers_retry_until_due_then_executes_once(postgres_engine, build):
     second.assert_called_once_with({})
 
 
-@pytest.mark.parametrize("policy,hold", [("retry", "manual"), ("manual", "manual"), ("reconcile", "reconcile")])
-def test_poll_keeps_unresolved_steps_blocked(postgres_engine, build, policy, hold):
+@pytest.mark.parametrize("policy", ["retry", "manual", "reconcile"])
+def test_poll_keeps_unresolved_steps_blocked(postgres_engine, build, policy):
     case = _seed(postgres_engine, recovery=RecoveryConfig(policy=policy, max_retries=int(policy == "retry")))
     started = _interrupt_step(postgres_engine, case)
     first, second = Mock(), Mock()
-    worker = build(_registry(case, first, second))
+    worker = build(_registry(case, first, second), recovery_budget=RecoveryBudgetConfig(reconciliation_max_attempts=0))
     assert not worker.poll_once()
     held = _rows(postgres_engine, case)
     block = ExecutionBlock.model_validate(held["tickets"][0]["execution_block"])
-    assert block.policy == hold and block.source_step_run_id == started.step_run_id
+    assert block.policy == "manual" and block.source_step_run_id == started.step_run_id
     assert held["job_attempts"][0]["recovery_json"] is None
     assert held["states"][-1]["version"] == started.state_version
     assert worker.poll_once()
     assert _rows(postgres_engine, case) == held
+    first.assert_not_called()
+    second.assert_not_called()
+
+
+def _race_requests(engine, case, started):
+    with Session(engine) as session:
+        service = _service(session)
+        _recover(session, service, case, started)
+        with session.begin():
+            candidate = _discover(session, case)
+            block = service.assess(case.ticket_id).block
+    ready = Barrier(2, timeout=15)
+
+    def request(initiator):
+        with Session(engine) as session, session.begin():
+            ready.wait()
+            if initiator == "owner":
+                return TicketService(session).create_reconciliation_ticket(
+                    ticket_id=case.ticket_id, block_id=block.id,
+                    initiated_by="owner", owner_id=uuid4(), verify_owner=lambda *_: True,
+                ).id
+            assert _service(session).recover_candidate(candidate) == "requested"
+            return _investigation(session, block).id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        system_ticket, owner_ticket = pool.map(request, ["system", "owner"])
+    assert system_ticket == owner_ticket
+
+
+@pytest.mark.parametrize("race", [False, True], ids=["same_sweep", "concurrent_owner"])
+def test_poll_runs_only_the_reconciliation_ticket(postgres_engine, build, race):
+    case = _seed(postgres_engine, recovery=RecoveryConfig(policy="reconcile"))
+    started = _interrupt_step(postgres_engine, case)
+    with Session(postgres_engine) as session, session.begin():
+        _configure(session)
+    if race:
+        _race_requests(postgres_engine, case, started)
+
+    first, second = Mock(), Mock()
+    handlers = _registry(case, first, second)
+    investigate = Mock(return_value=StepResult(status="completed"))
+    handlers.register("reconcile_step", investigate)
+    worker = build(handlers)
+    assert worker.poll_once()
+    held = _rows(postgres_engine, case)
+    block = ExecutionBlock.model_validate(held["tickets"][0]["execution_block"])
+    assert block.policy == "reconcile" and block.source_step_run_id == started.step_run_id
+    assert held["job_attempts"][0]["recovery_json"] is None
+    assert held["states"][-1]["version"] == started.state_version
+    with Session(postgres_engine) as session:
+        ticket = _investigation(session, block)
+        rows = _read_execution_rows(session, ticket.id)
+        assert rows["states"][0]["version"] == 1
+        assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
+        assert len(rows["job_attempts"]) == len(rows["step_runs"]) == 1
+        assert rows["step_runs"][0]["id"] != started.step_run_id
+        assert investigate.call_args.args[0]["ticket_progress"]["id"] == str(ticket.id)
+        assert _discover(session, case) is None
+    assert worker.poll_once()
+    assert _rows(postgres_engine, case) == held
+    investigate.assert_called_once()
     first.assert_not_called()
     second.assert_not_called()
 

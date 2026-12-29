@@ -80,9 +80,15 @@ class Worker:
         except Exception as error:
             logger.error("Ticket %s recovery failed (%s)", candidate.ticket_id, type(error).__name__)
             return False
-        if outcome in ("manual", "reconcile"):
+        if outcome == "reconcile":
+            logger.warning("Ticket %s needs an active reconciliation TicketType", candidate.ticket_id)
+            return False
+        if outcome == "manual":
             logger.warning("Ticket %s needs %s recovery", candidate.ticket_id, outcome)
             return False
+        if outcome == "requested":
+            logger.info("Ticket %s reconciliation requested", candidate.ticket_id)
+            return True
         if outcome != "no_work":
             logger.info("Ticket %s recovery %s", candidate.ticket_id, outcome)
         return True

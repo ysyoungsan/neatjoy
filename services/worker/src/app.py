@@ -61,7 +61,10 @@ def build_worker(
                      "set_config('statement_timeout', :timeout, true)"),
                 {"timeout": f"{config.database_timeout_seconds * 1000}ms"},
             )
-            yield JobRecoveryService(session, route, supports_retry=handlers.supports_retry)
+            yield JobRecoveryService(
+                session, route, supports_retry=handlers.supports_retry,
+                automatic_reconciliation=config.recovery_budget.reconciliation_max_attempts > 0,
+            )
 
     return Worker(TicketFlowManager(jobs), config, recovery=recovery)
 

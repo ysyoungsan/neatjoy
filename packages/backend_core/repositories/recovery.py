@@ -7,23 +7,25 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.ticket import Ticket
+from backend_core.db.models.ticket_type import TicketType
 from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.reconciliation import RECONCILIATION_TYPE
 from backend_core.schemas.recovery_resolution import RecoveryResolution
-from backend_core.schemas.state import StateData, StepProgress
+from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.workflow import WorkflowDefinition
 
 from .claim import (
-    check_attempts, check_history, entry_step, lock_attempts, lock_runs_and_outputs,
+    check_attempts, check_history, entry_step, load_workflows, lock_attempts, lock_runs_and_outputs,
     read_recovery_resolution,
 )
 from .execution_block import ExecutionBlockRepository
@@ -87,9 +89,26 @@ class RecoveryRepository:
         now = func.statement_timestamp()
         # An expired Attempt can still need cleanup after a saved terminal result.
         expired = Ticket.execution_block.is_(None) & (JobAttempt.lease_expires_at <= now)
+        # An investigation can outlive many sweeps. Its unique request key
+        # remains reserved even after the investigation itself has closed.
+        investigation = aliased(Ticket)
+        block = Ticket.execution_block
+        requested = (
+            select(investigation.id)
+            .join(TicketType, TicketType.id == investigation.ticket_type_id)
+            .where(
+                investigation.request_key == RECONCILIATION_TYPE + ":" + block["id"].as_string(),
+                TicketType.key == RECONCILIATION_TYPE,
+                investigation.request_json["source_ticket_id"].as_string() == cast(Ticket.id, String),
+                investigation.request_json["execution_block_id"].as_string() == block["id"].as_string(),
+                investigation.request_json["source_job_id"].as_string() == block["job_id"].as_string(),
+                investigation.request_json["source_step_run_id"].as_string() == block["source_step_run_id"].as_string(),
+            ).correlate(Ticket).exists()
+        )
+        policy = block["policy"].as_string()
         automatic_block = (
             JobAttempt.id.is_(None)
-            & Ticket.execution_block["policy"].as_string().in_(("retry", "reconcile"))
+            & ((policy == "retry") | ((policy == "reconcile") & ~requested))
             & latest_status.in_(("open", "in_progress"))
         )
         query = (
@@ -196,44 +215,74 @@ class RecoveryRepository:
         ).model_dump(mode="json")
         return self._close_expired_attempt(attempt, ended_at, error_json)
 
+    @staticmethod
+    def _interrupted_step(
+        block: ExecutionBlock, progress: StateData, attempts: list[JobAttempt], runs: list[StepRun], now: datetime,
+    ) -> tuple[JobAttempt, JobProgress, int]:
+        """Match a locked block to the selected Step and its latest failed owner."""
+        if (block.source_step_run_id is None or block.error.code != "lease_expired"
+                or progress.ticket.status != "in_progress"):
+            raise ValueError("Expected an interrupted StepRun")
+        job = next((item for item in progress.jobs if item.id == block.job_id), None)
+        if job is None or job.status != "running":
+            raise ValueError("StepRun block does not match the running Job")
+        index = next((i for i, step in enumerate(job.steps) if step.key == block.step_key), None)
+        if (index is None or job.steps[index].status != "running"
+                or job.steps[index].step_run_id != block.source_step_run_id):
+            raise ValueError("Block does not match the interrupted StepRun")
+
+        check_attempts(progress, None, attempts)
+        owner = max((a for a in attempts if a.job_id == job.id), key=lambda a: a.attempt_no)
+        source = next((run for run in runs if run.id == block.source_step_run_id), None)
+        if (source is None or source.job_attempt_id != owner.id or source.step_key != block.step_key
+                or source.operation_key != f"{job.id}:{block.step_key}"
+                or source.status != "failed" or source.ended_at != owner.ended_at
+                or not owner.started_at <= source.started_at <= source.ended_at
+                or source.ended_at != block.created_at or source.error_json != owner.error_json
+                or source.error_json != block.error.model_dump(mode="json")
+                or read_recovery_resolution(owner, now) is not None):
+            raise ValueError("Block does not match the latest interrupted StepRun")
+        return owner, job, index
+
+    def reconciliation_source(self, block: ExecutionBlock, progress: StateData) -> UUID | None:
+        """The caller holds the Ticket lock. Only a due, unresolved interruption qualifies."""
+        attempts = lock_attempts(self._session, progress)
+        runs, _ = lock_runs_and_outputs(self._session, progress)
+        now = self._session.scalar(select(func.clock_timestamp()))
+        if now < (block.not_before or block.created_at):
+            return None
+        owner, job, index = self._interrupted_step(block, progress, attempts, runs, now)
+        workflow = load_workflows(self._session, {job.workflow_id})[job.workflow_id]
+        # Replay the route up to the interrupted Step on a private copy.
+        replay = job.model_copy(deep=True)
+        replay.steps[index] = StepProgress(key=block.step_key, status="idle")
+        step = entry_step(workflow, replay)
+        if step is None or step.key != block.step_key:
+            raise ValueError("Interrupted Step does not match the pinned route")
+        if block.policy == "reconcile" and step.get_recovery_config().policy != "reconcile":
+            raise ValueError("Pinned Step does not allow automatic reconciliation")
+        return owner.id
+
     def resolve_step_retry(
         self, *, block: ExecutionBlock, state: State, progress: StateData,
         workflows: dict[UUID, WorkflowDefinition], supports_retry: Callable[[str], bool] | None,
     ) -> int:
         """Repair the selected interrupted Step under the caller's Ticket lock."""
-        if (block.policy != "retry" or block.source_step_run_id is None
-                or block.error.code != "lease_expired" or progress.ticket.status != "in_progress"):
+        if block.policy != "retry":
             raise ValueError("Expected an interrupted Step retry block")
-        repaired = progress.model_copy(deep=True)
-        job = next((item for item in repaired.jobs if item.id == block.job_id), None)
-        if job is None or job.status != "running":
-            raise ValueError("Retry block does not match the running Job")
-        index = next((i for i, step in enumerate(job.steps) if step.key == block.step_key), None)
-        if (index is None or job.steps[index].status != "running"
-                or job.steps[index].step_run_id != block.source_step_run_id):
-            raise ValueError("Retry block does not match the interrupted Step")
-
         attempts = lock_attempts(self._session, progress)
-        check_attempts(progress, None, attempts)
-        owner = max((a for a in attempts if a.job_id == job.id), key=lambda a: a.attempt_no)
         runs, outputs = lock_runs_and_outputs(self._session, progress)
         now = self._session.scalar(select(func.clock_timestamp()))
         if now < (block.not_before or block.created_at):
             raise ValueError("Step retry is not due")
-        source = next((run for run in runs if run.id == block.source_step_run_id), None)
-        if (source is None or source.job_attempt_id != owner.id or source.step_key != block.step_key
-                or source.status != "failed" or source.ended_at != owner.ended_at
-                or source.ended_at != block.created_at or source.error_json != owner.error_json
-                or source.error_json != block.error.model_dump(mode="json")
-                or read_recovery_resolution(owner, now) is not None):
-            raise ValueError("Retry block does not match the latest interrupted execution")
-
+        repaired = progress.model_copy(deep=True)
+        owner, job, index = self._interrupted_step(block, repaired, attempts, runs, now)
         # Validate the proposed snapshot with the same rules as a normal claim
         # before changing any persistent record. Only this Step returns to idle.
-        job.steps[index] = StepProgress(key=source.step_key, status="idle")
+        job.steps[index] = StepProgress(key=block.step_key, status="idle")
         entries = {item.id: entry_step(workflows[item.workflow_id], item) for item in repaired.jobs}
         decision = RecoveryResolution(
-            resolution="step_retry_allowed", source_step_run_id=source.id,
+            resolution="step_retry_allowed", source_step_run_id=block.source_step_run_id,
             resolved_at=now, resolved_by="system",
         )
         check_history(

@@ -28,6 +28,27 @@ ReconciliationOutcome = Literal[
 _JSON_VALUE_ADAPTER = TypeAdapter(JsonValue)
 
 
+RECONCILIATION_TYPE = "reconciliation"
+
+
+class ReconciliationRequest(Contract):
+    """The exact interruption to investigate and whoever first requested it."""
+
+    source_ticket_id: RecordId
+    source_job_id: RecordId
+    source_job_attempt_id: RecordId
+    source_step_run_id: RecordId
+    execution_block_id: RecordId
+    initiated_by: Literal["system", "owner"]
+    owner_id: RecordId | None = None
+
+    @model_validator(mode="after")
+    def validate_initiator(self):
+        if (self.initiated_by == "owner") != (self.owner_id is not None):
+            raise ValueError("Only owner requests require an owner ID")
+        return self
+
+
 class ReconciliationEvidence(Contract):
     """A reference to evidence observed for an external or database operation.
 

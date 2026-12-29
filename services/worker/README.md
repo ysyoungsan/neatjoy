@@ -6,7 +6,7 @@ The [Worker](src/worker.py) polls PostgreSQL for Tickets ready for initialisatio
 
 Each sweep has two passes. Both follow all discovery pages, including empty pages with a continuation cursor.
 
-1. [Recovery](src/services/job_recovery.py) checks expired JobAttempts and due Step retries. Each repair commits or rolls back independently. Uncertain effects stay blocked for review or reconciliation.
+1. [Recovery](src/services/job_recovery.py) checks expired JobAttempts, due Step retries and reconciliation requests. Each repair commits or rolls back independently.
 2. [Normal discovery](../../docs/spec.md#claim-and-continuation) starts from the beginning and can pick up a repaired Ticket immediately. [TicketFlowManager](src/managers/ticket_flow_manager.py) rechecks progress and handles initialisation and closure. [TicketFlow](src/flows/ticket_flow.py) can run several Jobs in order. [JobFlowManager](src/managers/job_flow_manager.py) owns each claim and lease.
 
 A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
@@ -19,6 +19,20 @@ The [Worker configuration](src/config.py) accepts two positive integers for poll
 | --- | ---: | --- |
 | `WORKER_POLL_INTERVAL_SECONDS` | 30 | Seconds to wait after each sweep or discovery error |
 | `WORKER_POLL_BATCH_SIZE` | 50 | Maximum Tickets inspected per page |
+
+## Reconciliation Tickets
+
+For local setup, apply the [application migrations](../../infra/local/README.md) first. From the repository root, run this once in PowerShell with the database running.
+
+```powershell
+Get-Content -Raw infra/local/reconciliation.sql | docker compose -f infra/local/docker-compose.yml exec -T supabase-db psql -U postgres -d postgres -v ON_ERROR_STOP=1
+```
+
+The [setup script](../../infra/local/reconciliation.sql) adds a versioned `reconciliation` Ticket type with one Job pinned to a Workflow. It leaves existing type versions alone. If the active type is missing, the Worker preserves the original block and retries the request on later sweeps.
+
+The Worker requests one investigation for each due `reconcile` block. The normal pass can initialise it in the same sweep. The Job stays unclaimed until a `reconcile_step` handler is registered. The handler receives `ticket_progress` with the investigation Ticket ID. Completing that Ticket leaves the original Ticket blocked until a separate operation verifies and applies the finding.
+
+Set `WORKER_RECONCILIATION_MAX_ATTEMPTS=0` to disable automatic requests. New interruptions requiring reconciliation then go to manual review. An authorised owner can request an investigation through [TicketService.create_reconciliation_ticket](../../packages/backend_core/services/ticket_service.py).
 
 ## JobAttempt lease settings
 
@@ -71,7 +85,7 @@ docker compose -f infra/local/docker-compose.yml run --build --rm worker
 
 ## Run once
 
-Append `--once` for one recovery pass followed by one normal Ticket pass. The command exits with code `1` on a discovery, recovery or execution error, a new manual or reconciliation hold, or a Job that fails or needs recovery. Scheduled delays, existing holds, stale candidates, business waits and declines count as success.
+Append `--once` for one recovery pass followed by one normal Ticket pass. The command exits with code `1` on a discovery, recovery or execution error, a new manual hold, a missing reconciliation Ticket type, or a Job that fails or needs recovery. A successful reconciliation request, scheduled delays, existing manual holds, stale candidates, business waits and declines count as success.
 
 ```sh
 docker compose -f infra/local/docker-compose.yml run --build --rm worker python -m src.app --once

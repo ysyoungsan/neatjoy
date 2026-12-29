@@ -1471,6 +1471,18 @@ def test_recovery_candidate_rejects_inconsistent_history(clean_case):
     assert_no_writes(case)
 
 
+def test_interrupted_investigation_escalates_without_creating_a_chain(clean_case):
+    case = clean_case
+    case.state.data["ticket"]["type"] = "reconciliation"
+    configure_recovery(case, 0, "reconcile")
+    attempt = prepare_running(case, phase="during_step")
+    allow_block_write(case)
+    candidate = RecoveryCandidate(case.ticket_id, "expired_attempt", job_attempt_id=attempt.id)
+    assert case.service.recover_candidate(candidate) == "manual"
+    assert case.ticket.execution_block["policy"] == "manual"
+    assert attempt.recovery_json is None
+
+
 @pytest.mark.parametrize("change", ["different_block", "claim_retry", "reconcile", "manual"])
 def test_recovery_leaves_unrelated_or_unsupported_blocks_in_place(clean_case, change):
     case = clean_case
@@ -1484,7 +1496,7 @@ def test_recovery_leaves_unrelated_or_unsupported_blocks_in_place(clean_case, ch
     case.block_read.one_or_none.return_value = SimpleNamespace(Ticket=case.ticket, is_blocked=True)
     candidate = RecoveryCandidate(
         case.ticket_id, "reconcile" if change == "reconcile" else "retry",
-        block_id=uuid4() if change == "different_block" else block.id,
+        block_id=uuid4() if change in ("different_block", "reconcile") else block.id,
     )
     assert case.service.recover_candidate(candidate) == "no_work"
     assert case.ticket.execution_block == block.model_dump(mode="json")
