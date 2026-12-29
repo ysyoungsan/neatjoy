@@ -18,6 +18,7 @@ from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.ticket_service import TicketService
 from config import RecoveryBudgetConfig, WorkerConfig
+from handlers import registration
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from managers.ticket_flow_manager import TicketFlowManager
@@ -75,7 +76,7 @@ def _setup(engine, *, retry_safe=True, retries=1, delay=0, attempts=1, interval=
                           config=WorkerConfig(openai_api_key="", recovery_budget=budget))
     return SimpleNamespace(
         case=case, t2=investigation, block=block, started=started, before=_rows(engine, case),
-        first=first, second=second, probe=probe, verify=verify, handlers=handlers,
+        first=first, second=second, probe=probe, verify=verify,
         jobs=jobs, manager=TicketFlowManager(jobs),
     )
 
@@ -86,12 +87,17 @@ def _audit(engine, item):
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_polling_resumes_after_investigation_even_after_restart(postgres_engine, build, manual):
+def test_polling_resumes_after_investigation_even_after_restart(postgres_engine, build, manual, monkeypatch):
     item = _setup(postgres_engine, manual=manual)
     budget = RecoveryBudgetConfig(reconciliation_max_attempts=0 if manual else 1)
-    assert build(item.handlers, recovery_budget=budget).poll_once()
+    first, second = item.case.workflow.steps
+    monkeypatch.setattr(registration, "HANDLERS", (
+        dict(key=first.handler, handler=item.first, reconciliation_handler=item.probe, verify_evidence=item.verify),
+        dict(key=second.handler, handler=item.second),
+    ))
+    assert build(recovery_budget=budget).poll_once()
     assert _audit(postgres_engine, item)["states"][-1]["data"]["ticket"]["status"] == "closed"
-    worker = build(item.handlers, recovery_budget=budget)
+    worker = build(recovery_budget=budget)
     assert worker.poll_once()
     closed = _rows(postgres_engine, item.case)
     assert closed["states"][-1]["data"]["ticket"]["status"] == "closed"

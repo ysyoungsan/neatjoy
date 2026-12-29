@@ -47,7 +47,7 @@ def build(monkeypatch, postgres_engine):
     monkeypatch.syspath_prepend(str(WORKER_ROOT))
     from src.app import build_worker
 
-    def create(handlers, *, recovery_budget=RecoveryBudgetConfig(), **kwargs):
+    def create(handlers=None, *, recovery_budget=RecoveryBudgetConfig(), **kwargs):
         config = WorkerConfig(openai_api_key="", poll_batch_size=3, recovery_budget=recovery_budget)
         return build_worker(postgres_engine, config, handlers=handlers, **kwargs)
 

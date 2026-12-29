@@ -34,6 +34,9 @@ class HandlerRegistry:
         self._handlers: dict[str, tuple[StepHandler, bool, ReconciliationHandler | None]] = {}
         self._verifiers: dict[str, EvidenceVerifier] = {}
 
+    def __len__(self) -> int:
+        return len(self._handlers)
+
     def register(
         self,
         key: str,

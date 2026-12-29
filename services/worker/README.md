@@ -11,7 +11,9 @@ Each sweep has two passes. Both follow all discovery pages, including empty page
 
 A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
 
-**Handler registration is still pending.** The default Worker can release expired ownership, initialise new Tickets and close Tickets with a confirmed outcome. It leaves Jobs unclaimed until production handlers are registered. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay. Pass a populated `HandlerRegistry` and any additional input resolvers to [build_worker](src/app.py) when wiring business operations. The State resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
+Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `HANDLERS` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. The State input resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
+
+The production list is currently empty. The Worker warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
 The [Worker configuration](src/config.py) accepts two positive integers for polling.
 
@@ -30,14 +32,17 @@ Get-Content -Raw infra/local/reconciliation.sql | docker compose -f infra/local/
 
 The [setup script](../../infra/local/reconciliation.sql) adds a versioned `reconciliation` Ticket type with one Job pinned to a Workflow. It leaves existing type versions alone. If the active type is missing, the Worker preserves the original block and retries the request on later sweeps.
 
-The normal pass can initialise the investigation Ticket (T2) in the same sweep. The [investigation Step](src/services/reconciliation.py) uses the interrupted Step's pinned handler key. Register both a read-only probe and a separate verifier under that key. Workers missing either capability leave T2 unclaimed.
+The normal pass can initialise the investigation Ticket (T2) in the same sweep. The [investigation Step](src/services/reconciliation.py) uses the interrupted Step's pinned handler key. Keep `reconcile_step` reserved for the Worker. For operations that support investigation, register a read-only probe and a separate verifier together. Here is an illustrative entry in [registration.py](src/handlers/registration.py).
 
 ```python
-handlers.register(
-    "charge_customer", charge_customer,
-    reconciliation_handler=lookup_charge,
-    verify_evidence=verify_charge,
-    retry_safe=False,  # Verify replay safety before enabling automatic retries.
+HANDLERS = (
+    HandlerRegistration(
+        key="charge_customer",
+        handler=charge_customer,
+        reconciliation_handler=lookup_charge,
+        verify_evidence=verify_charge,
+        retry_safe=False,  # Verify replay safety before enabling automatic retries.
+    ),
 )
 ```
 

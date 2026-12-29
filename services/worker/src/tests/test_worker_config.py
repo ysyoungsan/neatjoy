@@ -9,6 +9,8 @@ from unittest.mock import Mock
 import pytest
 
 from config import WorkerConfig
+from handlers import registration
+from handlers.registry import HandlerRegistry
 
 
 _DEFAULTS = {
@@ -148,3 +150,27 @@ def test_once_reports_an_unsuccessful_sweep_and_disposes_engine(entry_point, mon
     worker.poll_once.assert_called_once_with()
     worker.run.assert_not_called()
     engine.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("args,method", [([], "run"), (["--once"], "poll_once")])
+def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, args, method):
+    engine = Mock()
+    monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
+    monkeypatch.setattr(registration, "HANDLERS", (dict(key="validate_request", handler=Mock()),))
+    factory = Mock(wraps=registration.build_handler_registry)
+    monkeypatch.setattr(registration, "build_handler_registry", factory)
+    poll = Mock(return_value=True)
+    monkeypatch.setattr(f"worker.Worker.{method}", poll)
+
+    assert entry_point.main(args) == 0
+    factory.assert_called_once_with()
+    poll.assert_called_once_with()
+    assert "No business handlers registered" not in caplog.text
+    engine.dispose.assert_called_once_with()
+
+
+def test_explicit_empty_registry_bypasses_central_registration(entry_point, monkeypatch):
+    factory = Mock()
+    monkeypatch.setattr(registration, "build_handler_registry", factory)
+    entry_point.build_worker(Mock(), WorkerConfig(openai_api_key=""), handlers=HandlerRegistry())
+    factory.assert_not_called()

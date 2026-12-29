@@ -33,7 +33,7 @@ def build_worker(
     from sqlalchemy.orm import Session
 
     from flows.job_flow import JobFlow
-    from handlers.registry import HandlerRegistry
+    from handlers.registration import build_handler_registry
     from managers.job_flow_manager import JobFlowManager
     from managers.ticket_flow_manager import TicketFlowManager
     from services.input_resolvers import StateInputResolver
@@ -41,7 +41,8 @@ def build_worker(
     from worker import Worker
 
     if handlers is None:
-        handlers = HandlerRegistry()
+        handlers = build_handler_registry()
+    if not handlers:
         logging.warning(
             "No business handlers registered. Tickets can be initialised or closed. Jobs will remain unclaimed."
         )
