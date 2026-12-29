@@ -410,7 +410,7 @@ Execution `status` is different from routing `outcome`. When a customer declines
 
 These definitions carry forward the existing v0.7 booking example. They are application configuration, not native CrewAI definitions. Input resolver details and the full-payment/hold policy are illustrative.
 
-The older WF1 example below predates the [three validation outcomes](../services/worker/README.md#booking-request-validation). A deployable Workflow must include their transitions and a separate review path.
+The older WF1 example below predates the [three validation outcomes](../services/worker/README.md#booking-request-validation). The [current draft](../infra/local/prepare-quote.json) includes [owner review](../services/worker/README.md#owner-review) before pricing. An owner decision applies to the booking request. Customer acceptance applies to a specific Quote.
 
 **WF1 — Prepare quote (version 1)**
 
@@ -431,7 +431,7 @@ The older WF1 example below predates the [three validation outcomes](../services
 }
 ```
 
-The optional `approval` input is absent on the first run; on resume, resolve the existing OUT3 → AP1 and confirm that it targets Q1. An owner-review or missing-information route may be needed before sending a quote. This example is the normal success path; those additional Steps and their routing are not yet final. The assessment handler can use a structured questionnaire/owner review in an early implementation rather than requiring automated image assessment for MVP.
+The optional `approval` input is absent on the first run. On resume, resolve the existing OUT3 → AP1 and confirm that it targets Q1. When manual assessment is required, the Worker tracks the earlier owner decision separately through `owner_approval`.
 
 **WF2 — Arrange appointment (version 1)**
 
@@ -581,7 +581,7 @@ TicketFlow considers Jobs in saved order. JobFlowManager can claim a new executi
 
 If no condition matches, leave the Job unclaimed. A pending response keeps the Job waiting. A failed Job requires an explicit resolution. A `running` Job without a live owner needs a verified resolution before it can resume. A completed Job never needs a new Attempt merely to release old ownership.
 
-**Business waits.** An authorised approval or decline for the exact quote revision makes the approval Step eligible to process the decision. Only approval permits the booking to proceed. A validated response must belong to the selected InputRequest. A verified payment resumes `await_payment` using the existing Payment. Recheck the appointment hold before confirmation. Duplicate notifications, a pending payment or an approval for a superseded quote cannot authorise another execution. If recovery only closed an abandoned Attempt after a wait was saved, the ordinary wait rules still apply.
+**Business waits.** A timely owner decision on the unchanged booking resumes its review Step. An authorised customer approval or decline for the exact quote revision makes the approval Step eligible to process the decision. Only approval permits the booking to proceed. A validated response must belong to the selected InputRequest. A verified payment resumes `await_payment` using the existing Payment. Recheck the appointment hold before confirmation. Duplicate notifications, a pending payment or an approval for a superseded quote cannot authorise another execution. If recovery only closed an abandoned Attempt after a wait was saved, the ordinary wait rules still apply.
 
 #### Claim and continuation
 
@@ -617,7 +617,7 @@ If ownership is lost or execution raises, the manager stops renewal and propagat
 
 **Current polling implementation.** Each [Worker](../services/worker/src/worker.py) sweep runs [recovery discovery](#recovery-discovery) first, then calls `TicketFlowManager.discover_tickets` from the beginning. Both passes follow their own cursors through every page, including empty pages. Only normal Ticket discovery sends a Ticket to `run_ticket`. A single sweep can repair a Job, resume it, run successive eligible Jobs and commit closure. A stale claim returns `no_work`. Shutdown lets the active recovery transaction or Job finish and prevents new work.
 
-The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The registry includes `validate_request`, [generate_quote](../services/worker/README.md#draft-quote-generation) and [request_quote_approval](../services/worker/README.md#customer-quote-approval). Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
+The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The registry includes `validate_request`, [request_owner_approval](../services/worker/README.md#owner-review), [generate_quote](../services/worker/README.md#draft-quote-generation) and [request_quote_approval](../services/worker/README.md#customer-quote-approval). Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
 
 ### 9.2 Consistency and recovery requirements
 
@@ -777,6 +777,7 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | Web journeys | Playwright covers a quote request and acceptance in Joy, one-off and recurring booking, service management through Joy from the relevant MyCleaning record, and owner exception handling. Use test data and sandbox or mock payments. |
 | MyCleaning sign-in | Sign-in starts in Joy. Successful email verification starts a session for the correct `Customer.id`. Repeat sign-in reaches the same customer record. Failed or expired verification leaves private records inaccessible. |
 | First booking | One Ticket has ordered Jobs and immutable State versions. Verify the accepted quote, confirmed appointment and payment outcome. |
+| Owner review | Wait for a decision on the original booking. An owner decline stops quoting. An approval permits pricing only with an exact pinned rate. Missing rates produce no Quote. Customer acceptance remains a separate decision. |
 | Approval wait/resume | An unanswered AP1 leaves J1 waiting. An authorised decision recorded before or after the wait commit allows one resume using OUT3 and AP1, including after restart. No second approval is sent. |
 | Stale response | A decision for an earlier quote revision or a response to a different InputRequest cannot resume the selected Step. |
 | Customer declines | The Step records `declined` and the appointment Job stays idle. |

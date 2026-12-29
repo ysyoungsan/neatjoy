@@ -74,10 +74,10 @@ def _start_quote(db_session, readers, booking_request):
         case, claim = _booking_case(db_session, booking_request)
     valid = _execution(readers, claim).execute(case.workflow.steps[0], claim.state_version)
     with db_session.begin():
-        started = _start(db_session, case, valid.state_version, 1)
+        started = _start(db_session, case, valid.state_version, 2)
     context = _context(case, started)
     resolvers = build_input_resolvers(readers)
-    inputs = {item.key: resolvers[item.source](item.key, context) for item in case.workflow.steps[1].inputs}
+    inputs = {item.key: resolvers[item.source](item.key, context) for item in case.workflow.steps[2].inputs}
     return case, started, context.identity, inputs
 
 

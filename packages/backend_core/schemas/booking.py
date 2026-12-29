@@ -10,6 +10,8 @@ from .workflow import Contract
 
 
 QUOTE_APPROVAL_HANDLER = "request_quote_approval"
+OWNER_APPROVAL_HANDLER = "request_owner_approval"
+OWNER_APPROVAL_OUTPUT = "owner_approval"
 BookingFrequency = Literal["one_off"]
 ConditionFlag = Literal[
     "heavy_buildup", "oversized_bathroom", "fragile_surfaces",

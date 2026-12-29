@@ -17,13 +17,15 @@ from backend_core.db.models.job_output import JobOutput
 from backend_core.db.models.payment import Payment
 from backend_core.db.models.quote import Quote
 from backend_core.db.models.step_run import StepRun
+from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.workflow import Workflow
-from backend_core.schemas.booking import QUOTE_APPROVAL_HANDLER
+from backend_core.schemas.booking import OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT, QUOTE_APPROVAL_HANDLER
 from backend_core.schemas.reconciliation import RECONCILIATION_OUTPUT, RECONCILIATION_STEP, InvestigationRecord
 from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 
+from .approval import owner_approval_id, timely_decision
 from .job_output import JobOutputRepository
 
 
@@ -423,7 +425,7 @@ class PendingWait:
                     and any(d.key == output.key and d.entity == "Approval" for d in self.step.outputs)
                     and self.reference(output.key, "Approval") == approval.id):
                 return requester.id == self.run_id or (
-                    self.step.handler == QUOTE_APPROVAL_HANDLER and requester.status == "failed"
+                    self.step.handler in (OWNER_APPROVAL_HANDLER, QUOTE_APPROVAL_HANDLER) and requester.status == "failed"
                     and requester.step_key == self.step.key
                     and requester.operation_key == f"{job_id}:{self.step.key}"
                 )
@@ -477,20 +479,43 @@ def wait_responses(
                 responses[ticket] = request.id
 
     approvals = {ticket: w for ticket, w in waits.items() if w.step.type == "approval"}
-    if approvals:
+    owners = {ticket for ticket, w in approvals.items() if w.step.handler == OWNER_APPROVAL_HANDLER}
+    quote_tickets = approvals.keys() - owners
+
+    def approval_query(target):
+        statement = (
+            select(Approval, StepRun, JobAttempt.job_id, target)
+            .join_from(Approval, StepRun).join_from(StepRun, JobAttempt)
+        )
+        if lock_response_id is not None:
+            statement = statement.where(Approval.id == lock_response_id)
+        return statement
+
+    if owners:
+        query = approval_query(Ticket).join_from(Approval, Ticket).where(
+            Approval.ticket_id.in_(owners), Approval.decision_maker == "owner",
+            Approval.target_type == "Ticket", Approval.target_id == Ticket.id,
+        )
+        rows = read(query).all()
+        now = session.scalar(select(func.clock_timestamp()))
+        for row in rows:
+            approval = row.Approval
+            wait = approvals[approval.ticket_id]
+            if (wait.matches_approval(approval, row.StepRun, row.job_id)
+                    and approval.id == wait.reference(OWNER_APPROVAL_OUTPUT, "Approval")
+                    and approval.id == owner_approval_id(row.Ticket, row.StepRun.operation_key)
+                    and timely_decision(approval, now)):
+                responses[approval.ticket_id] = approval.id
+
+    if quote_tickets:
         latest = aliased(Quote)
         current_quote = (
             select(latest.id).where(latest.ticket_id == Approval.ticket_id)
             .order_by(latest.revision.desc()).limit(1).correlate(Approval).scalar_subquery()
         )
-        query = (
-            select(Approval, Quote, StepRun, JobAttempt.job_id)
-            .join_from(Approval, StepRun).join_from(StepRun, JobAttempt)
-            .join_from(Approval, Quote, Quote.id == current_quote)
-            .where(Approval.ticket_id.in_(approvals), Approval.target_type == "Quote", Approval.target_id == Quote.id)
+        query = approval_query(Quote).join_from(Approval, Quote, Quote.id == current_quote).where(
+            Approval.ticket_id.in_(quote_tickets), Approval.target_type == "Quote", Approval.target_id == Quote.id,
         )
-        if lock_response_id is not None:
-            query = query.where(Approval.id == lock_response_id)
         rows = read(query).all()
         now = session.scalar(select(func.clock_timestamp()))
         for row in rows:
@@ -498,12 +523,10 @@ def wait_responses(
             quote = row.Quote
             wait = approvals[approval.ticket_id]
             if (wait.matches_approval(approval, row.StepRun, row.job_id)
-                    and approval.decision in ("approved", "declined")
+                    and timely_decision(approval, now)
                     and quote.id == wait.reference("quote", "Quote")
                     and quote.status in ("offered", "accepted" if approval.decision == "approved" else "declined")
-                    and approval.decided_at <= now
-                    and all(expiry is None or approval.decided_at < expiry
-                            for expiry in (approval.expires_at, quote.expires_at))):
+                    and (quote.expires_at is None or approval.decided_at < quote.expires_at)):
                 responses[approval.ticket_id] = approval.id
 
     payments = {ticket: w for ticket, w in waits.items()

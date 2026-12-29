@@ -8,10 +8,11 @@ from sqlalchemy.orm import Session
 from backend_core.db.models import (
     Approval, ContextItem, CustomerProperty, Job, JobAttempt, JobContextItem, JobOutput, Quote, StepRun, Ticket,
 )
-from backend_core.schemas.booking import QUOTE_APPROVAL_HANDLER
+from backend_core.schemas.booking import OWNER_APPROVAL_OUTPUT, QUOTE_APPROVAL_HANDLER
 from backend_core.schemas.booking_rules import PRICING_RULES_KEY
 from backend_core.schemas.state import JobProgress, StateData
 
+from .approval import owner_approval_id, timely_decision
 from .claim import load_workflows
 from .state import StateRepository
 
@@ -55,6 +56,33 @@ def lock_booking_step(
     return progress, job
 
 
+def validation_outcome(job: JobProgress) -> str | None:
+    return next((step.outcome for step in job.steps if step.key == "validate_request"), None)
+
+
+def _owner_approved(session: Session, state: StateData, job: JobProgress) -> bool:
+    """Recheck the owner's decision before pricing the reviewed booking."""
+    output = session.execute(
+        select(JobOutput.value_json, StepRun.step_key, StepRun.operation_key)
+        .join_from(JobOutput, StepRun)
+        .where(
+            JobOutput.id == state.outputs.get(OWNER_APPROVAL_OUTPUT), JobOutput.job_id == job.id,
+            JobOutput.key == OWNER_APPROVAL_OUTPUT, JobOutput.type == "reference", StepRun.status == "yielded",
+        )
+    ).one_or_none()
+    if output is None or not any(step.key == output.step_key and step.outcome == "approved" for step in job.steps):
+        return False
+    ticket = session.get(Ticket, state.ticket.id)
+    request_id = owner_approval_id(ticket, output.operation_key)
+    if output.value_json != {"entity": "Approval", "id": str(request_id)}:
+        return False
+    approval = session.scalar(select(Approval).where(
+        Approval.id == request_id, Approval.ticket_id == ticket.id, Approval.decision_maker == "owner",
+        Approval.target_type == "Ticket", Approval.target_id == ticket.id, Approval.decision == "approved",
+    ).with_for_update())
+    return approval is not None and timely_decision(approval, session.scalar(select(func.clock_timestamp())))
+
+
 def lock_validated_booking(
     session: Session, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,
     request_json: dict, pricing_json: dict,
@@ -65,8 +93,9 @@ def lock_validated_booking(
     )
     if locked is None:
         return False
-    _, job = locked
-    if not any(step.key == "validate_request" and step.outcome == "valid" for step in job.steps):
+    state, job = locked
+    outcome = validation_outcome(job)
+    if outcome != "valid" and not (outcome == "owner_review_required" and _owner_approved(session, state, job)):
         return False
 
     # Only this Job's pinned price list can authorise the amount, even after deactivation.
@@ -86,14 +115,17 @@ def latest_quote(session: Session, ticket_id: UUID) -> Quote | None:
     )
 
 
+def is_approval_step(session: Session, job: JobProgress, handler: str) -> bool:
+    step = next(s for s in job.steps if s.status == "running")
+    workflow = load_workflows(session, {job.workflow_id})[job.workflow_id]
+    return any(s.key == step.key and s.type == "approval" and s.handler == handler for s in workflow.steps)
+
+
 def lock_quote_for_approval(
     session: Session, state: StateData, job: JobProgress, quote_id: UUID,
 ) -> Quote | None:
     """Only the approval Step may offer the current, selected revision."""
-    step = next(s for s in job.steps if s.status == "running")
-    workflow = load_workflows(session, {job.workflow_id})[job.workflow_id]
-    if not any(s.key == step.key and s.type == "approval" and s.handler == QUOTE_APPROVAL_HANDLER
-               for s in workflow.steps):
+    if not is_approval_step(session, job, QUOTE_APPROVAL_HANDLER):
         return None
     selected = session.scalar(select(JobOutput.id).where(
         JobOutput.id == state.outputs.get("quote"), JobOutput.key == "quote", JobOutput.type == "reference",
@@ -103,11 +135,3 @@ def lock_quote_for_approval(
         return None
     quote = latest_quote(session, state.ticket.id)
     return quote if quote is not None and quote.id == quote_id else None
-
-
-def customer_requests(session: Session, quote: Quote) -> list[Approval]:
-    """Two matches are enough to reject an ambiguous request."""
-    return list(session.scalars(select(Approval).where(
-        Approval.ticket_id == quote.ticket_id, Approval.target_type == "Quote",
-        Approval.target_id == quote.id, Approval.decision_maker == "customer",
-    ).limit(2).with_for_update()))

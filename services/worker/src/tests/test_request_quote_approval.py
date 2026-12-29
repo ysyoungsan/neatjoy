@@ -34,14 +34,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _start_owner_review(session, sessions, request):
+    with session.begin():
+        case, claim = _booking_case(session, request, approval=True)
+    validated = _execution(sessions, claim).execute(case.workflow.steps[0], claim.state_version)
+    with session.begin():
+        started = _start(session, case, validated.state_version, 1)
+    return case, started, _context(case, started).identity, {"booking_request": request}
+
+
 def _start_approval(session, sessions, request):
     with session.begin():
         case, claim = _booking_case(session, request, approval=True)
     execution = _execution(sessions, claim)
     valid = execution.execute(case.workflow.steps[0], claim.state_version)
-    draft = execution.execute(case.workflow.steps[1], valid.state_version)
+    draft = execution.execute(case.workflow.steps[2], valid.state_version)
     with session.begin():
-        started = _start(session, case, draft.state_version, 2)
+        started = _start(session, case, draft.state_version, 3)
     context = _context(case, started)
     resolve = build_input_resolvers(sessions)
     inputs = {"quote": resolve["output"]("quote", context), "customer": resolve["database"]("customer", context)}
@@ -53,10 +62,12 @@ def started_approval(db_session, readers, booking_request):
     return _start_approval(db_session, readers, booking_request)
 
 
-def _decide(session, case, decision):
-    # Simulate Flask committing the authorised customer's response.
+def _decide(session, case, decision, *, role="customer"):
+    # Simulate Flask committing the authorised response.
     with session.begin():
-        row = session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
+        row = session.scalars(select(Approval).where(
+            Approval.ticket_id == case.ticket_id, Approval.decision_maker == role,
+        )).one()
         row.decided_at = session.scalar(select(func.clock_timestamp()))
         row.decision = decision
         return row.id
@@ -70,14 +81,14 @@ def _resume_decision(session, readers, case, version, approval_id, decision):
     with session.begin():
         claim = _resume(session, resumed, case.attempt_id, version, approval_id, supports_retry=supports_retry)
     result = JobFlow(execution=_execution(readers, claim)).kickoff()
-    assert result.status == "completed" and result.job.steps[2].outcome == decision
+    assert result.status == "completed" and result.job.steps[3].outcome == decision
     assert result.job.outcome == ("declined" if decision == "declined" else None)
     with session.begin():
         _end(session, resumed, result.state_version)
         quote = session.scalars(select(Quote).where(Quote.ticket_id == case.ticket_id)).one()
         assert quote.status == ("accepted" if decision == "approved" else "declined")
     saved = _snapshot(session, case)
-    assert len(saved["job_outputs"]) == 2
+    assert len(saved["job_outputs"]) == len(claim.state_data.outputs)
     assert saved["states"][-1]["data"]["outputs"]["approval"] == str(claim.state_data.outputs["approval"])
     assert _discover(session, case) is None
 
@@ -94,7 +105,7 @@ def test_booking_waits_then_resumes_once_with_the_selected_approval(db_session, 
         row = db_session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
         assert quote.status == "offered"
         assert (row.target_type, row.target_id, row.decision_maker) == ("Quote", quote.id, "customer")
-        assert row.requested_by_step_run_id == waiting.job.steps[2].step_run_id
+        assert row.requested_by_step_run_id == waiting.job.steps[3].step_run_id
         assert row.decision == "pending" and row.decided_at is None and row.expires_at is None
     assert _discover(db_session, case) is None
     approval_id = _decide(db_session, case, decision)
@@ -144,10 +155,10 @@ def test_crash_after_accepting_quote_reuses_the_same_decision(db_session, reader
     resumed = _next(case)
     with db_session.begin():
         claim = _resume(db_session, resumed, case.attempt_id, waiting.state_version, approval_id)
-        started = _start(db_session, resumed, claim.state_version, 2)
+        started = _start(db_session, resumed, claim.state_version, 3)
     context = _context(resumed, started, approval_id)
     resolve = build_input_resolvers(readers)
-    inputs = {i.key: resolve[i.source](i.key, context) for i in case.workflow.steps[2].inputs}
+    inputs = {i.key: resolve[i.source](i.key, context) for i in case.workflow.steps[3].inputs}
     registry = build_handler_registry(readers)
     result = registry.resolve("request_quote_approval")(inputs, context.identity)
     assert result.outcome == "approved"
@@ -215,11 +226,19 @@ def test_invalid_request_never_offers_a_draft(db_session, readers, started_appro
         assert db_session.scalar(select(Approval).where(Approval.ticket_id == case.ticket_id)) is None
 
 
-def test_concurrent_requests_issue_one_approval(fresh_postgres_engine, booking_request):
+@pytest.mark.parametrize("handler_key, output", [
+    ("request_quote_approval", "approval"),
+    ("request_owner_approval", "owner_approval"),
+])
+def test_concurrent_requests_issue_one_approval(fresh_postgres_engine, booking_request, handler_key, output):
     sessions = partial(Session, fresh_postgres_engine)
     with sessions() as session:
-        case, _, identity, inputs = _start_approval(session, sessions, booking_request)
-    handler = build_handler_registry(sessions).resolve("request_quote_approval")
+        if handler_key == "request_owner_approval":
+            flagged = booking_request | {"condition_flags": ["unsure"]}
+            case, _, identity, inputs = _start_owner_review(session, sessions, flagged)
+        else:
+            case, _, identity, inputs = _start_approval(session, sessions, booking_request)
+    handler = build_handler_registry(sessions).resolve(handler_key)
     ready = Barrier(2, timeout=10)
 
     def request():
@@ -232,4 +251,4 @@ def test_concurrent_requests_issue_one_approval(fresh_postgres_engine, booking_r
     assert first == second and first.status == "waiting"
     with sessions() as session:
         row = session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
-        assert row.id == UUID(first.outputs["approval"]["id"])
+        assert row.id == UUID(first.outputs[output]["id"])

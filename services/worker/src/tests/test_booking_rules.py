@@ -1,6 +1,7 @@
 """Run the actual booking seed and Worker against disposable PostgreSQL."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,8 @@ from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.step_input import context_items
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
-from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.state import StepProgress
-from backend_core.schemas.workflow import StepDefinition, StepInput, StepOutput
+from backend_core.schemas.workflow import WorkflowDefinition
 from executors.step_executor import StepExecutor
 from handlers.registration import build_handler_registry
 from services.input_registration import build_input_resolvers
@@ -70,39 +70,12 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
 
 
 def _booking_case(session, request, postcode="2000", *, approval=False):
-    case = _new_claim_case()
-    case.workflow.schema_version = 3
-    validation, quote = case.workflow.steps
-    validation.inputs = [
-        StepInput(source="ticket", key="booking_request"),
-        StepInput(source="database", key="property"),
-        StepInput(source="context", key="service_rules"),
-    ]
-    validation.outputs = []
-    validation.transitions["owner_review_required"] = "owner_review"
-    quote.inputs = [
-        StepInput(source="ticket", key="booking_request"),
-        StepInput(source="context", key="pricing_rules"),
-    ]
-    quote.outputs = [StepOutput(key="quote", type="reference", entity="Quote")]
-    quote.recovery = RecoveryConfig(policy="retry", max_retries=1)
-    if approval:
-        case.workflow.steps.append(StepDefinition(
-            key="customer_approval", type="approval", handler="request_quote_approval",
-            inputs=[
-                StepInput(source="output", key="quote"),
-                StepInput(source="database", key="customer"),
-                StepInput(source="output", key="approval", required=False),
-            ],
-            outputs=[StepOutput(key="approval", type="reference", entity="Approval")],
-            transitions={"approved": "$completed", "declined": "$declined"},
-            recovery=RecoveryConfig(policy="retry", max_retries=1),
-        ))
-        case.initial_state.jobs[0].steps.append(StepProgress(key="customer_approval", status="idle"))
-    else:
-        quote.next = "$completed"
-    case.workflow.steps.append(StepDefinition(key="owner_review", type="approval", handler="owner_review"))
-    case.initial_state.jobs[0].steps.append(StepProgress(key="owner_review", status="idle"))
+    workflow = WorkflowDefinition.model_validate_json(SEED.with_name("prepare-quote.json").read_text(encoding="utf-8"))
+    if not approval:
+        # Quote generation tests end at the draft.
+        workflow.steps.pop()
+    case = replace(_new_claim_case(), workflow=workflow)
+    case.initial_state.jobs[0].steps = [StepProgress(key=step.key, status="idle") for step in workflow.steps]
 
     drafts = _seed(session)
     drafts["pricing_rules"].is_active = True
@@ -141,8 +114,10 @@ def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, reade
     assert not saved["job_outputs"]
     if outcome == "unsupported_service":
         assert job.outcome == "declined"
-    if outcome == "owner_review_required":
+    if outcome == "valid":
         assert job.steps[1].status == "skipped"
+    if outcome == "owner_review_required":
+        assert job.steps[1].key == "owner_review" and job.steps[1].status == "idle"
         assert job.steps[2].status == "idle"
 
 
