@@ -23,6 +23,7 @@ from backend_core.schemas.state import StateData
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.ticket_service import TicketService
 from flows.ticket_flow import TicketFlow
+from managers.ticket_flow_manager import TicketFlowManager
 
 from .test_job_attempt_integration import (
     _claim, _end, _finish_steps, _manual_block, _new_claim_case, _snapshot, _validation_result, unclaimed_job,
@@ -338,15 +339,16 @@ def test_two_jobs_from_creation_to_closure_across_fresh_sessions(postgres_engine
     assert result.status == "finalise" and result.closure_reason == "completed"
     assert result.ticket_id == case.ticket_id and result.state_version == 11
 
+    # A restart in the gap before finalisation must only close the Ticket.
+    assert TicketFlow(case.ticket_id, manager).kickoff() == result
+    tickets = TicketFlowManager(manager)
+    page = tickets.discover_tickets(limit=1, after_ticket_id=UUID(int=case.ticket_id.int - 1))
+    candidate, = page.candidates
+    assert candidate.action == "finalise" and candidate.ticket_id == case.ticket_id
+    closed = tickets.run_ticket(candidate.ticket_id)
+    assert (closed.status, closed.closure_reason, closed.state_version) == ("closed", "completed", 12)
+    assert tickets.run_ticket(case.ticket_id).status == "no_work"
     with Session(postgres_engine) as session:
-        # A restart in the gap before finalisation must only request closure again.
-        assert TicketFlow(case.ticket_id, manager).kickoff() == result
-        with session.begin():
-            TicketRepository(session).finalise_ticket(
-                case.ticket_id, expected_state_version=result.state_version,
-                closure_reason=result.closure_reason,
-            )
-        assert TicketFlow(case.ticket_id, manager).kickoff().status == "no_work"
         rows = _snapshot(session, case)
     assert first.call_count == second.call_count == 2
     assert len(rows["job_attempts"]) == 2 and len(rows["step_runs"]) == 4

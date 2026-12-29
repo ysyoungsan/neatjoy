@@ -46,32 +46,32 @@ class JobFlowManager:
         input_resolvers: Mapping[InputSource, InputResolver] | None = None,
         verify_reconciliation: VerifyReconciliation | None = None,
     ):
-        self._session_factory = session_factory
+        self.session_factory = session_factory
         self._worker_id = worker_id
         self._config = config if config is not None else WorkerConfig.from_env(require_openai_key=False)
         self._handlers = handlers
         self._executor = StepExecutor(handlers, input_resolvers)
-        self._verify_reconciliation = verify_reconciliation
+        self.verify_reconciliation = verify_reconciliation
 
     @contextmanager
-    def _discovery(self) -> Iterator[JobDiscoveryRepository]:
+    def discovery(self) -> Iterator[JobDiscoveryRepository]:
         """Apply the same snapshot and local handler checks to polling and continuation."""
-        with self._session_factory() as session, session.begin():
+        with self.session_factory() as session, session.begin():
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             yield JobDiscoveryRepository(
                 session,
                 supports_step=self._executor.supports_step,
                 supports_retry=self._handlers.supports_retry,
-                verify_reconciliation=self._verify_reconciliation,
+                verify_reconciliation=self.verify_reconciliation,
             )
 
     def discover_jobs(self, *, limit: int, after_ticket_id: UUID | None = None) -> JobDiscoveryPage:
         """Return a consistent page of candidates for subsequent run_job(**candidate) calls."""
-        with self._discovery() as repository:
+        with self.discovery() as repository:
             return repository.discover_jobs(limit=limit, after_ticket_id=after_ticket_id)
 
     def discover_ticket(self, ticket_id: UUID) -> TicketCandidate | None:
-        with self._discovery() as repository:
+        with self.discovery() as repository:
             return repository.discover_ticket(ticket_id)
 
     def run_job(
@@ -96,7 +96,7 @@ class JobFlowManager:
             claim = JobAttemptRepository(
                 session,
                 supports_retry=self._handlers.supports_retry,
-                verify_reconciliation=self._verify_reconciliation,
+                verify_reconciliation=self.verify_reconciliation,
             ).claim_job(
                 ticket_id=ticket_id, job_id=job_id, job_attempt_id=attempt_id,
                 lease_token=token, worker_id=self._worker_id,
@@ -128,12 +128,12 @@ class JobFlowManager:
 
     @contextmanager
     def _execution(self, claim: ClaimedJobAttempt) -> Iterator[StepExecutionService]:
-        heartbeat = LeaseRenewalService(self._session_factory, claim, config=self._config)
+        heartbeat = LeaseRenewalService(self.session_factory, claim, config=self._config)
         try:
             # start() waits for a confirmed renewal in an independent session.
             heartbeat.start()
             yield StepExecutionService(
-                self._session_factory, claim, self._executor, assert_healthy=heartbeat.assert_healthy,
+                self.session_factory, claim, self._executor, assert_healthy=heartbeat.assert_healthy,
             )
             heartbeat.assert_healthy()
         finally:
@@ -147,7 +147,7 @@ class JobFlowManager:
         """Separate ordinary repository rejections from an uncertain commit or close."""
         staged = False
         try:
-            with self._session_factory() as session, session.begin():
+            with self.session_factory() as session, session.begin():
                 yield session
                 staged = True
         except Exception as error:
