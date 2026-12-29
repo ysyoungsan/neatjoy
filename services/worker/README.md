@@ -1,12 +1,12 @@
 # NeatJoy Worker
 
-The [Worker](src/worker.py) polls PostgreSQL for first execution and resumption. It starts immediately and runs until you press Ctrl+C or send SIGTERM. Shutdown wakes an idle Worker and lets an active Job finish before exiting.
+The [Worker](src/worker.py) polls PostgreSQL for Tickets ready for initialisation, execution, resumption or closure. It starts immediately and runs until you press Ctrl+C or send SIGTERM. Shutdown wakes an idle Worker or lets the active Job finish without starting another Job.
 
 ## Polling and dispatch
 
-Each sweep follows every [discovery page](../../docs/spec.md#claim-and-continuation), including empty pages that have a continuation cursor. The Worker passes one candidate at a time to [JobFlowManager.run_job](src/managers/job_flow_manager.py). The manager rechecks eligibility and owns the claim, lease, execution and finalisation. A stale claim is skipped. If execution fails or requires recovery, the Worker continues with other candidates. It never retries a Step itself.
+Each sweep follows every [discovery page](../../docs/spec.md#claim-and-continuation), including empty pages with a continuation cursor. The Worker sends each Ticket ID to [TicketFlowManager.run_ticket](src/managers/ticket_flow_manager.py). The manager rechecks current progress, initialises a new Ticket and commits any eligible closure. [TicketFlow](src/flows/ticket_flow.py) can run several Jobs in order during the same sweep. [JobFlowManager](src/managers/job_flow_manager.py) owns each Job's claim and lease. A failure or recovery request stops that Ticket and the Worker continues with other Tickets.
 
-**Handler registration is still pending.** The default command warns and leaves Jobs unclaimed because this repository has no production business handlers yet. Pass a populated `HandlerRegistry` and any additional input resolvers to [build_worker](src/app.py) when wiring business operations. The State resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
+**Handler registration is still pending.** The default Worker can initialise new Tickets and close Tickets with a confirmed outcome. It leaves Jobs unclaimed until production handlers are registered. Pass a populated `HandlerRegistry` and any additional input resolvers to [build_worker](src/app.py) when wiring business operations. The State resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
 
 The [Worker configuration](src/config.py) accepts two positive integers for polling.
 
@@ -66,7 +66,7 @@ docker compose -f infra/local/docker-compose.yml run --build --rm worker
 
 ## Run once
 
-Append `--once` to the Python command for one complete sweep. This can execute Jobs when handlers are registered. It exits with code `1` for a discovery or execution error, a failed Job or a Job requiring recovery. An empty sweep, stale claim or normal business wait is successful.
+Append `--once` for one complete Ticket sweep. It exits with code `1` for a discovery or execution error, a failed Job or a Job requiring recovery. An empty sweep and the `closed`, `waiting` and `no_work` dispositions count as success. A business decline closes the Ticket successfully.
 
 ```sh
 docker compose -f infra/local/docker-compose.yml run --build --rm worker python -m src.app --once

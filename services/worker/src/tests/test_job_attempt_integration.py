@@ -84,8 +84,8 @@ def _new_claim_case(two_jobs=False):
                      uuid4(), uuid4(), uuid4(), workflow, initial_state)
 
 
-def _seed_unclaimed_job(session, case):
-    """Seed the same entities as the existing StepRun tests, but no Attempt."""
+def _seed_ticket(session, case):
+    """Save the Ticket and pinned definitions before Worker initialisation."""
     session.add(Workflow(
         id=case.workflow_id, key=f"pytest_attempt_w_{case.suffix}",
         name="JobAttempt integration workflow", version=1,
@@ -103,6 +103,11 @@ def _seed_unclaimed_job(session, case):
                        customer_property_id=None, request_key=f"pytest_attempt:{case.suffix}",
                        request_json={"bathrooms": 2}))
     session.flush()
+
+
+def _seed_unclaimed_job(session, case):
+    """Seed the same entities as the existing StepRun tests, but no Attempt."""
+    _seed_ticket(session, case)
     for i, job in enumerate(case.initial_state.jobs):
         session.add(Job(id=job.id, ticket_id=case.ticket_id, workflow_id=job.workflow_id,
                         name=f"Job {i + 1}", creation_key=f"plan:{i}"))

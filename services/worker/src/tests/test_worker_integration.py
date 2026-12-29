@@ -17,10 +17,12 @@ from config import WorkerConfig
 from executors.step_executor import MISSING_INPUT
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
+from managers.ticket_flow_manager import TicketFlowManager
 from worker import Worker
 
 from .test_job_attempt_integration import (
-    _claim, _new_claim_case, _read_execution_rows, _seed_unclaimed_job, _validation_result,
+    _claim, _end, _finish_steps, _new_claim_case, _read_execution_rows,
+    _seed_ticket, _seed_unclaimed_job, _validation_result,
 )
 from .test_job_resumption import _finish, _repair, _start
 
@@ -45,7 +47,7 @@ def build(monkeypatch, postgres_engine):
     return create
 
 
-def _seed(engine, *, two_jobs=False, wait=False):
+def _seed(engine, *, two_jobs=False, wait=False, initialised=True):
     # Each polling test can dispatch only its own synthetic Workflow.
     case = _new_claim_case(two_jobs=two_jobs)
     first, second = case.workflow.steps
@@ -55,7 +57,10 @@ def _seed(engine, *, two_jobs=False, wait=False):
         first.type = "input_request"
         first.inputs = [StepInput(key="answer", source="input_request", required=False)]
     with Session(engine) as session, session.begin():
-        _seed_unclaimed_job(session, case)
+        if initialised:
+            _seed_unclaimed_job(session, case)
+        else:
+            _seed_ticket(session, case)
     return case
 
 
@@ -71,25 +76,41 @@ def _registry(case, first, second):
     return handlers
 
 
-def test_later_sweep_discovers_successor_after_release(postgres_engine, build):
-    case = _seed(postgres_engine, two_jobs=True)
+def test_one_sweep_initialises_runs_both_jobs_and_closes_once(postgres_engine, build):
+    case = _seed(postgres_engine, two_jobs=True, initialised=False)
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
     worker = build(_registry(case, first, second))
 
     assert worker.poll_once()
-    rows = _rows(postgres_engine, case)
-    attempt, = rows["job_attempts"]
-    assert attempt["job_id"] == case.job_id and attempt["status"] == "completed"
-    assert rows["states"][-1]["data"]["jobs"][1]["status"] == "idle"
-
-    assert worker.poll_once()
     done = _rows(postgres_engine, case)
-    assert {a["job_id"] for a in done["job_attempts"]} == {case.job_id, case.next_job().job_id}
-    assert all(a["status"] == "completed" for a in done["job_attempts"])
+    initial = done["states"][0]["data"]
+    assert initial["ticket"]["status"] == "open"
+    assert [job["status"] for job in initial["jobs"]] == ["idle", "idle"]
+    assert {str(a["job_id"]) for a in done["job_attempts"]} == {job["id"] for job in initial["jobs"]}
+    assert all(a["status"] == "completed" and a["ended_at"] is not None for a in done["job_attempts"])
+    closed = done["states"][-1]["data"]["ticket"]
+    assert closed["status"] == "closed" and closed["closure_reason"] == "completed"
     assert worker.poll_once()
     assert _rows(postgres_engine, case) == done
     assert first.call_count == second.call_count == 2
+
+
+@pytest.mark.parametrize("outcome", ["declined", "failed"])
+def test_first_job_stops_the_ticket_and_only_decline_closes_it(postgres_engine, build, outcome):
+    case = _seed(postgres_engine, two_jobs=True)
+    declined = outcome == "declined"
+    first = Mock(return_value=_validation_result(declined=True) if declined else StepResult(status="failed"))
+    second = Mock()
+    assert build(_registry(case, first, second)).poll_once() is declined
+    rows = _rows(postgres_engine, case)
+    state = rows["states"][-1]["data"]
+    assert state["ticket"]["status"] == ("closed" if declined else "in_progress")
+    assert state["ticket"].get("closure_reason") == ("declined" if declined else None)
+    assert state["jobs"][1]["status"] == "idle"
+    assert len(rows["job_attempts"]) == 1
+    first.assert_called_once_with({})
+    second.assert_not_called()
 
 
 def test_later_sweep_resumes_only_after_response(postgres_engine, build):
@@ -118,7 +139,9 @@ def test_later_sweep_resumes_only_after_response(postgres_engine, build):
     assert worker.poll_once()
     assert first.call_args_list == [call({}), call({"answer": "Yes"})]
     second.assert_called_once_with({})
-    attempts = _rows(postgres_engine, case)["job_attempts"]
+    rows = _rows(postgres_engine, case)
+    assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
+    attempts = rows["job_attempts"]
     assert sorted((a["attempt_no"], a["status"]) for a in attempts) == [(1, "yielded"), (2, "completed")]
 
 
@@ -135,6 +158,7 @@ def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_en
     assert build(handlers).poll_once()
     second.assert_called_once_with({})
     rows = _rows(postgres_engine, case)
+    assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
     assert len(rows["step_runs"]) == 2
     assert sorted((a["attempt_no"], a["status"]) for a in rows["job_attempts"]) == [
         (1, "failed"), (2, "completed"),
@@ -170,6 +194,11 @@ def test_stop_from_handler_drains_attempt_before_exit(postgres_engine, build):
     attempt, = rows["job_attempts"]
     assert attempt["status"] == "completed" and attempt["ended_at"] is not None
     assert rows["states"][-1]["data"]["jobs"][1]["status"] == "idle"
+    first = Mock(return_value=_validation_result())
+    assert build(_registry(case, first, second)).poll_once()
+    first.assert_called_once_with({})
+    assert second.call_count == 2
+    assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
 def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine):
@@ -189,7 +218,7 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine):
             lambda: Session(postgres_engine), _registry(case, first, second),
             worker_id=f"poller-{number}", config=config,
         )
-        return Worker(manager, config).poll_once()
+        return Worker(TicketFlowManager(manager), config).poll_once()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(sweep, [1, 2])) == [True, True]
@@ -199,16 +228,35 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine):
     assert attempt["status"] == "completed"
 
 
-def test_once_command_uses_application_role_and_skips_unregistered_jobs(postgres_engine, monkeypatch):
+def test_once_initialises_and_closes_pending_tickets_without_handlers(postgres_engine, monkeypatch):
+    new = _seed(postgres_engine, initialised=False)
     case = _seed(postgres_engine)
     before = _rows(postgres_engine, case)
+    pending = _seed(postgres_engine)
+    with Session(postgres_engine) as session:
+        with session.begin():
+            _claim(session, pending)
+        result, _ = _finish_steps(session, pending, 2)
+        with session.begin():
+            _end(session, pending, result.state_version)
+    released = _rows(postgres_engine, pending)
+
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("DATABASE_URL", postgres_engine.url.render_as_string(hide_password=False))
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     process = subprocess.run(
         [sys.executable, "-B", "-m", "src.app", "--once"], cwd=WORKER_ROOT,
-        text=True, capture_output=True, timeout=45,
+        encoding="utf-8", capture_output=True, timeout=45,
     )
     assert process.returncode == 0, process.stderr
     assert "No business handlers registered" in process.stderr
     assert postgres_engine.url.password not in process.stderr + process.stdout
     assert _rows(postgres_engine, case) == before
+    initialised = _rows(postgres_engine, new)
+    state, = initialised["states"]
+    assert state["data"]["ticket"]["status"] == "open"
+    assert not initialised["job_attempts"]
+    closed = _rows(postgres_engine, pending)
+    assert closed["states"][-1]["data"]["ticket"]["status"] == "closed"
+    assert closed["job_attempts"] == released["job_attempts"]
+    assert closed["step_runs"] == released["step_runs"]

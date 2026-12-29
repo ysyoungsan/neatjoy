@@ -32,21 +32,24 @@ def build_worker(
 
     from handlers.registry import HandlerRegistry
     from managers.job_flow_manager import JobFlowManager
+    from managers.ticket_flow_manager import TicketFlowManager
     from services.input_resolvers import StateInputResolver
     from worker import Worker
 
     if handlers is None:
         handlers = HandlerRegistry()
-        logging.warning("No business handlers registered. Jobs will remain unclaimed.")
-    manager = JobFlowManager(
+        logging.warning(
+            "No business handlers registered. Tickets can be initialised or closed. Jobs will remain unclaimed."
+        )
+    jobs = JobFlowManager(
         lambda: Session(engine), handlers, worker_id=str(uuid4()), config=config,
         input_resolvers={"state": StateInputResolver(), **(input_resolvers or {})},
     )
-    return Worker(manager, config)
+    return Worker(TicketFlowManager(jobs), config)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Poll NeatJoy Jobs")
+    parser = argparse.ArgumentParser(description="Poll NeatJoy Tickets")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-config", action="store_true", help="Validate settings and exit")
     mode.add_argument("--once", action="store_true", help="Run one complete discovery sweep and exit")
