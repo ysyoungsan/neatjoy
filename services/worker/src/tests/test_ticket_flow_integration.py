@@ -13,7 +13,7 @@ from backend_core.db.models.input_request import InputRequest
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.schemas.workflow import StepResult
 from flows.ticket_flow import TicketFlow
-from services.input_registration import build_input_resolvers
+from services.input_registration import InputResolverFactory
 
 from .test_job_attempt_integration import _claim, _manual_block, _validation_result
 from .test_job_flow_manager_integration import _manager, _rows
@@ -84,7 +84,7 @@ def test_fresh_flow_resumes_only_after_exact_input_response(factory):
 
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
-    manager = _manager(factory, first, second, input_resolvers=build_input_resolvers(factory))
+    manager = _manager(factory, first, second, input_resolvers=InputResolverFactory(factory).build())
     assert TicketFlow(case.ticket_id, manager).kickoff().disposition == "waiting"
     waiting = _rows(factory, case)
     assert TicketFlow(case.ticket_id, manager).kickoff().disposition == "no_work"

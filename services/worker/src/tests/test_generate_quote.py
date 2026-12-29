@@ -12,12 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import Quote
-from backend_core.repositories.step_input import output_reference
+from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.workflow import StepResult
 from executors.step_executor import StepExecutor
 from flows.job_flow import JobFlow
-from handlers.registration import build_handler_registry
-from services.input_registration import build_input_resolvers
+from handlers.registration import HandlerRegistryFactory
+from services.input_registration import InputResolverFactory
 from services.job_recovery import JobRecoveryService
 from services.step_execution import StepExecutionService
 
@@ -36,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _execution(factory, claim):
-    executor = StepExecutor(build_handler_registry(factory), build_input_resolvers(factory))
+    executor = StepExecutor(HandlerRegistryFactory(factory).build(), InputResolverFactory(factory).build())
     return StepExecutionService(factory, claim, executor, assert_healthy=lambda: None)
 
 
@@ -59,8 +59,8 @@ def test_job_flow_publishes_only_a_reference_to_the_priced_draft(
     with db_session.begin():
         draft = db_session.scalars(select(Quote).where(Quote.ticket_id == case.ticket_id)).one()
         assert output["value_json"] == {"entity": "Quote", "id": str(draft.id)}
-        assert output_reference(db_session, case.ticket_id, "Quote", draft.id) is draft
-        assert output_reference(db_session, uuid4(), "Quote", draft.id) is None
+        assert StepInputRepository(db_session).output_reference(case.ticket_id, "Quote", draft.id) is draft
+        assert StepInputRepository(db_session).output_reference(uuid4(), "Quote", draft.id) is None
         assert (draft.revision, draft.status, draft.currency, draft.total_minor) == (1, "draft", "AUD", amount)
         assert draft.terms_json == {} and draft.expires_at is None and draft.supersedes_quote_id is None
         scope = {key: request[key] for key in ("frequency", "service", "bathroom_count", "condition_flags")}
@@ -76,7 +76,7 @@ def _start_quote(db_session, readers, booking_request):
     with db_session.begin():
         started = _start(db_session, case, valid.state_version, 2)
     context = _context(case, started)
-    resolvers = build_input_resolvers(readers)
+    resolvers = InputResolverFactory(readers).build()
     inputs = {item.key: resolvers[item.source](item.key, context) for item in case.workflow.steps[2].inputs}
     return case, started, context.identity, inputs
 
@@ -90,7 +90,7 @@ def test_concurrent_generation_commits_one_draft(fresh_postgres_engine, booking_
     sessions = partial(Session, fresh_postgres_engine)
     with sessions() as session:
         case, _, identity, inputs = _start_quote(session, sessions, booking_request)
-    handler = build_handler_registry(sessions).resolve("generate_quote")
+    handler = HandlerRegistryFactory(sessions).build().resolve("generate_quote")
     ready = Barrier(2, timeout=10)
 
     def generate():
@@ -108,7 +108,7 @@ def test_concurrent_generation_commits_one_draft(fresh_postgres_engine, booking_
 
 def test_recovery_reuses_draft_after_commit_before_output(db_session, readers, started_quote):
     case, started, identity, inputs = started_quote
-    registry = build_handler_registry(readers)
+    registry = HandlerRegistryFactory(readers).build()
     handler = registry.resolve("generate_quote")
     first = handler(inputs, identity)
     assert first.status == "completed" and registry.supports_retry("generate_quote")
@@ -155,7 +155,7 @@ def test_invalid_or_stale_generation_writes_nothing(db_session, readers, started
     else:
         with db_session.begin():
             _expire_lease(db_session, case)
-    assert build_handler_registry(readers).resolve("generate_quote")(inputs, identity) == StepResult(status="failed")
+    assert HandlerRegistryFactory(readers).build().resolve("generate_quote")(inputs, identity) == StepResult(status="failed")
     with db_session.begin():
         assert db_session.scalar(select(Quote).where(Quote.ticket_id == case.ticket_id)) is None
 
@@ -165,7 +165,7 @@ def test_never_reprices_or_replaces_an_existing_offer(db_session, readers, start
     with db_session.begin():
         offered = _quote(db_session, case)
         original_id = offered.id
-    assert build_handler_registry(readers).resolve("generate_quote")(inputs, identity).status == "failed"
+    assert HandlerRegistryFactory(readers).build().resolve("generate_quote")(inputs, identity).status == "failed"
     with db_session.begin():
         unchanged = db_session.scalars(select(Quote).where(Quote.ticket_id == case.ticket_id)).one()
         assert (unchanged.id, unchanged.status, unchanged.total_minor) == (original_id, "offered", 12500)

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from backend_core.db.models import Approval, Quote, Ticket
 from backend_core.schemas.errors import ErrorData
 from flows.job_flow import JobFlow
-from handlers.registration import build_handler_registry
+from handlers.registration import HandlerRegistryFactory
 from services.job_recovery import JobRecoveryService
 
 from .test_booking_request import booking_request
@@ -135,7 +135,7 @@ def test_quote_rechecks_owner_decision_under_lock(db_session, readers, flagged):
 
 def test_retry_publishes_one_owner_request_and_preserves_early_decision(db_session, readers, flagged):
     case, started, identity, inputs = _start_owner_review(db_session, readers, flagged)
-    registry = build_handler_registry(readers)
+    registry = HandlerRegistryFactory(readers).build()
     handler = registry.resolve("request_owner_approval")
     request = handler(inputs, identity)
     assert request.status == "waiting" and handler(inputs, identity) == request

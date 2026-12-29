@@ -15,10 +15,7 @@ from backend_core.schemas.state import JobProgress, StateData, StepProgress, Tic
 from backend_core.schemas.statuses import TicketClosureReason
 from backend_core.schemas.ticket import JobPlan, TicketRequest
 
-from .claim import (
-    VerifyReconciliation, check_attempts, check_history, check_job_order, entry_step, load_workflows,
-    lock_attempts, lock_runs_and_outputs,
-)
+from .claim import ClaimRepository, ClaimRules, VerifyReconciliation
 from .state import StateRepository
 
 
@@ -26,27 +23,28 @@ class InactiveTicketType(LookupError):
     """A request cannot be accepted until its Ticket type is configured."""
 
 
-def automatic_closure(progress: StateData) -> TicketClosureReason | None:
-    """Only a successful sequence or a terminal decline can close automatically."""
-    if progress.ticket.status != "in_progress":
-        return None
-    for index, job in enumerate(progress.jobs):
-        if job.status != "completed":
-            return None
-        if job.outcome == "declined":
-            if any(later.status != "idle" for later in progress.jobs[index + 1:]):
-                raise ValueError("Jobs executed after a decline")
-            return "declined"
-        if job.outcome is not None:
-            raise ValueError("Unknown Job outcome")
-    return "completed"
-
-
 class TicketRepository:
     def __init__(self, session: Session, *, verify_reconciliation: VerifyReconciliation | None = None):
         self._session = session
+        self._claims = ClaimRepository(session)
         self._states = StateRepository(session)
         self._verify_reconciliation = verify_reconciliation
+
+    @staticmethod
+    def automatic_closure(progress: StateData) -> TicketClosureReason | None:
+        """Only a successful sequence or a terminal decline can close automatically."""
+        if progress.ticket.status != "in_progress":
+            return None
+        for index, job in enumerate(progress.jobs):
+            if job.status != "completed":
+                return None
+            if job.outcome == "declined":
+                if any(later.status != "idle" for later in progress.jobs[index + 1:]):
+                    raise ValueError("Jobs executed after a decline")
+                return "declined"
+            if job.outcome is not None:
+                raise ValueError("Unknown Job outcome")
+        return "completed"
 
     def _require_transaction(self) -> None:
         if not self._session.in_transaction():
@@ -153,7 +151,7 @@ class TicketRepository:
         index = next((i for i, job in enumerate(progress.jobs) if job.id == job_id), None)
         if index is None:
             raise ValueError("Job does not belong to this Ticket")
-        check_job_order(progress, index, state.version)
+        ClaimRules.check_job_order(progress, index, state.version)
         return progress
 
     def initialise_ticket(self, ticket_id: UUID) -> State:
@@ -168,7 +166,7 @@ class TicketRepository:
             raise ValueError("Persisted Jobs exist without State")
 
         plan = JobPlan.model_validate(ticket_type.job_plan)
-        workflows = load_workflows(self._session, {job.workflow_id for job in plan.jobs})
+        workflows = self._claims.load_workflows({job.workflow_id for job in plan.jobs})
         records = [
             Job(id=uuid4(), ticket_id=ticket_id, workflow_id=item.workflow_id,
                 name=item.name, creation_key=f"plan:{index}")
@@ -210,7 +208,7 @@ class TicketRepository:
         if type(expected_state_version) is not int or expected_state_version != state.version:
             raise ValueError("State version mismatch")
 
-        reason = automatic_closure(progress)
+        reason = self.automatic_closure(progress)
         if reason is None:
             if closure_reason not in ("cancelled", "unable_to_complete"):
                 raise ValueError("Ticket has no confirmed terminal outcome")
@@ -226,13 +224,13 @@ class TicketRepository:
             if job.status == "running" or (not may_advance and job.status != "idle"):
                 raise ValueError("Unresolved or out-of-order Job progress")
             may_advance = may_advance and job.status == "completed" and job.outcome is None
-        workflows = load_workflows(self._session, {job.workflow_id for job in progress.jobs})
-        entries = {j.id: entry_step(workflows[j.workflow_id], j, closing=True) for j in progress.jobs}
-        attempts = lock_attempts(self._session, progress)
-        check_attempts(progress, None, attempts)
-        runs, outputs = lock_runs_and_outputs(self._session, progress)
-        check_history(
-            self._session, progress, workflows, attempts, runs, outputs, entries,
+        workflows = self._claims.load_workflows({job.workflow_id for job in progress.jobs})
+        entries = {j.id: ClaimRules.entry_step(workflows[j.workflow_id], j, closing=True) for j in progress.jobs}
+        attempts = self._claims.lock_attempts(progress)
+        ClaimRules.check_attempts(progress, None, attempts)
+        runs, outputs = self._claims.lock_runs_and_outputs(progress)
+        self._claims.check_history(
+            progress, workflows, attempts, runs, outputs, entries,
             self._session.scalar(select(func.clock_timestamp())), None, self._verify_reconciliation,
         )
         progress.ticket.status = "closed"

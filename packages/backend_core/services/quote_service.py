@@ -6,7 +6,7 @@ from uuid import UUID, uuid5
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import Quote
-from backend_core.repositories.quote import latest_quote, lock_validated_booking
+from backend_core.repositories.quote import QuoteRepository
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules
 
@@ -38,13 +38,14 @@ class QuoteService:
             currency=pricing_rules.currency,
         )
         with self._session_factory() as session, session.begin():
-            if not lock_validated_booking(
-                session, ticket_id=ticket_id, step_run_id=step_run_id,
+            quotes = QuoteRepository(session)
+            if not quotes.lock_validated_booking(
+                ticket_id=ticket_id, step_run_id=step_run_id,
                 operation_key=operation_key, request_json=request_json,
                 pricing_json=pricing_rules.model_dump(mode="json", exclude_unset=True),
             ):
                 return None
-            existing = latest_quote(session, ticket_id)
+            existing = quotes.latest_quote(ticket_id)
             if existing is None:
                 session.add(Quote(**draft))
             elif any(getattr(existing, field) != value for field, value in draft.items()):

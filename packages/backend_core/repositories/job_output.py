@@ -215,12 +215,12 @@ class JobOutputRepository:
 
         if producer.status == "failed":
             from backend_core.schemas.recovery_resolution import RecoveryResolution
-            from .reconciliation import verify_saved_reconciliation
+            from .reconciliation import ReconciliationRepository
 
             if not getattr(attempt, "recovery_json", None):
                 raise ValueError("Invalid JobOutput producing StepRun")
             decision = RecoveryResolution.model_validate(attempt.recovery_json)
-            if decision.resolution != "confirmed_completed" or not verify_saved_reconciliation(
+            if decision.resolution != "confirmed_completed" or not ReconciliationRepository.verify_saved(
                 session, owner.ticket_id, attempt, producer, decision,
             ):
                 raise ValueError("Unverified JobOutput producer")

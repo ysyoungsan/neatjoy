@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
-from backend_core.repositories.claim import entry_step
+from backend_core.repositories.claim import ClaimRules
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
 from backend_core.repositories.step_run import FinalisedStepRun, StepRunRepository
 from backend_core.schemas.errors import ErrorData
@@ -14,11 +14,6 @@ from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 from executors.step_executor import StepExecutor
 from schemas import StepExecutionContext, StepIdentity
 from services.reconciliation import ReconciliationService
-
-
-def _ready_step(workflow: WorkflowDefinition, job: JobProgress) -> str | None:
-    step = entry_step(workflow, job)
-    return step.key if step is not None else None
 
 
 class StepExecutionService:
@@ -38,6 +33,11 @@ class StepExecutionService:
         self._executor = executor
         self._assert_healthy = assert_healthy
         self._reconciliation = reconciliation
+
+    @staticmethod
+    def _ready_step(workflow: WorkflowDefinition, job: JobProgress) -> str | None:
+        step = ClaimRules.entry_step(workflow, job)
+        return step.key if step is not None else None
 
     def load_job(self) -> tuple[WorkflowDefinition, JobProgress, int]:
         self._assert_healthy()
@@ -59,7 +59,7 @@ class StepExecutionService:
                 **ownership,
                 expected_state_version=state_version,
                 step=step,
-                select_ready_step=_ready_step,
+                select_ready_step=self._ready_step,
             )
 
         # No execution transaction is open while the handler runs. Only the

@@ -18,7 +18,7 @@ from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import StateData, StepProgress
 from backend_core.schemas.workflow import StepDefinition
 
-from .claim import can_retry_step, check_history, entry_step, load_workflows, lock_runs_and_outputs
+from .claim import ClaimRepository, ClaimRules
 from .execution_block import ExecutionBlockRepository
 from .job_attempt import JobAttemptRepository
 from .job_output import JobOutputRepository
@@ -65,12 +65,13 @@ class LockedInvestigation:
         source, investigation = self.source, self.investigation
         used = sum(run.status == "failed" and run.operation_key == investigation.operation_key
                    and run.id != investigation.request.source_step_run_id for run in source.runs)
-        return can_retry_step(source.step, used, supports_retry, reconciled=True)
+        return ClaimRules.can_retry_step(source.step, used, supports_retry, reconciled=True)
 
 
 class ReconciliationRepository:
     def __init__(self, session: Session):
         self._session = session
+        self._claims = ClaimRepository(session)
 
     def lock(
         self, *, ticket_id: UUID, job_id: UUID, job_attempt_id: UUID,
@@ -142,7 +143,7 @@ class ReconciliationRepository:
         if not investigation.matches(finding, now):
             raise ValueError("Evidence does not match interruption")
         state, progress = locked.state, locked.progress
-        workflows = load_workflows(session, {item.workflow_id for item in progress.jobs})
+        workflows = self._claims.load_workflows({item.workflow_id for item in progress.jobs})
         job, index = source.job, source.index
         if finding.outcome == "confirmed_completed":
             result = finding.step_result
@@ -166,85 +167,87 @@ class ReconciliationRepository:
         StateRepository(session).stage_next(state, repaired)
         session.flush()
         # Check the complete repaired history using the same rules as the next claim.
-        entries = {j.id: entry_step(workflows[j.workflow_id], j, closing=j.status == "completed")
+        entries = {j.id: ClaimRules.entry_step(workflows[j.workflow_id], j, closing=j.status == "completed")
                    for j in repaired.jobs}
-        runs, selected = lock_runs_and_outputs(session, repaired)
-        check_history(session, repaired, workflows, source.attempts, runs, selected, entries, now,
-                      supports_retry, verify_saved_reconciliation)
+        runs, selected = self._claims.lock_runs_and_outputs(repaired)
+        self._claims.check_history(
+            repaired, workflows, source.attempts, runs, selected, entries, now,
+            supports_retry, self.verify_saved,
+        )
         ExecutionBlockRepository(session).clear_execution_block(state.ticket_id, investigation.block)
 
-
-def verify_saved_reconciliation(
-    session: Session, ticket_id: UUID, attempt: JobAttempt, source: StepRun, decision: RecoveryResolution,
-) -> bool:
-    """Recheck persisted proof locally, including during read-only discovery."""
-    if (source.status != "failed" or source.ended_at is None or source.ended_at != attempt.ended_at
-            or source.error_json != attempt.error_json or source.operation_key != f"{attempt.job_id}:{source.step_key}"):
-        return False
-    rows = session.execute(
-        select(Ticket.request_key, Ticket.request_json, Job.id.label("job_id"), StepRun, JobOutput.value_json)
-        .select_from(Ticket).join(TicketType, TicketType.id == Ticket.ticket_type_id)
-        .join(Job, Job.ticket_id == Ticket.id).join(JobAttempt, JobAttempt.job_id == Job.id)
-        .join(StepRun, StepRun.job_attempt_id == JobAttempt.id)
-        .join(JobOutput, JobOutput.produced_by_step_run_id == StepRun.id)
-        .where(Ticket.id == decision.reconciliation_ticket_id, TicketType.key == RECONCILIATION_TYPE,
-               StepRun.step_key == RECONCILIATION_STEP, StepRun.status == "completed",
-               JobOutput.job_id == Job.id, JobOutput.key == RECONCILIATION_OUTPUT, JobOutput.type == "value")
-        .limit(2).execution_options(populate_existing=True)
-    ).all()
-    if len(rows) != 1:
-        return False
-    row = rows[0]
-    record = InvestigationRecord.model_validate(row.value_json)
-    request, finding, probe = record.request, record.finding, row.StepRun
-    if (record.disposition != "applied" or finding is None or record.not_before is not None
-            or request.model_dump(mode="json", exclude_none=True) != row.request_json
-            or row.request_key != f"{RECONCILIATION_TYPE}:{request.execution_block_id}"
-            or request.source_ticket_id != ticket_id or request.source_job_id != attempt.job_id
-            or request.source_job_attempt_id != attempt.id or source.job_attempt_id != attempt.id
-            or request.source_step_run_id != source.id or decision.source_step_run_id != source.id
-            or finding.source_step_run_id != source.id or finding.reconciliation_step_run_id != probe.id
-            or probe.operation_key != f"{row.job_id}:{RECONCILIATION_STEP}"
-            or not source.ended_at <= probe.started_at <= probe.ended_at <= decision.resolved_at
-            or any(item.operation_key != source.operation_key or not probe.started_at <= item.observed_at <= probe.ended_at
-                   for item in finding.evidence)):
-        return False
-    states = StateRepository(session)
-    investigation = states.latest(decision.reconciliation_ticket_id)
-    corrected = states.at_version(ticket_id, record.source_version + 1)
-    if corrected is None or investigation is None:
-        return False
-    investigation_progress = StateData.model_validate(investigation.data)
-    if not any(job.id == row.job_id and step.step_run_id == probe.id and step.status == "completed"
-               for job in investigation_progress.jobs for step in job.steps):
-        return False
-    progress = StateData.model_validate(corrected.data)
-    saved = next((step for job in progress.jobs if job.id == attempt.job_id
-                  for step in job.steps if step.key == source.step_key), None)
-    if saved is None:
-        return False
-    if decision.resolution == "step_retry_allowed":
-        return finding.outcome == "confirmed_no_effect" and saved.status == "idle"
-    if (finding.outcome != "confirmed_completed" or decision.resolution != "confirmed_completed"
-            or saved.status != "completed" or saved.step_run_id != source.id
-            or saved.outcome != finding.step_result.outcome):
-        return False
-    latest = StateData.model_validate(states.latest(ticket_id).data)
-    if not any(job.id == attempt.job_id and saved in job.steps for job in latest.jobs):
-        return False
-    expected = finding.step_result.outputs
-    if not expected:
-        return True
-    rows = session.execute(
-        select(JobOutput.key, JobOutput.id, JobOutput.value_json, StepRun.id.label("producer_id"),
-               StepRun.operation_key, StepRun.status)
-        .join_from(JobOutput, StepRun, JobOutput.produced_by_step_run_id == StepRun.id)
-        .where(JobOutput.job_id == attempt.job_id, JobOutput.id.in_(progress.outputs.values()),
-               JobOutput.key.in_(expected))
-    ).all()
-    return len(rows) == len(expected) and all(
-        progress.outputs.get(output.key) == output.id and output.operation_key == source.operation_key
-        and (output.producer_id == source.id or output.status == "yielded")
-        and JobOutputRepository._json_identity(output.value_json) == JobOutputRepository._json_identity(expected[output.key])
-        for output in rows
-    )
+    @staticmethod
+    def verify_saved(
+        session: Session, ticket_id: UUID, attempt: JobAttempt, source: StepRun, decision: RecoveryResolution,
+    ) -> bool:
+        """Recheck persisted proof locally, including during read-only discovery."""
+        if (source.status != "failed" or source.ended_at is None or source.ended_at != attempt.ended_at
+                or source.error_json != attempt.error_json or source.operation_key != f"{attempt.job_id}:{source.step_key}"):
+            return False
+        rows = session.execute(
+            select(Ticket.request_key, Ticket.request_json, Job.id.label("job_id"), StepRun, JobOutput.value_json)
+            .select_from(Ticket).join(TicketType, TicketType.id == Ticket.ticket_type_id)
+            .join(Job, Job.ticket_id == Ticket.id).join(JobAttempt, JobAttempt.job_id == Job.id)
+            .join(StepRun, StepRun.job_attempt_id == JobAttempt.id)
+            .join(JobOutput, JobOutput.produced_by_step_run_id == StepRun.id)
+            .where(Ticket.id == decision.reconciliation_ticket_id, TicketType.key == RECONCILIATION_TYPE,
+                   StepRun.step_key == RECONCILIATION_STEP, StepRun.status == "completed",
+                   JobOutput.job_id == Job.id, JobOutput.key == RECONCILIATION_OUTPUT, JobOutput.type == "value")
+            .limit(2).execution_options(populate_existing=True)
+        ).all()
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        record = InvestigationRecord.model_validate(row.value_json)
+        request, finding, probe = record.request, record.finding, row.StepRun
+        if (record.disposition != "applied" or finding is None or record.not_before is not None
+                or request.model_dump(mode="json", exclude_none=True) != row.request_json
+                or row.request_key != f"{RECONCILIATION_TYPE}:{request.execution_block_id}"
+                or request.source_ticket_id != ticket_id or request.source_job_id != attempt.job_id
+                or request.source_job_attempt_id != attempt.id or source.job_attempt_id != attempt.id
+                or request.source_step_run_id != source.id or decision.source_step_run_id != source.id
+                or finding.source_step_run_id != source.id or finding.reconciliation_step_run_id != probe.id
+                or probe.operation_key != f"{row.job_id}:{RECONCILIATION_STEP}"
+                or not source.ended_at <= probe.started_at <= probe.ended_at <= decision.resolved_at
+                or any(item.operation_key != source.operation_key or not probe.started_at <= item.observed_at <= probe.ended_at
+                       for item in finding.evidence)):
+            return False
+        states = StateRepository(session)
+        investigation = states.latest(decision.reconciliation_ticket_id)
+        corrected = states.at_version(ticket_id, record.source_version + 1)
+        if corrected is None or investigation is None:
+            return False
+        investigation_progress = StateData.model_validate(investigation.data)
+        if not any(job.id == row.job_id and step.step_run_id == probe.id and step.status == "completed"
+                   for job in investigation_progress.jobs for step in job.steps):
+            return False
+        progress = StateData.model_validate(corrected.data)
+        saved = next((step for job in progress.jobs if job.id == attempt.job_id
+                      for step in job.steps if step.key == source.step_key), None)
+        if saved is None:
+            return False
+        if decision.resolution == "step_retry_allowed":
+            return finding.outcome == "confirmed_no_effect" and saved.status == "idle"
+        if (finding.outcome != "confirmed_completed" or decision.resolution != "confirmed_completed"
+                or saved.status != "completed" or saved.step_run_id != source.id
+                or saved.outcome != finding.step_result.outcome):
+            return False
+        latest = StateData.model_validate(states.latest(ticket_id).data)
+        if not any(job.id == attempt.job_id and saved in job.steps for job in latest.jobs):
+            return False
+        expected = finding.step_result.outputs
+        if not expected:
+            return True
+        rows = session.execute(
+            select(JobOutput.key, JobOutput.id, JobOutput.value_json, StepRun.id.label("producer_id"),
+                   StepRun.operation_key, StepRun.status)
+            .join_from(JobOutput, StepRun, JobOutput.produced_by_step_run_id == StepRun.id)
+            .where(JobOutput.job_id == attempt.job_id, JobOutput.id.in_(progress.outputs.values()),
+                   JobOutput.key.in_(expected))
+        ).all()
+        return len(rows) == len(expected) and all(
+            progress.outputs.get(output.key) == output.id and output.operation_key == source.operation_key
+            and (output.producer_id == source.id or output.status == "yielded")
+            and JobOutputRepository._json_identity(output.value_json) == JobOutputRepository._json_identity(expected[output.key])
+            for output in rows
+        )

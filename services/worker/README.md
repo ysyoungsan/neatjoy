@@ -11,7 +11,7 @@ Each sweep has two passes. Both follow all discovery pages, including empty page
 
 A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
 
-Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `handler_registrations(session_factory)` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
+Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each business operation to `HandlerRegistryFactory.registrations()` using the handler key from the pinned Workflow. Pass `handlers` to [WorkerFactory](src/app.py) to override the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
 
 The default registry includes the retry-safe [booking handlers](src/handlers/booking.py) `validate_request`, `request_owner_approval`, `generate_quote` and `request_quote_approval`. A Worker with an empty registry warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
@@ -28,7 +28,7 @@ After the StepRun start commits, the [executor](src/executors/step_executor.py) 
 
 Use the StepRun ID to link an Approval or InputRequest to the run that created it. Retries and resumptions get fresh Attempt and StepRun IDs while keeping the same operation key. Business services must enforce idempotency for the underlying operation.
 
-Bind shared services with `functools.partial` during registration. Give database services the session factory so each operation can open a short transaction and close it before waiting for external calls.
+Implement each handler as a callable class with `__call__(self, inputs, identity)`. Pass shared services to its constructor during registration. Give database services the session factory so each operation can open a short transaction and close it before waiting for external calls.
 
 ### Booking request validation
 
@@ -64,7 +64,7 @@ Flask is responsible for recording the authorised decision. On resumption the Wo
 
 ## Step inputs
 
-The Worker builds the [input resolvers](src/services/input_registration.py) once at startup. Pass `input_resolvers` to `build_worker` to replace individual sources. Each database read finishes before the business handler runs.
+The Worker builds the [input resolvers](src/services/input_registration.py) once at startup. Pass `input_resolvers` to `WorkerFactory` to replace individual sources. Each database read finishes before the business handler runs.
 
 | Workflow source | Input key and value |
 | --- | --- |
@@ -96,23 +96,17 @@ Get-Content -Raw infra/local/reconciliation.sql | docker compose -f infra/local/
 
 The [setup script](../../infra/local/reconciliation.sql) adds a versioned `reconciliation` Ticket type with one Job pinned to a Workflow. It leaves existing type versions alone. If the active type is missing, the Worker preserves the original block and retries the request on later sweeps.
 
-The normal pass can initialise the investigation Ticket (T2) in the same sweep. The [investigation Step](src/services/reconciliation.py) uses the interrupted Step's pinned handler key. Keep `reconcile_step` reserved for the Worker. For operations that support investigation, register a read-only probe and a separate verifier together. Here is an illustrative entry in [registration.py](src/handlers/registration.py).
+The normal pass can initialise the investigation Ticket (T2) in the same sweep. The [investigation Step](src/services/reconciliation.py) uses the interrupted Step's pinned handler key. Keep `reconcile_step` reserved for the Worker. For operations that support investigation, register a read-only probe and a separate verifier together. This example shows an entry for [HandlerRegistryFactory.registrations()](src/handlers/registration.py).
 
 ```python
-from functools import partial
-
-
-def handler_registrations(session_factory):
-    payments = PaymentService(session_factory)
-    return (
-        HandlerRegistration(
-            key="charge_customer",
-            handler=partial(charge_customer, payments=payments),
-            reconciliation_handler=lookup_charge,
-            verify_evidence=verify_charge,
-            retry_safe=False,
-        ),
-    )
+payments = PaymentService(self.session_factory)
+entry = HandlerRegistration(
+    key="charge_customer",
+    handler=ChargeCustomerHandler(payments),
+    reconciliation_handler=payments.lookup_charge,
+    verify_evidence=payments.verify_charge,
+    retry_safe=False,
+)
 ```
 
 - `lookup_charge(inputs)` receives the [request IDs](../../packages/backend_core/schemas/reconciliation.py), original `request_json`, stable `operation_key`, `reconciliation_ticket_id` and `reconciliation_step_run_id`. It returns a `ReconciliationResult`. Record when the evidence was observed during this probe.

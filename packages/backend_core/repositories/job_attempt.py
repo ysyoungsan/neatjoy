@@ -18,12 +18,8 @@ from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ExecutionStatus
 from backend_core.schemas.workflow import WorkflowDefinition
 
-from .claim import (
-    PendingWait, VerifyReconciliation, activate_job, check_attempts, check_history,
-    check_job_order, entry_step, load_workflows, lock_attempts, lock_runs_and_outputs,
-    selected_wait, wait_responses,
-)
-from .job_context import pin_job_context
+from .claim import ClaimRepository, ClaimRules, PendingWait, VerifyReconciliation
+from .job_context import JobContextRepository
 from .state import StateRepository
 
 
@@ -68,6 +64,7 @@ class JobAttemptRepository:
         verify_reconciliation: VerifyReconciliation | None = None,
     ):
         self._session = session
+        self._claims = ClaimRepository(session)
         self._supports_retry = supports_retry
         self._verify_reconciliation = verify_reconciliation
         self._states = StateRepository(session)
@@ -125,7 +122,7 @@ class JobAttemptRepository:
         if index is None:
             raise ValueError("Job does not exist in State")
         job = progress.jobs[index]
-        check_job_order(progress, index, state.version)
+        ClaimRules.check_job_order(progress, index, state.version)
         if job.status != "idle" and expected_previous_attempt_id is None:
             raise ValueError("Job is not idle; resumption requires the previous JobAttempt ID")
         if job.status not in ("idle", "waiting", "running"):
@@ -146,47 +143,47 @@ class JobAttemptRepository:
         if plan != {item.id: item.workflow_id for item in progress.jobs}:
             raise ValueError("Persisted Jobs do not match State")
         workflow_ids = {item.workflow_id for item in progress.jobs}
-        workflows = load_workflows(session, workflow_ids)
-        entries = {item.id: entry_step(workflows[item.workflow_id], item) for item in progress.jobs}
+        workflows = self._claims.load_workflows(workflow_ids)
+        entries = {item.id: ClaimRules.entry_step(workflows[item.workflow_id], item) for item in progress.jobs}
         step = entries[job_id]
         if step is None:
             raise ValueError("Job has no eligible Step")
 
         # 3. Serialise ownership across all Jobs. An expired live row still
         # blocks a claim, even if the last Step already saved its result.
-        attempts = lock_attempts(session, progress)
-        previous = check_attempts(progress, job, attempts)
+        attempts = self._claims.lock_attempts(progress)
+        previous = ClaimRules.check_attempts(progress, job, attempts)
         if any(a.id == job_attempt_id or a.lease_token == lease_token for a in attempts):
             raise ValueError("A fresh JobAttempt ID and lease token are required")
         if previous is not None and previous.id != expected_previous_attempt_id:
             raise ValueError("Previous JobAttempt mismatch")
 
-        runs, outputs = lock_runs_and_outputs(session, progress)
+        runs, outputs = self._claims.lock_runs_and_outputs(progress)
         now = session.scalar(select(func.clock_timestamp()))
-        reserved_run_id = check_history(
-            session, progress, workflows, attempts, runs, outputs, entries, now,
+        reserved_run_id = self._claims.check_history(
+            progress, workflows, attempts, runs, outputs, entries, now,
             self._supports_retry, self._verify_reconciliation,
         )
 
         # 4. Reserve the response by advancing only the selected wait to
         # running/idle. Preserve the yielded run and original output IDs.
         before = self._states.at_version(ticket_id, state.version - 1) if reserved_run_id else None
-        wait_id = selected_wait(
+        wait_id = ClaimRules.selected_wait(
             progress, index, step, previous, runs, reserved_run_id, before.data if before else None,
         )
         if wait_id is not None:
             if wait_response_id is None:
                 raise ValueError("Missing reserved response ID")
             wait = PendingWait(step, wait_id, outputs)
-            responses = wait_responses(session, {ticket_id: wait}, lock_response_id=wait_response_id)
+            responses = self._claims.wait_responses({ticket_id: wait}, lock_response_id=wait_response_id)
             if responses.get(ticket_id) != wait_response_id:
                 raise ValueError("No valid response for the selected wait")
         elif wait_response_id is not None:
             raise ValueError("Unexpected wait response ID")
 
-        context_id = pin_job_context(session, job, workflows[job.workflow_id])
+        context_id = JobContextRepository(session).pin_job_context(job, workflows[job.workflow_id])
         if job.status != "running":
-            progress = activate_job(progress, index, wait_id)
+            progress = ClaimRules.activate_job(progress, index, wait_id)
             progress.jobs[index].job_context_id = context_id
             state = self._states.stage_next(state, progress)
 

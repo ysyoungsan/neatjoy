@@ -125,8 +125,8 @@ def test_polling_rejects_invalid_database_url_without_logging_it(entry_point, mo
 def test_continuous_worker_handles_stop_and_releases_resources(entry_point, monkeypatch, signum):
     engine, worker = Mock(), Mock()
     previous = {key: signal.getsignal(key) for key in (signal.SIGINT, signal.SIGTERM)}
-    monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
-    monkeypatch.setattr(entry_point, "build_worker", Mock(return_value=worker))
+    monkeypatch.setattr("backend_core.database.Database.create_engine", Mock(return_value=engine))
+    monkeypatch.setattr(entry_point.WorkerFactory, "build", Mock(return_value=worker))
 
     def interrupt():
         handler = signal.getsignal(signum)
@@ -144,8 +144,8 @@ def test_continuous_worker_handles_stop_and_releases_resources(entry_point, monk
 
 def test_once_reports_an_unsuccessful_sweep_and_disposes_engine(entry_point, monkeypatch):
     engine, worker = Mock(), Mock()
-    monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
-    monkeypatch.setattr(entry_point, "build_worker", Mock(return_value=worker))
+    monkeypatch.setattr("backend_core.database.Database.create_engine", Mock(return_value=engine))
+    monkeypatch.setattr(entry_point.WorkerFactory, "build", Mock(return_value=worker))
     worker.poll_once.return_value = False
     assert entry_point.main(["--once"]) == 1
     worker.poll_once.assert_called_once_with()
@@ -156,13 +156,13 @@ def test_once_reports_an_unsuccessful_sweep_and_disposes_engine(entry_point, mon
 @pytest.mark.parametrize("args,method", [([], "run"), (["--once"], "poll_once")])
 def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, args, method):
     engine = Mock()
-    monkeypatch.setattr("backend_core.database.create_database_engine", Mock(return_value=engine))
+    monkeypatch.setattr("backend_core.database.Database.create_engine", Mock(return_value=engine))
     entries = Mock(return_value=(dict(key="validate_request", handler=Mock()),))
-    monkeypatch.setattr(registration, "handler_registrations", entries)
-    factory = Mock(wraps=registration.build_handler_registry)
-    monkeypatch.setattr(registration, "build_handler_registry", factory)
-    inputs = Mock(wraps=input_registration.build_input_resolvers)
-    monkeypatch.setattr(input_registration, "build_input_resolvers", inputs)
+    monkeypatch.setattr(registration.HandlerRegistryFactory, "registrations", entries)
+    factory = Mock(wraps=registration.HandlerRegistryFactory)
+    monkeypatch.setattr(registration, "HandlerRegistryFactory", factory)
+    inputs = Mock(wraps=input_registration.InputResolverFactory)
+    monkeypatch.setattr(input_registration, "InputResolverFactory", inputs)
     poll = Mock(return_value=True)
     monkeypatch.setattr(f"worker.Worker.{method}", poll)
 
@@ -170,7 +170,7 @@ def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, 
     inputs.assert_called_once()
     sessions = inputs.call_args.args[0]
     factory.assert_called_once_with(sessions)
-    entries.assert_called_once_with(sessions)
+    entries.assert_called_once_with()
     poll.assert_called_once_with()
     assert "No business handlers registered" not in caplog.text
     engine.dispose.assert_called_once_with()
@@ -178,7 +178,7 @@ def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, 
 
 def test_explicit_empty_registry_bypasses_central_registration(entry_point, monkeypatch, caplog):
     factory = Mock()
-    monkeypatch.setattr(registration, "build_handler_registry", factory)
-    entry_point.build_worker(Mock(), WorkerConfig(openai_api_key=""), handlers=HandlerRegistry())
+    monkeypatch.setattr(registration, "HandlerRegistryFactory", factory)
+    entry_point.WorkerFactory(Mock(), WorkerConfig(openai_api_key=""), handlers=HandlerRegistry()).build()
     factory.assert_not_called()
     assert "No business handlers registered" in caplog.text

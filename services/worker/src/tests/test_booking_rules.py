@@ -10,14 +10,14 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from backend_core.db.models import ContextItem, Ticket
-from backend_core.repositories.step_input import context_items
+from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
 from backend_core.schemas.state import StepProgress
 from backend_core.schemas.workflow import WorkflowDefinition
 from executors.step_executor import StepExecutor
-from handlers.registration import build_handler_registry
-from services.input_registration import build_input_resolvers
+from handlers.registration import HandlerRegistryFactory
+from services.input_registration import InputResolverFactory
 from services.step_execution import StepExecutionService
 
 from .test_booking_request import booking_request
@@ -103,7 +103,7 @@ def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, reade
     with db_session.begin():
         case, claim = _booking_case(db_session, booking_request | change, postcode)
 
-    executor = StepExecutor(build_handler_registry(readers), build_input_resolvers(readers))
+    executor = StepExecutor(HandlerRegistryFactory(readers).build(), InputResolverFactory(readers).build())
     execution = StepExecutionService(readers, claim, executor, assert_healthy=lambda: None)
     result = execution.execute(case.workflow.steps[0], claim.state_version)
     saved = _snapshot(db_session, case)
@@ -160,10 +160,10 @@ def test_inactive_drafts_then_pinned_booking_inputs_survive_publication(db_sessi
     assert _discover(db_session, case) is not None
     with db_session.begin():
         claim = _claim(db_session, case)
-        selected = context_items(db_session, claim.state_data.jobs[0].job_context_id)
+        selected = StepInputRepository(db_session).context_items(claim.state_data.jobs[0].job_context_id)
         assert {item.id for item in selected} == ids
         started = _start(db_session, case, claim.state_version)
-    resolve = build_input_resolvers(readers)["context"]
+    resolve = InputResolverFactory(readers).build()["context"]
     assert resolve("service_rules", _context(case, started))["frequency"] == "one_off"
     with db_session.begin():
         validated = _finish(db_session, case, started, _validation_result())
@@ -182,7 +182,7 @@ def test_inactive_drafts_then_pinned_booking_inputs_survive_publication(db_sessi
         ))
         quote_step = _start(db_session, case, validated.state_version, 1)
     # A fresh resolver reads the saved links even when the active price has changed.
-    resolve = build_input_resolvers(readers)["context"]
+    resolve = InputResolverFactory(readers).build()["context"]
     pricing = PricingRules.model_validate(resolve("pricing_rules", _context(case, quote_step)))
     assert pricing.rate_for(REGULAR, 2).total_minor == 14900
 
@@ -207,7 +207,7 @@ def test_resolver_leaves_booking_rule_validation_to_the_caller(db_session, reade
         case = _custom_case(db_session, {"inputs": [{"source": "context", "key": key}]})
         claim = _claim(db_session, case)
         context = _context(case, _start(db_session, case, claim.state_version))
-    value = build_input_resolvers(readers)["context"](key, context)
+    value = InputResolverFactory(readers).build()["context"](key, context)
     assert value == content
     with pytest.raises(ValidationError):
         schema.model_validate(value)

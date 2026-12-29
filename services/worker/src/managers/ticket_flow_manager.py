@@ -23,24 +23,15 @@ class TicketFlowManager:
         self, ticket_id: UUID, *, should_stop: Callable[[], bool] | None = None,
     ) -> TicketResult:
         """Recheck the Ticket by ID, even when a discovery page supplied it."""
-        from flows.ticket_flow import TicketFlow
-
-        def run_flow() -> TicketResult:
-            result = TicketFlow(ticket_id, self._jobs, should_stop=should_stop).kickoff()
-            if (not isinstance(result, TicketResult) or result.ticket_id != ticket_id
-                    or result.disposition == "closed"):
-                raise ValueError("Expected a routing result for the requested Ticket")
-            return result
-
         if should_stop is not None and should_stop():
             return TicketResult(ticket_id=ticket_id, disposition="no_work")
 
-        result = run_flow()
+        result = self._run_flow(ticket_id, should_stop)
         if result.disposition == "initialise":
             with self._jobs.session_factory() as session, session.begin():
                 TicketRepository(session).initialise_ticket(ticket_id)
             # A fresh Flow sees the committed plan and any intervening claim or block.
-            result = run_flow()
+            result = self._run_flow(ticket_id, should_stop)
             if result.disposition == "initialise":
                 raise ValueError("Ticket still requires initialisation after commit")
 
@@ -57,3 +48,12 @@ class TicketFlowManager:
         return TicketResult(
             ticket_id=ticket_id, disposition="closed", state_version=version, closure_reason=result.closure_reason,
         )
+
+    def _run_flow(self, ticket_id: UUID, should_stop: Callable[[], bool] | None) -> TicketResult:
+        from flows.ticket_flow import TicketFlow
+
+        result = TicketFlow(ticket_id, self._jobs, should_stop=should_stop).kickoff()
+        if (not isinstance(result, TicketResult) or result.ticket_id != ticket_id
+                or result.disposition == "closed"):
+            raise ValueError("Expected a routing result for the requested Ticket")
+        return result

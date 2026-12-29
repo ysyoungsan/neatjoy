@@ -8,11 +8,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import Approval, Quote, Ticket
-from backend_core.repositories.approval import matching_requests, owner_approval_id
-from backend_core.repositories.quote import (
-    is_approval_step, lock_booking_step, lock_quote_for_approval, validation_outcome,
-)
-from backend_core.repositories.step_input import reserved_response
+from backend_core.repositories.approval import ApprovalRepository
+from backend_core.repositories.quote import QuoteRepository
+from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.booking import BookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ApprovalStatus
@@ -34,19 +32,20 @@ class ApprovalService:
     ) -> ApprovalResult | None:
         """Review the original request before any Quote is generated."""
         with self._session_factory() as session, session.begin():
-            locked = lock_booking_step(
-                session, ticket_id=ticket_id, step_run_id=step_run_id,
+            quotes = QuoteRepository(session)
+            locked = quotes.lock_booking_step(
+                ticket_id=ticket_id, step_run_id=step_run_id,
                 operation_key=operation_key, request_json=request.model_dump(mode="json"),
             )
             if locked is None:
                 return None
             state, job = locked
-            if (validation_outcome(job) != "owner_review_required"
-                    or not is_approval_step(session, job, OWNER_APPROVAL_HANDLER)):
+            if (quotes.validation_outcome(job) != "owner_review_required"
+                    or not quotes.is_approval_step(job, OWNER_APPROVAL_HANDLER)):
                 return None
             ticket = session.get(Ticket, ticket_id)
             review = Approval(
-                id=owner_approval_id(ticket, operation_key), ticket_id=ticket_id,
+                id=ApprovalRepository.owner_approval_id(ticket, operation_key), ticket_id=ticket_id,
                 requested_by_step_run_id=step_run_id, target_type="Ticket", target_id=ticket_id,
                 decision_maker="owner", decision="pending",
             )
@@ -60,14 +59,15 @@ class ApprovalService:
         if not isinstance(customer_id, UUID):
             return None
         with self._session_factory() as session, session.begin():
-            locked = lock_booking_step(
-                session, ticket_id=ticket_id, step_run_id=step_run_id,
+            quotes = QuoteRepository(session)
+            locked = quotes.lock_booking_step(
+                ticket_id=ticket_id, step_run_id=step_run_id,
                 operation_key=operation_key, customer_id=customer_id,
             )
             if locked is None:
                 return None
             state, job = locked
-            quote = lock_quote_for_approval(session, state, job, quote_id)
+            quote = quotes.lock_quote_for_approval(state, job, quote_id)
             if quote is None:
                 return None
             request = Approval(
@@ -82,7 +82,7 @@ class ApprovalService:
         session: Session, state: StateData, job: JobProgress, request: Approval,
         output_key: str, approval_id: UUID | None, quote: Quote | None = None,
     ) -> ApprovalResult | None:
-        requests = matching_requests(session, request)
+        requests = ApprovalRepository(session).matching_requests(request)
         if len(requests) > 1:
             return None
         existing = requests[0] if requests else None
@@ -91,7 +91,7 @@ class ApprovalService:
             if existing is None or approval_id != existing.id:
                 return None
             try:
-                reserved_response(session, state, job, approval_id, "approval")
+                StepInputRepository(session).reserved_response(state, job, approval_id, "approval")
             except ValueError:
                 return None
             if quote is not None:

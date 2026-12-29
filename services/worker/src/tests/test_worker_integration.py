@@ -48,11 +48,11 @@ WORKER_ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def build(monkeypatch, postgres_engine):
     monkeypatch.syspath_prepend(str(WORKER_ROOT))
-    from src.app import build_worker
+    from src.app import WorkerFactory
 
     def create(handlers=None, *, recovery_budget=RecoveryBudgetConfig(), **kwargs):
         config = WorkerConfig(openai_api_key="", poll_batch_size=3, recovery_budget=recovery_budget)
-        return build_worker(postgres_engine, config, handlers=handlers, **kwargs)
+        return WorkerFactory(postgres_engine, config, handlers=handlers, **kwargs).build()
 
     return create
 
@@ -179,9 +179,9 @@ def test_registration_binds_a_shared_service_with_fresh_sessions(postgres_engine
         assert read_run(identity.step_run_id) == identity.operation_key
         return _validation_result() if identity.step_key == first.key else StepResult(status="completed")
 
-    def registrations(session_factory):
+    def registrations(factory):
         def read_run(run_id):
-            with session_factory() as session:
+            with factory.session_factory() as session:
                 sessions.append(session)
                 return session.get(StepRun, run_id).operation_key
 
@@ -190,7 +190,7 @@ def test_registration_binds_a_shared_service_with_fresh_sessions(postgres_engine
             for step in (first, second)
         )
 
-    monkeypatch.setattr(registration, "handler_registrations", registrations)
+    monkeypatch.setattr(registration.HandlerRegistryFactory, "registrations", registrations)
     worker = build()
     assert not sessions
     assert worker.poll_once()
@@ -252,7 +252,7 @@ def test_poll_does_not_claim_unsupported_work(postgres_engine, build, missing, m
     inputs = [StepInput(key="unknown", source="ticket")] if missing == "input_key" else []
     case = _seed(postgres_engine, wait=missing == "resolver", inputs=inputs)
     if missing == "resolver":
-        monkeypatch.setattr("services.input_registration.build_input_resolvers", lambda *_: {})
+        monkeypatch.setattr("services.input_registration.InputResolverFactory.build", lambda *_: {})
     handlers = HandlerRegistry()
     first = Mock(return_value=_validation_result())
     handlers.register(case.workflow.steps[0].handler, first)

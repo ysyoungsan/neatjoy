@@ -20,12 +20,9 @@ from backend_core.schemas.state import StateData
 from backend_core.schemas.statuses import TicketClosureReason
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 
-from .claim import (
-    PendingWait, VerifyReconciliation, check_attempts, check_history, check_job_order,
-    entry_step, selected_wait, wait_responses,
-)
-from .job_context import select_contexts
-from .ticket import automatic_closure
+from .claim import ClaimRepository, ClaimRules, PendingWait, VerifyReconciliation
+from .job_context import JobContextRepository
+from .ticket import TicketRepository
 
 
 class JobCandidate(TypedDict):
@@ -85,6 +82,7 @@ class JobDiscoveryRepository:
         verify_reconciliation: VerifyReconciliation | None = None,
     ):
         self._session = session
+        self._claims = ClaimRepository(session)
         self._supports_step = supports_step
         self._supports_retry = supports_retry
         self._supports_investigation = supports_investigation
@@ -140,7 +138,7 @@ class JobDiscoveryRepository:
                 workflows = {key: WorkflowDefinition.model_validate(data)
                              for key, data in evidence.definitions.items()}
                 entries = {
-                    j.id: entry_step(workflows[j.workflow_id], j, closing=index is None) for j in progress.jobs
+                    j.id: ClaimRules.entry_step(workflows[j.workflow_id], j, closing=index is None) for j in progress.jobs
                 }
                 job = progress.jobs[index] if index is not None else None
                 # A claim can run multiple Steps before it yields. Leave the
@@ -155,20 +153,20 @@ class JobDiscoveryRepository:
                     if saved.status in ("idle", "waiting")
                 ):
                     continue
-                previous = check_attempts(progress, job, evidence.attempts)
-                reserved = check_history(
-                    session, progress, workflows, evidence.attempts, evidence.runs, evidence.outputs,
+                previous = ClaimRules.check_attempts(progress, job, evidence.attempts)
+                reserved = self._claims.check_history(
+                    progress, workflows, evidence.attempts, evidence.runs, evidence.outputs,
                     entries, now, self._supports_retry, self._verify_reconciliation,
                 )
                 if job is None:
                     candidates[ticket] = TicketCandidate(
-                        ticket, "finalise", evidence.version, closure_reason=automatic_closure(progress),
+                        ticket, "finalise", evidence.version, closure_reason=TicketRepository.automatic_closure(progress),
                     )
                     continue
                 step = entries[job.id]
                 if step is None:
                     continue
-                wait_id = selected_wait(
+                wait_id = ClaimRules.selected_wait(
                     progress, index, step, previous, evidence.runs, reserved, evidence.prior,
                 )
             except ValueError:
@@ -183,13 +181,13 @@ class JobDiscoveryRepository:
             )
             candidates[ticket] = TicketCandidate(ticket, "execute", evidence.version, job=candidate)
 
-        eligible = select_contexts(session, context_jobs.values())
+        eligible = JobContextRepository(session).select_contexts(context_jobs.values())
         for ticket, (job, _) in context_jobs.items():
             if job.id not in eligible:
                 del candidates[ticket]
                 waits.pop(ticket, None)
 
-        responses = wait_responses(session, waits)
+        responses = self._claims.wait_responses(waits)
         for ticket in waits:
             if ticket in responses:
                 candidate = candidates[ticket].job
@@ -265,13 +263,13 @@ class JobDiscoveryRepository:
                 progress = StateData.model_validate(row.data)
                 if progress.ticket.id != ticket_id:
                     continue
-                if lifecycle and automatic_closure(progress):
+                if lifecycle and TicketRepository.automatic_closure(progress):
                     snapshots[ticket_id] = _TicketEvidence(row.version, progress, None, row.previous_data)
                     continue
                 index = next((i for i, job in enumerate(progress.jobs) if job.status != "completed"), None)
                 if index is None or progress.jobs[index].status not in ("idle", "waiting", "running"):
                     continue
-                check_job_order(progress, index, row.version)
+                ClaimRules.check_job_order(progress, index, row.version)
                 snapshots[ticket_id] = _TicketEvidence(row.version, progress, index, row.previous_data)
             except ValueError:
                 # Bad progress belongs to recovery. Do not stall unrelated Tickets.

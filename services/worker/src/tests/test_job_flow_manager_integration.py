@@ -16,7 +16,7 @@ from backend_core.schemas.workflow import StepResult
 from config import WorkerConfig
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
-from services.input_registration import build_input_resolvers
+from services.input_registration import InputResolverFactory
 
 from .test_job_attempt_integration import (
     _claim, _manual_block, _read_execution_rows, _validation_result,
@@ -125,7 +125,7 @@ def test_yield_and_resume_with_the_reserved_response(factory):
 
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
-    manager = _manager(factory, first, second, input_resolvers=build_input_resolvers(factory))
+    manager = _manager(factory, first, second, input_resolvers=InputResolverFactory(factory).build())
     waiting = manager.run_job(**_candidate(manager, case))
     previous, = _rows(factory, case)["job_attempts"]
     assert waiting.status == "waiting" and waiting.state_version == 4

@@ -91,7 +91,7 @@ def test_polling_resumes_after_investigation_even_after_restart(postgres_engine,
     item = _setup(postgres_engine, manual=manual)
     budget = RecoveryBudgetConfig(reconciliation_max_attempts=0 if manual else 1)
     first, second = item.case.workflow.steps
-    monkeypatch.setattr(registration, "handler_registrations", lambda factory: (
+    monkeypatch.setattr(registration.HandlerRegistryFactory, "registrations", lambda factory: (
         dict(key=first.handler, handler=item.first, reconciliation_handler=item.probe, verify_evidence=item.verify),
         dict(key=second.handler, handler=item.second),
     ))

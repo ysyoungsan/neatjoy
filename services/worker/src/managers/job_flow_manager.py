@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from backend_core.repositories.claim import VerifyReconciliation
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
 from backend_core.repositories.job_discovery import JobDiscoveryPage, JobDiscoveryRepository, TicketCandidate
-from backend_core.repositories.reconciliation import verify_saved_reconciliation
+from backend_core.repositories.reconciliation import ReconciliationRepository
 from backend_core.schemas.errors import ErrorData
 from backend_core.schemas.workflow import InputSource
 from config import WorkerConfig
@@ -53,7 +53,7 @@ class JobFlowManager:
         self._config = config if config is not None else WorkerConfig.from_env(require_openai_key=False)
         self._handlers = handlers
         self._executor = StepExecutor(handlers, input_resolvers)
-        self.verify_reconciliation = verify_reconciliation or verify_saved_reconciliation
+        self.verify_reconciliation = verify_reconciliation or ReconciliationRepository.verify_saved
         self._reconciliation = ReconciliationService(
             session_factory, handlers, self._executor, self._config.recovery_budget,
         )

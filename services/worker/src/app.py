@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -18,60 +19,61 @@ if TYPE_CHECKING:
     from backend_core.schemas.workflow import InputSource
     from executors.step_executor import InputResolver
     from handlers.registry import HandlerRegistry
-    from worker import Worker
-
-
-def build_worker(
-    engine: Engine,
-    config: WorkerConfig,
-    *,
-    handlers: HandlerRegistry | None = None,
-    input_resolvers: dict[InputSource, InputResolver] | None = None,
-) -> Worker:
-    """Assemble process-local dependencies after configuration validation."""
-    from sqlalchemy import text
-    from sqlalchemy.orm import Session
-
-    from flows.job_flow import JobFlow
-    from handlers.registration import build_handler_registry
-    from managers.job_flow_manager import JobFlowManager
-    from managers.ticket_flow_manager import TicketFlowManager
-    from services.input_registration import build_input_resolvers
     from services.job_recovery import JobRecoveryService
     from worker import Worker
 
-    def session_factory() -> Session:
-        return Session(engine)
 
-    if handlers is None:
-        handlers = build_handler_registry(session_factory)
-    if not handlers:
-        logging.warning(
-            "No business handlers registered. Tickets can be initialised or closed. Jobs will remain unclaimed."
+class WorkerFactory:
+    """Assemble process-local dependencies after configuration validation."""
+
+    def __init__(
+        self,
+        engine: Engine,
+        config: WorkerConfig,
+        *,
+        handlers: HandlerRegistry | None = None,
+        input_resolvers: dict[InputSource, InputResolver] | None = None,
+    ):
+        from backend_core.database import Database
+        from flows.job_flow import JobFlow
+        from handlers.registration import HandlerRegistryFactory
+
+        self._database = Database(engine)
+        self._config = config
+        if handlers is None:
+            handlers = HandlerRegistryFactory(self._database.session).build()
+        self._handlers = handlers
+        self._input_resolvers = input_resolvers
+        self._route = JobFlow().determine_eligible_step
+
+    def build(self) -> Worker:
+        from managers.job_flow_manager import JobFlowManager
+        from managers.ticket_flow_manager import TicketFlowManager
+        from services.input_registration import InputResolverFactory
+        from worker import Worker
+
+        if not self._handlers:
+            logging.warning(
+                "No business handlers registered. Tickets can be initialised or closed. Jobs will remain unclaimed."
+            )
+
+        jobs = JobFlowManager(
+            self._database.session, self._handlers, worker_id=str(uuid4()), config=self._config,
+            input_resolvers=InputResolverFactory(self._database.session).build(self._input_resolvers),
         )
-
-    jobs = JobFlowManager(
-        session_factory, handlers, worker_id=str(uuid4()), config=config,
-        input_resolvers=build_input_resolvers(session_factory, input_resolvers),
-    )
-    route = JobFlow().determine_eligible_step
+        return Worker(TicketFlowManager(jobs), self._config, recovery=self._recovery)
 
     @contextmanager
-    def recovery():
-        # One short transaction per page or candidate. A busy Ticket must
-        # not hold up the rest of the polling loop indefinitely.
-        with jobs.session_factory() as session, session.begin():
-            session.execute(
-                text("SELECT set_config('lock_timeout', :timeout, true), "
-                     "set_config('statement_timeout', :timeout, true)"),
-                {"timeout": f"{config.database_timeout_seconds * 1000}ms"},
-            )
-            yield JobRecoveryService(
-                session, route, supports_retry=handlers.supports_retry,
-                automatic_reconciliation=config.recovery_budget.reconciliation_max_attempts > 0,
-            )
+    def _recovery(self) -> Iterator[JobRecoveryService]:
+        from services.job_recovery import JobRecoveryService
 
-    return Worker(TicketFlowManager(jobs), config, recovery=recovery)
+        # A busy Ticket must not hold up the rest of the sweep.
+        with self._database.session() as session, session.begin():
+            self._database.set_transaction_timeout(session, self._config.database_timeout_seconds)
+            yield JobRecoveryService(
+                session, self._route, supports_retry=self._handlers.supports_retry,
+                automatic_reconciliation=self._config.recovery_budget.reconciliation_max_attempts > 0,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,18 +92,18 @@ def main(argv: list[str] | None = None) -> int:
         print("Worker configuration validated.")
         return 0
 
-    from backend_core.database import create_database_engine
+    from backend_core.database import Database
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        engine = create_database_engine(os.getenv("DATABASE_URL", ""))
+        engine = Database.create_engine(os.getenv("DATABASE_URL", ""))
     except Exception:
         logging.error("Set DATABASE_URL to a valid postgresql+psycopg URL")
         return 1
 
     previous = {}
     try:
-        worker = build_worker(engine, config)
+        worker = WorkerFactory(engine, config).build()
 
         def request_stop(signum, frame):
             worker.stop()

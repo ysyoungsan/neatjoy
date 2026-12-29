@@ -10,8 +10,8 @@ from pydantic import ValidationError
 from backend_core.db.models import Property
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.workflow import StepResult
-from handlers.booking import validate_request
-from handlers.registration import build_handler_registry
+from handlers.booking import ValidateRequestHandler
+from handlers.registration import HandlerRegistryFactory
 from schemas import StepIdentity
 
 
@@ -78,8 +78,9 @@ def identity():
 
 def test_registration_is_retry_safe_and_follows_the_supplied_policy(inputs, identity):
     sessions = Mock()
-    registry = build_handler_registry(sessions)
-    assert registry.resolve("validate_request") is validate_request
+    registry = HandlerRegistryFactory(sessions).build()
+    validate_request = registry.resolve("validate_request")
+    assert isinstance(validate_request, ValidateRequestHandler)
     assert registry.supports_retry("validate_request")
     assert not registry.supports_reconciliation("validate_request")
     expected = StepResult(status="completed", outcome="valid")
@@ -96,4 +97,4 @@ def test_registration_is_retry_safe_and_follows_the_supplied_policy(inputs, iden
     {"property": None}, {"property": {"country_code": "AU", "postcode": "2000"}},
 ])
 def test_malformed_inputs_fail_without_declining_or_exposing_data(inputs, identity, change):
-    assert validate_request(inputs | change, identity) == StepResult(status="failed")
+    assert ValidateRequestHandler()(inputs | change, identity) == StepResult(status="failed")

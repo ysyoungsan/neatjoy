@@ -24,10 +24,7 @@ from backend_core.schemas.recovery_resolution import RecoveryResolution
 from backend_core.schemas.state import JobProgress, StateData, StepProgress
 from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
 
-from .claim import (
-    check_attempts, check_history, entry_step, load_workflows, lock_attempts, lock_runs_and_outputs,
-    read_recovery_resolution,
-)
+from .claim import ClaimRepository, ClaimRules
 from .execution_block import ExecutionBlockRepository
 from .job_attempt import FinalisedJobAttempt
 from .state import StateRepository
@@ -74,6 +71,7 @@ class RecoveryRepository:
 
     def __init__(self, session: Session):
         self._session = session
+        self._claims = ClaimRepository(session)
 
     def discover_candidates(
         self, *, limit: int, after_ticket_id: UUID | None = None,
@@ -243,7 +241,7 @@ class RecoveryRepository:
                 or job.steps[index].step_run_id != block.source_step_run_id):
             raise ValueError("Block does not match the interrupted StepRun")
 
-        check_attempts(progress, None, attempts)
+        ClaimRules.check_attempts(progress, None, attempts)
         owner = max((a for a in attempts if a.job_id == job.id), key=lambda a: a.attempt_no)
         source = next((run for run in runs if run.id == block.source_step_run_id), None)
         if (source is None or source.job_attempt_id != owner.id or source.step_key != block.step_key
@@ -252,23 +250,23 @@ class RecoveryRepository:
                 or not owner.started_at <= source.started_at <= source.ended_at
                 or source.ended_at != block.created_at or source.error_json != owner.error_json
                 or source.error_json != block.error.model_dump(mode="json")
-                or read_recovery_resolution(owner, now) is not None):
+                or ClaimRules.read_recovery_resolution(owner, now) is not None):
             raise ValueError("Block does not match the latest interrupted StepRun")
         return owner, job, index
 
     def reconciliation_source(self, block: ExecutionBlock, progress: StateData) -> InterruptedStep | None:
         """The caller holds the Ticket lock. Only a due, unresolved interruption qualifies."""
-        attempts = lock_attempts(self._session, progress)
-        runs, _ = lock_runs_and_outputs(self._session, progress)
+        attempts = self._claims.lock_attempts(progress)
+        runs, _ = self._claims.lock_runs_and_outputs(progress)
         now = self._session.scalar(select(func.clock_timestamp()))
         if now < (block.not_before or block.created_at):
             return None
         owner, job, index = self._interrupted_step(block, progress, attempts, runs, now)
-        workflow = load_workflows(self._session, {job.workflow_id})[job.workflow_id]
+        workflow = self._claims.load_workflows({job.workflow_id})[job.workflow_id]
         # Replay the route up to the interrupted Step on a private copy.
         replay = job.model_copy(deep=True)
         replay.steps[index] = StepProgress(key=block.step_key, status="idle")
-        step = entry_step(workflow, replay)
+        step = ClaimRules.entry_step(workflow, replay)
         if step is None or step.key != block.step_key:
             raise ValueError("Interrupted Step does not match the pinned route")
         if block.policy == "reconcile" and step.get_recovery_config().policy != "reconcile":
@@ -282,8 +280,8 @@ class RecoveryRepository:
         """Repair the selected interrupted Step under the caller's Ticket lock."""
         if block.policy != "retry":
             raise ValueError("Expected an interrupted Step retry block")
-        attempts = lock_attempts(self._session, progress)
-        runs, outputs = lock_runs_and_outputs(self._session, progress)
+        attempts = self._claims.lock_attempts(progress)
+        runs, outputs = self._claims.lock_runs_and_outputs(progress)
         now = self._session.scalar(select(func.clock_timestamp()))
         if now < (block.not_before or block.created_at):
             raise ValueError("Step retry is not due")
@@ -292,16 +290,16 @@ class RecoveryRepository:
         # Validate the proposed snapshot with the same rules as a normal claim
         # before changing any persistent record. Only this Step returns to idle.
         job.steps[index] = StepProgress(key=block.step_key, status="idle")
-        entries = {item.id: entry_step(workflows[item.workflow_id], item) for item in repaired.jobs}
+        entries = {item.id: ClaimRules.entry_step(workflows[item.workflow_id], item) for item in repaired.jobs}
         decision = RecoveryResolution(
             resolution="step_retry_allowed", source_step_run_id=block.source_step_run_id,
             resolved_at=now, resolved_by="system",
         )
-        from .reconciliation import verify_saved_reconciliation
+        from .reconciliation import ReconciliationRepository
 
-        check_history(
-            self._session, repaired, workflows, attempts, runs, outputs, entries, now,
-            supports_retry, verify_saved_reconciliation, proposed_retry=decision,
+        self._claims.check_history(
+            repaired, workflows, attempts, runs, outputs, entries, now,
+            supports_retry, ReconciliationRepository.verify_saved, proposed_retry=decision,
         )
         ExecutionBlockRepository(self._session).stage_clear_execution_block(state.ticket_id, block)
         owner.recovery_json = decision.model_dump(mode="json")

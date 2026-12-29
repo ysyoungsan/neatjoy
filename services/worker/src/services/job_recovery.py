@@ -14,10 +14,10 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
-from backend_core.repositories.claim import can_retry_step, check_attempts, read_recovery_resolution
+from backend_core.repositories.claim import ClaimRules
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.repositories.job_attempt import FinalisedJobAttempt
-from backend_core.repositories.reconciliation import verify_saved_reconciliation
+from backend_core.repositories.reconciliation import ReconciliationRepository
 from backend_core.repositories.recovery import RecoveryCandidate, RecoveryDiscoveryPage, RecoveryRepository
 from backend_core.repositories.ticket import InactiveTicketType
 from backend_core.schemas.errors import ErrorData
@@ -290,7 +290,7 @@ class JobRecoveryService:
             # consume a retry. Recheck their exact decisions before release.
             used = sum(run.status == "failed" and run.operation_key == f"{attempt.job_id}:{step.key}"
                        for run in inspection.runs)
-            if not can_retry_step(step, used, self._supports_retry):
+            if not ClaimRules.can_retry_step(step, used, self._supports_retry):
                 policy = "manual"
             elif finding.recovery_config.retry_delay_seconds:
                 try:
@@ -487,9 +487,9 @@ class JobRecoveryService:
             if not (owner.recovery_json or {}).get("reconciliation_ticket_id"):
                 continue
             try:
-                decision = read_recovery_resolution(owner, now)
+                decision = ClaimRules.read_recovery_resolution(owner, now)
                 source = runs_by_id.get(decision.source_step_run_id)
-                if source is None or not verify_saved_reconciliation(
+                if source is None or not ReconciliationRepository.verify_saved(
                     self._session, progress.ticket.id, owner, source, decision,
                 ):
                     raise ValueError("Missing reconciliation proof")
@@ -524,8 +524,8 @@ class JobRecoveryService:
                 # A boundary release leaves the running Job on the same State
                 # version. Only the latest Attempt can authorise continuation.
                 try:
-                    previous = check_attempts(progress, running_jobs[0], attempts)
-                    decision = read_recovery_resolution(previous, now) if previous is not None else None
+                    previous = ClaimRules.check_attempts(progress, running_jobs[0], attempts)
+                    decision = ClaimRules.read_recovery_resolution(previous, now) if previous is not None else None
                 except ValueError:
                     raise _InconsistentExecution("Running Job has no unfinished JobAttempt or valid release.") from None
                 if (progress.ticket.status != "in_progress" or previous is None or decision is None

@@ -15,8 +15,8 @@ from sqlalchemy.orm import Session
 from backend_core.db.models import Approval, Customer, Quote
 from backend_core.schemas.workflow import StepResult
 from flows.job_flow import JobFlow
-from handlers.registration import build_handler_registry
-from services.input_registration import build_input_resolvers
+from handlers.registration import HandlerRegistryFactory
+from services.input_registration import InputResolverFactory
 from services.job_recovery import JobRecoveryService
 
 from .test_booking_request import booking_request
@@ -52,7 +52,7 @@ def _start_approval(session, sessions, request):
     with session.begin():
         started = _start(session, case, draft.state_version, 3)
     context = _context(case, started)
-    resolve = build_input_resolvers(sessions)
+    resolve = InputResolverFactory(sessions).build()
     inputs = {"quote": resolve["output"]("quote", context), "customer": resolve["database"]("customer", context)}
     return case, started, context.identity, inputs
 
@@ -74,7 +74,7 @@ def _decide(session, case, decision, *, role="customer"):
 
 
 def _resume_decision(session, readers, case, version, approval_id, decision):
-    supports_retry = build_handler_registry(readers).supports_retry
+    supports_retry = HandlerRegistryFactory(readers).build().supports_retry
     found = _discover(session, case, supports_retry=supports_retry)
     assert found["wait_response_id"] == approval_id
     resumed = _next(case)
@@ -115,7 +115,7 @@ def test_booking_waits_then_resumes_once_with_the_selected_approval(db_session, 
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_decision_before_wait_commit_survives_retry(db_session, readers, started_approval, interrupted):
     case, started, identity, inputs = started_approval
-    registry = build_handler_registry(readers)
+    registry = HandlerRegistryFactory(readers).build()
     handler = registry.resolve("request_quote_approval")
     first = handler(inputs, identity)
     assert first.status == "waiting" and registry.supports_retry("request_quote_approval")
@@ -157,9 +157,9 @@ def test_crash_after_accepting_quote_reuses_the_same_decision(db_session, reader
         claim = _resume(db_session, resumed, case.attempt_id, waiting.state_version, approval_id)
         started = _start(db_session, resumed, claim.state_version, 3)
     context = _context(resumed, started, approval_id)
-    resolve = build_input_resolvers(readers)
+    resolve = InputResolverFactory(readers).build()
     inputs = {i.key: resolve[i.source](i.key, context) for i in case.workflow.steps[3].inputs}
-    registry = build_handler_registry(readers)
+    registry = HandlerRegistryFactory(readers).build()
     result = registry.resolve("request_quote_approval")(inputs, context.identity)
     assert result.outcome == "approved"
     with db_session.begin():
@@ -219,7 +219,7 @@ def test_invalid_request_never_offers_a_draft(db_session, readers, started_appro
             _quote(db_session, case, revision=2)
         else:
             inputs["approval"] = Approval(id=uuid4())
-    handler = build_handler_registry(readers).resolve("request_quote_approval")
+    handler = HandlerRegistryFactory(readers).build().resolve("request_quote_approval")
     assert handler(inputs, identity) == StepResult(status="failed")
     with db_session.begin():
         assert db_session.get(Quote, quote_id).status == "draft"
@@ -238,7 +238,7 @@ def test_concurrent_requests_issue_one_approval(fresh_postgres_engine, booking_r
             case, _, identity, inputs = _start_owner_review(session, sessions, flagged)
         else:
             case, _, identity, inputs = _start_approval(session, sessions, booking_request)
-    handler = build_handler_registry(sessions).resolve(handler_key)
+    handler = HandlerRegistryFactory(sessions).build().resolve(handler_key)
     ready = Barrier(2, timeout=10)
 
     def request():

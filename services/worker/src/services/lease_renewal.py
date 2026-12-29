@@ -5,9 +5,9 @@ from datetime import datetime
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend_core.database import Database
 from backend_core.repositories.job_attempt import ClaimedJobAttempt, JobAttemptRepository
 from config import WorkerConfig
 
@@ -50,7 +50,7 @@ class LeaseRenewalService:
         )
         self._duration = config.lease_duration_seconds
         self._interval = config.renewal_interval_seconds
-        self._db_timeout = f"{config.database_timeout_seconds * 1000}ms"
+        self._db_timeout = config.database_timeout_seconds
         self._lifecycle_timeout = config.lifecycle_timeout_seconds
 
         self._lock = Lock()
@@ -140,19 +140,12 @@ class LeaseRenewalService:
         self._failed.set()
         self._ready.set()
 
-    def _configure_transaction(self, session: Session) -> None:
-        session.execute(
-            text("SELECT set_config('lock_timeout', :timeout, true), "
-                 "set_config('statement_timeout', :timeout, true)"),
-            {"timeout": self._db_timeout},
-        )
-
     def _renew_once(self) -> datetime | None:
         with self._session_factory() as session, session.begin():
             # Stop may have been requested while acquiring a connection.
             if self._stop.is_set():
                 return None
-            self._configure_transaction(session)
+            Database.set_transaction_timeout(session, self._db_timeout)
             # The timeout setup itself may have waited for a connection.
             if self._stop.is_set():
                 return None

@@ -1,6 +1,6 @@
 import os
 
-from backend_core.database import create_database_engine
+from backend_core.database import Database
 from flask import Flask
 
 from src.config import Config
@@ -13,7 +13,7 @@ def create_app() -> Flask:
 
     database_url = os.getenv("DATABASE_URL", "").strip()
     if database_url:
-        app.extensions["database_engine"] = create_database_engine(database_url)
+        app.extensions["database_engine"] = Database.create_engine(database_url)
 
     app.register_blueprint(HealthBlueprint)
 

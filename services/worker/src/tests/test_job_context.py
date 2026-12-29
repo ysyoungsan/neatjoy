@@ -7,7 +7,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import ProgrammingError
 
 from backend_core.db.models import ContextItem, JobContext, JobContextItem, State
-from backend_core.repositories.step_input import context_items
+from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.workflow import StepInput
 
 from .test_job_attempt_integration import (
@@ -40,7 +40,7 @@ def test_first_claim_pins_all_steps_once_and_successor_selects_its_own_versions(
         claim = _claim(db_session, case)
         first, later = claim.state_data.jobs
         assert first.job_context_id is not None and later.job_context_id is None
-        assert [i.version for i in context_items(db_session, first.job_context_id)] == [1]
+        assert [i.version for i in StepInputRepository(db_session).context_items(first.job_context_id)] == [1]
     done, _ = _finish_steps(db_session, case, claim.state_version)
     with db_session.begin():
         _end(db_session, case, done.state_version)
@@ -49,8 +49,8 @@ def test_first_claim_pins_all_steps_once_and_successor_selects_its_own_versions(
         prior, current = following.state_data.jobs
         assert prior.job_context_id == first.job_context_id
         assert current.job_context_id != prior.job_context_id
-        assert [i.version for i in context_items(db_session, current.job_context_id)] == [2]
-        assert [i.version for i in context_items(db_session, prior.job_context_id)] == [1]
+        assert [i.version for i in StepInputRepository(db_session).context_items(current.job_context_id)] == [2]
+        assert [i.version for i in StepInputRepository(db_session).context_items(prior.job_context_id)] == [1]
 
 
 @pytest.mark.parametrize("problem", ["missing", "inactive", "ambiguous", "orphan"])
@@ -80,7 +80,7 @@ def test_rollback_discards_context_and_claim_together(db_session):
     with pytest.raises(RuntimeError, match="rollback"):
         with db_session.begin():
             context_id = _claim(db_session, case).state_data.jobs[0].job_context_id
-            assert len(context_items(db_session, context_id)) == 1
+            assert len(StepInputRepository(db_session).context_items(context_id)) == 1
             raise RuntimeError("rollback")
     assert _snapshot(db_session, case) == before
     with db_session.begin():
@@ -100,7 +100,7 @@ def test_missing_optional_input_stays_absent_after_repair(db_session):
     with db_session.begin():
         resumed = _resume(db_session, _next(case), case.attempt_id, claim.state_version)
         assert resumed.state_data.jobs[0].job_context_id == context_id
-        assert context_items(db_session, context_id) == ()
+        assert StepInputRepository(db_session).context_items(context_id) == ()
 
 
 @pytest.mark.parametrize("missing", [False, True])

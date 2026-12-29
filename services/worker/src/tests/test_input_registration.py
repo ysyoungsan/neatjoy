@@ -15,7 +15,7 @@ from backend_core.db.models import (
 from backend_core.schemas.workflow import InputSource, StepResult
 from executors.step_executor import MISSING_INPUT
 from schemas import StepExecutionContext, StepIdentity
-from services.input_registration import build_input_resolvers
+from services.input_registration import InputResolverFactory
 
 from .test_job_attempt_integration import _claim, _end
 from .test_job_resumption import (
@@ -25,8 +25,8 @@ from .test_job_resumption import (
 
 def test_builds_independent_maps_without_opening_sessions_or_calling_resolvers():
     factory, custom = Mock(), Mock()
-    first = build_input_resolvers(factory, {"ticket": custom})
-    second = build_input_resolvers(factory)
+    first = InputResolverFactory(factory).build({"ticket": custom})
+    second = InputResolverFactory(factory).build()
     assert set(first) == set(second) == set(get_args(InputSource))
     assert first["ticket"] is custom and second["ticket"] is not custom
     factory.assert_not_called()
@@ -36,7 +36,7 @@ def test_builds_independent_maps_without_opening_sessions_or_calling_resolvers()
 @pytest.mark.parametrize("overrides,error", [({"unknown": Mock()}, ValueError), ({"ticket": None}, TypeError)])
 def test_rejects_invalid_overrides_at_startup(overrides, error):
     with pytest.raises(error):
-        build_input_resolvers(Mock(), overrides)
+        InputResolverFactory(Mock()).build(overrides)
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def test_resolves_linked_records_and_reuses_only_the_attempts_pinned_context(db_
         pinned.is_active = False
         db_session.add(ContextItem(key=key, version=2, kind="rule", content_json={"price": 2}, is_active=True))
 
-    inputs = build_input_resolvers(readers)
+    inputs = InputResolverFactory(readers).build()
     inputs["context"](key, context)["price"] = 100
     assert inputs["context"](key, context) == {"price": 1}
     assert inputs["context"](service_key, context) == {"included": True}
@@ -101,7 +101,7 @@ def test_input_request_uses_only_the_reserved_response_for_this_job(db_session, 
         resumed = _next(case)
         _resume(db_session, resumed, case.attempt_id, 4, response)
         context = _context(resumed, _start(db_session, resumed, 5), response)
-    resolve = build_input_resolvers(readers)["input_request"]
+    resolve = InputResolverFactory(readers).build()["input_request"]
     assert resolve("answer", context) == "Yes"
     assert resolve("missing", context) is MISSING_INPUT
     with pytest.raises(ValueError, match="resumed Step"):
@@ -132,7 +132,7 @@ def test_approval_uses_the_reserved_decision_and_rechecks_quote_revision(db_sess
         resumed = _next(case)
         claim = _resume(db_session, resumed, case.attempt_id, saved.state_version, approval.id)
         context = _context(resumed, _start(db_session, resumed, claim.state_version, 1), approval.id)
-    inputs = build_input_resolvers(readers)
+    inputs = InputResolverFactory(readers).build()
     assert inputs["approval"]("decision", _context(case, started)) is MISSING_INPUT
     assert inputs["approval"]("decision", context) == "declined"
     assert inputs["output"]("approval", context).id == context.wait_response_id
@@ -157,7 +157,7 @@ def test_output_rejects_cross_ticket_references_and_unconfigured_files(db_sessio
             db_session.add(JobOutput(id=output_id, job_id=case.job_id, key=key, type=kind, value_json=value,
                                      produced_by_step_run_id=started.step_run_id))
             context.state_data.outputs[key] = output_id
-    resolve = build_input_resolvers(readers)["output"]
+    resolve = InputResolverFactory(readers).build()["output"]
     with pytest.raises(LookupError, match="Referenced record not found"):
         resolve("quote", context)
     with pytest.raises(ValueError, match="storage"):
