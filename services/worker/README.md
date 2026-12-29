@@ -11,7 +11,7 @@ Each sweep has two passes. Both follow all discovery pages, including empty page
 
 A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
 
-Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `HANDLERS` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. The State input resolver is included. Discovery skips Jobs with missing handlers or input resolvers for remaining Steps.
+Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `HANDLERS` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
 
 The production list is currently empty. The Worker warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
@@ -21,6 +21,22 @@ The [Worker configuration](src/config.py) accepts two positive integers for poll
 | --- | ---: | --- |
 | `WORKER_POLL_INTERVAL_SECONDS` | 30 | Seconds to wait after each sweep or discovery error |
 | `WORKER_POLL_BATCH_SIZE` | 50 | Maximum Tickets inspected per page |
+
+## Step inputs
+
+The Worker builds the [input resolvers](src/services/input_registration.py) once at startup. Pass `input_resolvers` to `build_worker` to replace individual sources. Each database read finishes before the business handler runs.
+
+| Workflow source | Input key and value |
+| --- | --- |
+| `state` | `ticket_progress`, `job_progress` or `output_references` from the current State |
+| `ticket` | `booking_request` returns the original request |
+| `database` | `customer` or `property` through the Ticket's CustomerProperty |
+| `context` | The named item in the Job's pinned context, reused within the Attempt |
+| `output` | The State-selected value or a Ticket-scoped Quote, Approval, Appointment, Payment or InputRequest |
+| `input_request` | The named field in the reserved response JSON |
+| `approval` | `decision` from the reserved Approval |
+
+Declare a response input as optional when its Step can run before a response exists. On resumption only the first Step receives the reserved response. Missing required inputs, unsupported references and file outputs without an authorised reader stop execution before the handler runs.
 
 ## Reconciliation Tickets
 

@@ -366,7 +366,7 @@ Hybrid provisioning is agreed: load shared JobContext once per JobAttempt, then 
 | `database` | Business records found through authorised, explicit references. |
 | `approval`, `input_request` | The requested decision or answer, possibly loaded through a JobOutput reference. |
 
-If a required input cannot be loaded or validated, do not run the handler with incomplete data. Wait, ask for information through a defined Step, or record a provisioning failure. Exact source paths, input schema validation and how later JobContext selections are made are open implementation details.
+If a required input cannot be loaded or validated, do not run the handler with incomplete data. Wait, ask for information through a defined Step, or record a provisioning failure. The [Worker input resolvers](../services/worker/README.md#step-inputs) cover all seven sources. They use the selected JobContext versions and recheck reserved responses on resumption. File access needs an authorised reader. How later JobContext selections are made remains open.
 
 ### 7.3 Output handling
 

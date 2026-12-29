@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +27,19 @@ InputResolver = Callable[
 ]
 
 
+@dataclass(frozen=True)
+class KeyedInputResolver:
+    """Expose finite input keys to discovery without reading any records."""
+
+    keys: tuple[str, ...]
+    resolve: InputResolver
+
+    def __call__(self, key: str, context: StepExecutionContext) -> Any:
+        if key not in self.keys:
+            raise ValueError(f"Unsupported input key: {key}")
+        return self.resolve(key, context)
+
+
 class StepExecutor:
     """Executes an individual Workflow Step."""
 
@@ -44,9 +58,13 @@ class StepExecutor:
 
     def supports_step(self, step: StepDefinition) -> bool:
         """Check local capabilities without resolving inputs or calling handlers."""
-        return self._handler_registry.is_registered(step.handler) and all(
-            requirement.source in self._input_resolvers for requirement in step.inputs
-        )
+        if not self._handler_registry.is_registered(step.handler):
+            return False
+        for requirement in step.inputs:
+            resolver = self._input_resolvers.get(requirement.source)
+            if resolver is None or (isinstance(resolver, KeyedInputResolver) and requirement.key not in resolver.keys):
+                return False
+        return True
 
     def execute(
         self,

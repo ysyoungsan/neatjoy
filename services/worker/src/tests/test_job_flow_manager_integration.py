@@ -14,9 +14,9 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.repositories.execution_block import ExecutionBlockRepository
 from backend_core.schemas.workflow import StepResult
 from config import WorkerConfig
-from executors.step_executor import MISSING_INPUT
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
+from services.input_registration import build_input_resolvers
 
 from .test_job_attempt_integration import (
     _claim, _manual_block, _read_execution_rows, _validation_result,
@@ -123,15 +123,9 @@ def test_yield_and_resume_with_the_reserved_response(factory):
             {"source": "input_request", "key": "answer", "required": False},
         ]})
 
-    def answer(key, context):
-        if context.wait_response_id is None:
-            return MISSING_INPUT
-        with factory() as session, session.begin():
-            return session.get(InputRequest, context.wait_response_id).response_json[key]
-
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
-    manager = _manager(factory, first, second, input_resolvers={"input_request": answer})
+    manager = _manager(factory, first, second, input_resolvers=build_input_resolvers(factory))
     waiting = manager.run_job(**_candidate(manager, case))
     previous, = _rows(factory, case)["job_attempts"]
     assert waiting.status == "waiting" and waiting.state_version == 4
@@ -231,3 +225,8 @@ def test_interruption_leaves_unconfirmed_work_for_recovery(factory, problem):
     assert attempt["error_json"] is attempt["recovery_json"] is None
     assert rows["states"][-1]["version"] == 3 and not rows["job_outputs"]
     second.assert_not_called()
+
+    # These committed interruptions must stay out of other tests' polling sweeps after lease expiry.
+    if problem != "block":
+        with factory() as session, session.begin():
+            ExecutionBlockRepository(session).set_execution_block(case.ticket_id, _manual_block(session))

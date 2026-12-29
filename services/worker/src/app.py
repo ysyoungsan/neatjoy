@@ -36,7 +36,7 @@ def build_worker(
     from handlers.registration import build_handler_registry
     from managers.job_flow_manager import JobFlowManager
     from managers.ticket_flow_manager import TicketFlowManager
-    from services.input_resolvers import StateInputResolver
+    from services.input_registration import build_input_resolvers
     from services.job_recovery import JobRecoveryService
     from worker import Worker
 
@@ -46,9 +46,13 @@ def build_worker(
         logging.warning(
             "No business handlers registered. Tickets can be initialised or closed. Jobs will remain unclaimed."
         )
+
+    def session_factory():
+        return Session(engine)
+
     jobs = JobFlowManager(
-        lambda: Session(engine), handlers, worker_id=str(uuid4()), config=config,
-        input_resolvers={"state": StateInputResolver(), **(input_resolvers or {})},
+        session_factory, handlers, worker_id=str(uuid4()), config=config,
+        input_resolvers=build_input_resolvers(session_factory, input_resolvers),
     )
     route = JobFlow().determine_eligible_step
 

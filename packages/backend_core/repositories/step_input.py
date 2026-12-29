@@ -1,0 +1,74 @@
+"""Read the records selected by a Step's persisted execution context."""
+
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend_core.db.models import (
+    Appointment, Approval, ContextItem, InputRequest, Job, JobAttempt,
+    JobContextItem, JobOutput, Payment, Quote, StepRun,
+)
+from backend_core.schemas.state import JobProgress, StateData
+
+from .claim import PendingWait, load_workflows, wait_responses
+
+
+def context_items(session: Session, context_id: UUID) -> tuple[ContextItem, ...]:
+    """Use the pinned versions, including ones no longer active for new Jobs."""
+    return tuple(session.scalars(
+        select(ContextItem)
+        .join(JobContextItem, JobContextItem.context_item_id == ContextItem.id)
+        .where(JobContextItem.job_context_id == context_id)
+    ))
+
+
+def output_reference(session: Session, ticket_id: UUID, entity: str, record_id: UUID):
+    """Allow only known relationships back to the current Ticket."""
+    model = {"Quote": Quote, "Approval": Approval, "Appointment": Appointment}.get(entity)
+    if model is not None:
+        return session.scalar(select(model).where(model.id == record_id, model.ticket_id == ticket_id))
+    if entity == "Payment":
+        return session.scalar(
+            select(Payment).join(Appointment, Appointment.id == Payment.appointment_id)
+            .where(Payment.id == record_id, Appointment.ticket_id == ticket_id)
+        )
+    if entity == "InputRequest":
+        return session.scalar(
+            select(InputRequest).join(StepRun).join(JobAttempt).join(Job)
+            .where(InputRequest.id == record_id, Job.ticket_id == ticket_id)
+        )
+    raise ValueError(f"Unsupported output reference: {entity}")
+
+
+def reserved_response(
+    session: Session, state: StateData, job: JobProgress, response_id: UUID, source: str,
+) -> Approval | InputRequest:
+    """Recheck the claimed response against the same wait rules used by discovery."""
+    ticket_id = state.ticket.id
+    step = next((s for s in job.steps if s.status == "running"), None)
+    if step is None:
+        raise ValueError("A reserved response requires a running Step")
+    workflow = load_workflows(session, {job.workflow_id})[job.workflow_id]
+    definition = next((s for s in workflow.steps if s.key == step.key), None)
+    if definition is None or definition.type != source:
+        raise ValueError("Response source does not match the resumed Step")
+    model = Approval if source == "approval" else InputRequest
+    response = session.scalar(
+        select(model).join(StepRun).join(JobAttempt).join(Job).where(
+            model.id == response_id, StepRun.status == "yielded", StepRun.step_key == step.key,
+            Job.id == job.id, Job.ticket_id == ticket_id,
+        )
+    )
+    if response is None:
+        raise ValueError("Reserved response does not belong to the resumed Step")
+    run_id = response.requested_by_step_run_id if isinstance(response, Approval) else response.step_run_id
+    outputs = list(session.scalars(
+        select(JobOutput).join(Job).where(
+            Job.ticket_id == ticket_id, JobOutput.id.in_(state.outputs.values()), JobOutput.type == "reference",
+        )
+    )) if state.outputs else []
+    wait = PendingWait(definition, run_id, outputs)
+    if wait_responses(session, {ticket_id: wait}).get(ticket_id) != response_id:
+        raise ValueError("Reserved response is no longer valid")
+    return response

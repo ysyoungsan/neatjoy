@@ -19,7 +19,6 @@ from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
 from backend_core.services.ticket_service import TicketService
 from config import RecoveryBudgetConfig, WorkerConfig
-from executors.step_executor import MISSING_INPUT
 from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from services.job_recovery import JobRecoveryService
@@ -54,12 +53,13 @@ def build(monkeypatch, postgres_engine):
     return create
 
 
-def _seed(engine, *, two_jobs=False, wait=False, initialised=True, recovery=None):
+def _seed(engine, *, two_jobs=False, wait=False, initialised=True, recovery=None, inputs=()):
     # Each polling test can dispatch only its own synthetic Workflow.
     case = _new_claim_case(two_jobs=two_jobs)
     first, second = case.workflow.steps
     first.handler = f"validate_{case.suffix}"
     second.handler = f"quote_{case.suffix}"
+    second.inputs = list(inputs)
     if recovery is not None:
         case.workflow.schema_version = 3
         first.recovery = recovery
@@ -128,13 +128,7 @@ def test_later_sweep_resumes_only_after_response(postgres_engine, build):
     first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
     second = Mock(return_value=StepResult(status="completed"))
 
-    def answer(key, context):
-        if context.wait_response_id is None:
-            return MISSING_INPUT
-        with Session(postgres_engine) as session:
-            return session.get(InputRequest, context.wait_response_id).response_json[key]
-
-    worker = build(_registry(case, first, second), input_resolvers={"input_request": answer})
+    worker = build(_registry(case, first, second))
     assert worker.poll_once()
     waiting = _rows(postgres_engine, case)
     assert waiting["job_attempts"][0]["status"] == "yielded"
@@ -153,6 +147,29 @@ def test_later_sweep_resumes_only_after_response(postgres_engine, build):
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
     attempts = rows["job_attempts"]
     assert sorted((a["attempt_no"], a["status"]) for a in attempts) == [(1, "yielded"), (2, "completed")]
+
+
+def test_polling_provisions_default_inputs_with_one_override(postgres_engine, build):
+    case = _seed(postgres_engine, inputs=[
+        StepInput(key="booking_request", source="ticket"),
+        StepInput(key="validation_result", source="output"),
+        StepInput(key="ticket_progress", source="state"),
+        StepInput(key="property", source="database", required=False),
+        StepInput(key="rules", source="context"),
+    ])
+    first = Mock(return_value=_validation_result())
+    second = Mock(return_value=StepResult(status="completed"))
+    rules = Mock(return_value={"version": 3})
+    worker = build(_registry(case, first, second), input_resolvers={"context": rules})
+    assert worker.poll_once()
+    rules.assert_called_once()
+    second.assert_called_once_with({
+        "booking_request": {"bathrooms": 2},
+        "validation_result": {"valid": True},
+        "ticket_progress": case.initial_state.ticket.model_dump(mode="json"),
+        "rules": {"version": 3},
+    })
+    assert _rows(postgres_engine, case)["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
 def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_engine, build):
@@ -177,13 +194,16 @@ def test_resumes_after_repair_without_a_handler_for_a_completed_step(postgres_en
     ]
 
 
-@pytest.mark.parametrize("missing", ["later_handler", "resolver"])
-def test_poll_does_not_claim_unsupported_work(postgres_engine, build, missing):
-    case = _seed(postgres_engine, wait=missing == "resolver")
+@pytest.mark.parametrize("missing", ["later_handler", "resolver", "input_key"])
+def test_poll_does_not_claim_unsupported_work(postgres_engine, build, missing, monkeypatch):
+    inputs = [StepInput(key="unknown", source="ticket")] if missing == "input_key" else []
+    case = _seed(postgres_engine, wait=missing == "resolver", inputs=inputs)
+    if missing == "resolver":
+        monkeypatch.setattr("services.input_registration.build_input_resolvers", lambda *_: {})
     handlers = HandlerRegistry()
     first = Mock(return_value=_validation_result())
     handlers.register(case.workflow.steps[0].handler, first)
-    if missing == "resolver":
+    if missing != "later_handler":
         handlers.register(case.workflow.steps[1].handler, Mock(return_value=StepResult(status="completed")))
     before = _rows(postgres_engine, case)
     assert build(handlers).poll_once()

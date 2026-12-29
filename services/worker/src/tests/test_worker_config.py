@@ -11,6 +11,7 @@ import pytest
 from config import WorkerConfig
 from handlers import registration
 from handlers.registry import HandlerRegistry
+from services import input_registration
 
 
 _DEFAULTS = {
@@ -159,11 +160,14 @@ def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, 
     monkeypatch.setattr(registration, "HANDLERS", (dict(key="validate_request", handler=Mock()),))
     factory = Mock(wraps=registration.build_handler_registry)
     monkeypatch.setattr(registration, "build_handler_registry", factory)
+    inputs = Mock(wraps=input_registration.build_input_resolvers)
+    monkeypatch.setattr(input_registration, "build_input_resolvers", inputs)
     poll = Mock(return_value=True)
     monkeypatch.setattr(f"worker.Worker.{method}", poll)
 
     assert entry_point.main(args) == 0
     factory.assert_called_once_with()
+    inputs.assert_called_once()
     poll.assert_called_once_with()
     assert "No business handlers registered" not in caplog.text
     engine.dispose.assert_called_once_with()
