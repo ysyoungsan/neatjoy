@@ -176,8 +176,9 @@ def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, 
     engine.dispose.assert_called_once_with()
 
 
-def test_explicit_empty_registry_bypasses_central_registration(entry_point, monkeypatch):
+def test_explicit_empty_registry_bypasses_central_registration(entry_point, monkeypatch, caplog):
     factory = Mock()
     monkeypatch.setattr(registration, "build_handler_registry", factory)
     entry_point.build_worker(Mock(), WorkerConfig(openai_api_key=""), handlers=HandlerRegistry())
     factory.assert_not_called()
+    assert "No business handlers registered" in caplog.text

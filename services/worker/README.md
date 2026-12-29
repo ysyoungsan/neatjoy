@@ -13,7 +13,7 @@ A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invoke
 
 Both continuous polling and `--once` build one [handler registry](src/handlers/registration.py) at startup. Add each implemented business operation to `handler_registrations(session_factory)` using the handler key from the pinned Workflow. Passing a registry to [build_worker](src/app.py) overrides the defaults. Discovery skips Jobs with missing handlers, missing resolvers or unsupported fixed input keys for remaining Steps.
 
-The production list is currently empty. The Worker warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
+The default registry includes the retry-safe [validate_request](src/handlers/booking.py) handler. A Worker with an empty registry warns at startup and can still release expired ownership, initialise Tickets and close Tickets with a confirmed outcome. An interrupted Step with a retry policy goes on manual hold if its handler is missing or unsafe to replay.
 
 The [Worker configuration](src/config.py) accepts two positive integers for polling.
 
@@ -29,6 +29,18 @@ After the StepRun start commits, the [executor](src/executors/step_executor.py) 
 Use the StepRun ID to link an Approval or InputRequest to the run that created it. Retries and resumptions get fresh Attempt and StepRun IDs while keeping the same operation key. Business services must enforce idempotency for the underlying operation.
 
 Bind shared services with `functools.partial` during registration. Give database services the session factory so each operation can open a short transaction and close it before waiting for external calls.
+
+### Booking request validation
+
+`validate_request` reads the [original request](../../packages/backend_core/schemas/booking.py) from `ticket.booking_request`, the linked Property from `database.property` and the pinned rules from `context.service_rules`. Declare all three inputs as required. The handler writes no business data and produces no JobOutput.
+
+| Completed outcome | Meaning |
+| --- | --- |
+| `valid` | The request qualifies for automatic quoting. |
+| `unsupported_service` | The policy excludes the service or location. |
+| `owner_review_required` | Coverage is unconfirmed or the request meets a review condition. |
+
+The Workflow must route all three outcomes. Only `valid` should proceed directly to quoting. Malformed requests or rules reaching the handler produce a failed Step without a business outcome. The booking Workflow and owner review path are still pending.
 
 ## Step inputs
 

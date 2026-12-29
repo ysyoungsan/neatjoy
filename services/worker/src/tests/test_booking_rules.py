@@ -8,13 +8,20 @@ from pydantic import ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
-from backend_core.db.models import ContextItem
+from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.step_input import context_items
+from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
+from backend_core.schemas.state import StepProgress
+from backend_core.schemas.workflow import StepDefinition, StepInput
+from executors.step_executor import StepExecutor
+from handlers.registration import build_handler_registry
 from services.input_registration import build_input_resolvers
+from services.step_execution import StepExecutionService
 
-from .test_input_registration import _context, readers
-from .test_job_attempt_integration import _claim, _validation_result
+from .test_booking_request import booking_request
+from .test_input_registration import _context, _link_property, readers
+from .test_job_attempt_integration import _claim, _new_claim_case, _seed_unclaimed_job, _snapshot, _validation_result
 from .test_job_resumption import _custom_case, _discover, _finish, _start
 
 
@@ -35,28 +42,78 @@ def _seed(session):
     ))}
 
 
-def test_service_coverage_and_owner_review(db_session):
+def test_service_coverage_and_owner_review(db_session, booking_request):
     with db_session.begin():
         data = _seed(db_session)["service_rules"].content_json
     rules = ServiceRules.model_validate(data)
-    request = dict(frequency="one_off", service=REGULAR, bathroom_count=2,
-                   condition_flags=[], country_code="AU", postcode="2000")
+    request = BookingRequest.model_validate(booking_request)
+    location = dict(country_code="AU", postcode="2000")
     assert rules.service_area.postcodes == []
-    assert not rules.allows_automatic_quote(**request)
+    assert rules.assess_request(request, **location) == "owner_review_required"
     assert rules.review_only_services == ["shower_only"]
 
     # Synthetic coverage only. Never publish a postcode from the test.
     rules.service_area.postcodes = ["2000"]
-    assert rules.allows_automatic_quote(**request)
-    assert rules.allows_automatic_quote(**(request | {"service": DEEP, "bathroom_count": 3}))
+    assert rules.assess_request(request, **location) == "valid"
+    deep = BookingRequest.model_validate(booking_request | {"service": DEEP, "bathroom_count": 3})
+    assert rules.assess_request(deep, **location) == "valid"
+    assert rules.assess_request(request, country_code="NZ", postcode="2000") == "unsupported_service"
     for change in (
-        {"service": "shower_only"}, {"service": "other"}, {"frequency": "weekly"},
-        {"postcode": "2001"}, {"country_code": "NZ"}, {"bathroom_count": 4},
-        {"bathroom_count": 0}, {"condition_flags": ["heavy_buildup", "fragile_surfaces"]},
+        {"service": "shower_only"}, {"bathroom_count": 4},
+        {"condition_flags": ["heavy_buildup", "fragile_surfaces"]},
     ):
-        assert not rules.allows_automatic_quote(**(request | change))
+        changed = BookingRequest.model_validate(booking_request | change)
+        assert rules.assess_request(changed, **location) == "owner_review_required"
     with pytest.raises(ValidationError):
         ServiceRules.model_validate(data | {"review_only_services": [REGULAR]})
+
+
+@pytest.mark.parametrize("postcode, change, outcome", [
+    ("2000", {}, "valid"),
+    ("2001", {}, "unsupported_service"),
+    ("2000", {"condition_flags": ["unsure"]}, "owner_review_required"),
+    ("2000", {"bathroom_count": 0}, None),
+])
+def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, readers, booking_request,
+                                                             postcode, change, outcome):
+    case = _new_claim_case()
+    validation, quote = case.workflow.steps
+    validation.inputs = [
+        StepInput(source="ticket", key="booking_request"),
+        StepInput(source="database", key="property"),
+        StepInput(source="context", key="service_rules"),
+    ]
+    validation.outputs = []
+    validation.transitions["owner_review_required"] = "owner_review"
+    quote.next = "$completed"
+    case.workflow.steps.append(StepDefinition(key="owner_review", type="approval", handler="owner_review"))
+    case.initial_state.jobs[0].steps.append(StepProgress(key="owner_review", status="idle"))
+
+    with db_session.begin():
+        draft = _seed(db_session)["service_rules"]
+        content = draft.content_json | {"service_area": {"country_code": "AU", "postcodes": ["2000"]}}
+        active = ContextItem(key=draft.key, kind=draft.kind, version=2, content_json=content, is_active=True)
+        db_session.add(active)
+        _seed_unclaimed_job(db_session, case)
+        _link_property(db_session, case, postcode=postcode)
+        db_session.get(Ticket, case.ticket_id).request_json = booking_request | change
+        claim = _claim(db_session, case)
+        active.is_active = False
+
+    executor = StepExecutor(build_handler_registry(readers), build_input_resolvers(readers))
+    execution = StepExecutionService(readers, claim, executor, assert_healthy=lambda: None)
+    result = execution.execute(validation, claim.state_version)
+    saved = _snapshot(db_session, case)
+    run, = saved["step_runs"]
+    job = result.state_data.jobs[0]
+    assert run["outcome"] == job.steps[0].outcome == outcome
+    assert run["status"] == ("completed" if outcome else "failed")
+    assert not saved["job_outputs"]
+    if outcome == "unsupported_service":
+        assert job.outcome == "declined"
+    if outcome == "owner_review_required":
+        assert job.steps[1].status == "skipped"
+        assert job.steps[2].status == "idle"
 
 
 def test_six_exact_trial_rates_in_cents_without_inventing_durations(db_session):

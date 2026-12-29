@@ -89,6 +89,8 @@ The later v1.2 PDF itself was not accessible for direct inspection in this chann
 
 The [local booking drafts](../infra/local/README.md#load-booking-rule-drafts) store these trial rules in two inactive ContextItems. For one-off requests, `service_rules` v1 limits automatic quotes to regular or deep cleaning of one to three bathrooms in a listed Australian postcode with no condition flags. The list is empty pending confirmation. Shower-only requests, larger jobs and flagged conditions need review. `pricing_rules` v1 uses exact service and bathroom-count matches in AUD cents. Only the two-bathroom regular example includes an estimated duration (120 minutes).
 
+The [v1 booking request](../packages/backend_core/schemas/booking.py) requires `schema_version`, `frequency`, `service`, `bathroom_count` and `condition_flags`. An empty flag list confirms no special conditions. Omit unspecified `preferred_date`, `preferred_time` and `access_notes`. The [validation handler](../services/worker/README.md#booking-request-validation) checks coverage using the Property linked through the Ticket's CustomerProperty. An empty postcode list requires review. A postcode outside confirmed coverage is unsupported.
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.
@@ -408,6 +410,8 @@ Execution `status` is different from routing `outcome`. A Step can successfully 
 
 These definitions carry forward the existing v0.7 booking example. They are application configuration, not native CrewAI definitions. Input resolver details and the full-payment/hold policy are illustrative.
 
+The older WF1 example below predates the [three validation outcomes](../services/worker/README.md#booking-request-validation). A deployable Workflow must include their transitions and a separate review path.
+
 **WF1 — Prepare quote (version 1)**
 
 ```json
@@ -613,7 +617,7 @@ If ownership is lost or execution raises, the manager stops renewal and propagat
 
 **Current polling implementation.** Each [Worker](../services/worker/src/worker.py) sweep runs [recovery discovery](#recovery-discovery) first, then calls `TicketFlowManager.discover_tickets` from the beginning. Both passes follow their own cursors through every page, including empty pages. Only normal Ticket discovery sends a Ticket to `run_ticket`. A single sweep can repair a Job, resume it, run successive eligible Jobs and commit closure. A stale claim returns `no_work`. Shutdown lets the active recovery transaction or Job finish and prevents new work.
 
-The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. Production business handlers are still pending. Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
+The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The first registered business handler is `validate_request`. Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
 
 ### 9.2 Consistency and recovery requirements
 

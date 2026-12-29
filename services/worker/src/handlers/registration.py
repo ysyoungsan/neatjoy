@@ -6,6 +6,7 @@ from typing import NotRequired, TypedDict
 from sqlalchemy.orm import Session
 
 from backend_core.schemas.reconciliation import RECONCILIATION_STEP
+from handlers.booking import validate_request
 from handlers.registry import EvidenceVerifier, HandlerRegistry, ReconciliationHandler, StepHandler
 
 
@@ -19,7 +20,9 @@ class HandlerRegistration(TypedDict):
 
 def handler_registrations(session_factory: Callable[[], Session]) -> tuple[HandlerRegistration, ...]:
     """Bind each operation's services here once per Worker, without opening a Session."""
-    return ()
+    return (
+        HandlerRegistration(key="validate_request", handler=validate_request, retry_safe=True),
+    )
 
 
 def build_handler_registry(session_factory: Callable[[], Session]) -> HandlerRegistry:

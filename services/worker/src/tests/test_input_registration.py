@@ -54,6 +54,17 @@ def _context(case, started, response_id=None):
     )
 
 
+def _link_property(session, case, *, postcode="2000"):
+    customer = Customer(name="Test", email=f"{case.suffix}@example.com")
+    address = Property(street_address="1 Test St", suburb="Test", postcode=postcode, region="NSW")
+    session.add_all([customer, address])
+    session.flush()
+    link = CustomerProperty(customer_id=customer.id, property_id=address.id, role="owner")
+    session.add(link)
+    session.flush()
+    session.get(Ticket, case.ticket_id).customer_property_id = link.id
+
+
 def test_resolves_linked_records_and_reuses_only_the_attempts_pinned_context(db_session, readers):
     with db_session.begin():
         key = f"pricing_{uuid4().hex}"
@@ -61,16 +72,10 @@ def test_resolves_linked_records_and_reuses_only_the_attempts_pinned_context(db_
         case = _custom_case(db_session, {"inputs": [
             {"source": "context", "key": key}, {"source": "context", "key": service_key},
         ]})
-        customer = Customer(name="Test", email=f"{case.suffix}@example.com")
-        address = Property(street_address="1 Test St", suburb="Test", postcode="2000", region="NSW")
         pinned = ContextItem(key=key, version=1, kind="rule", content_json={"price": 1}, is_active=True)
         service = ContextItem(key=service_key, version=3, kind="rule", content_json={"included": True}, is_active=True)
-        db_session.add_all([customer, address, pinned, service])
-        db_session.flush()
-        link = CustomerProperty(customer_id=customer.id, property_id=address.id, role="owner")
-        db_session.add(link)
-        db_session.flush()
-        db_session.get(Ticket, case.ticket_id).customer_property_id = link.id
+        db_session.add_all([pinned, service])
+        _link_property(db_session, case)
         _claim(db_session, case)
         context = _context(case, _start(db_session, case, 2))
         pinned.is_active = False

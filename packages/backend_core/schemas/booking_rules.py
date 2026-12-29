@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
+from .booking import BookingFrequency, BookingRequest
 from .workflow import Contract, Key
 
 
@@ -13,7 +14,7 @@ class ServiceArea(Contract):
 
 
 class ServiceRules(Contract):
-    frequency: Literal["one_off"]
+    frequency: BookingFrequency
     service_area: ServiceArea
     automatic_quote_services: list[Key]
     review_only_services: list[Key]
@@ -27,20 +28,26 @@ class ServiceRules(Contract):
             raise ValueError("Each service must appear only once")
         return self
 
-    def allows_automatic_quote(
-        self, *, frequency: str, service: str, bathroom_count: int, condition_flags: list[str],
-        country_code: str, postcode: str,
-    ) -> bool:
-        """An empty coverage list permits no automatic quotes."""
-        return (
-            frequency == self.frequency
-            and country_code == self.service_area.country_code
-            and postcode in self.service_area.postcodes
-            and service in self.automatic_quote_services
-            and type(bathroom_count) is int
-            and 1 <= bathroom_count <= self.max_bathrooms_for_auto_quote
-            and (not self.review_if_condition_flags_present or condition_flags == [])
-        )
+    def assess_request(
+        self, request: BookingRequest, *, country_code: str, postcode: str,
+    ) -> Literal["valid", "unsupported_service", "owner_review_required"]:
+        """Distinguish confirmed exclusions from requests that need a person."""
+        area = self.service_area
+        if (
+            request.frequency != self.frequency
+            or country_code != area.country_code
+            or (area.postcodes and postcode not in area.postcodes)
+            or request.service not in self.automatic_quote_services + self.review_only_services
+        ):
+            return "unsupported_service"
+        if (
+            not area.postcodes
+            or request.service in self.review_only_services
+            or request.bathroom_count > self.max_bathrooms_for_auto_quote
+            or (self.review_if_condition_flags_present and request.condition_flags)
+        ):
+            return "owner_review_required"
+        return "valid"
 
 
 class PricingRate(Contract):

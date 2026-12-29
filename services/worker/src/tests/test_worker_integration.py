@@ -480,7 +480,7 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, 
     assert rows["states"][-1]["data"]["ticket"]["status"] == "closed"
 
 
-def test_once_initialises_and_closes_pending_tickets_without_handlers(postgres_engine, monkeypatch):
+def test_once_initialises_and_closes_pending_tickets_without_matching_handlers(postgres_engine, monkeypatch):
     new = _seed(postgres_engine, initialised=False)
     case = _seed(postgres_engine)
     before = _rows(postgres_engine, case)
@@ -506,7 +506,7 @@ def test_once_initialises_and_closes_pending_tickets_without_handlers(postgres_e
         encoding="utf-8", capture_output=True, timeout=45,
     )
     assert process.returncode == 0, process.stderr
-    assert "No business handlers registered" in process.stderr
+    assert "No business handlers registered" not in process.stderr
     assert postgres_engine.url.password not in process.stderr + process.stdout
     assert _rows(postgres_engine, case) == before
     initialised = _rows(postgres_engine, new)
