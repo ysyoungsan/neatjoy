@@ -46,7 +46,7 @@ The [draft prepare_quote Workflow](../../infra/local/prepare-quote.json) routes 
 
 For `owner_review_required`, the `owner_review` Step runs `request_owner_approval` with `ticket.booking_request` and optional `output.owner_approval`. It creates a pending owner Approval targeting the original Ticket and returns `waiting` with the `owner_approval` reference. Retries reuse that request. A change to the booking request or CustomerProperty link invalidates the review.
 
-Flask is responsible for recording the authorised owner's decision. A decline ends the Job as `declined`. Approval lets the Worker attempt pricing under the pinned rules. The customer must still accept the exact Quote through the separate `approval` reference.
+For owner review, Flask can call `ApprovalService.record_owner_decision()` with the authenticated owner ID and a trusted `verify_owner(session, owner_id, ticket_id)` check. The customer's role at a property grants no business owner permissions. A decline ends the Job as `declined`. Approval lets the Worker attempt pricing under the pinned rules. The customer must still accept the exact Quote through the separate `approval` reference.
 
 ### Draft Quote generation
 
@@ -60,7 +60,13 @@ Declare `request_quote_approval` as an `approval` Step with required `output.quo
 
 The [Approval service](../../packages/backend_core/services/approval_service.py) marks the current Quote as `offered` and creates a pending customer Approval in one transaction. It copies any Quote expiry. The Step returns `waiting` with the Approval reference. A retry reuses the request and retains the original requesting StepRun.
 
-Flask is responsible for recording the authorised decision. On resumption the Worker checks the decision against the same Quote revision and expiry, sets the Quote to `accepted` or `declined`, and reuses the saved reference. Customer notification is a separate operation.
+For customer consent, Flask can call `ApprovalService.record_quote_decision()` with the customer ID from the authenticated session and the exact Quote ID shown to the customer. The service checks the Ticket's CustomerProperty link and the current offer. On resumption the Worker checks the decision against the same Quote revision and expiry, sets the Quote to `accepted` or `declined`, and reuses the saved reference. Customer notification is a separate operation.
+
+### Recording a decision
+
+Both operations require a Ticket ID, an Approval ID and either `approved` or `declined`. The backend supplies the verified identity. Each operation opens a short transaction, locks the Ticket and Approval, and records the first valid decision using PostgreSQL time. An authorised repeat of the same decision returns the saved result without changing its timestamp. A conflicting answer is rejected.
+
+The service changes only the Approval. A response can arrive before the Step publishes its wait. Normal Worker polling resumes the Step once the wait is saved and the Job is eligible.
 
 ## Step inputs
 

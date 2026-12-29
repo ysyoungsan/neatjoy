@@ -6,14 +6,16 @@ from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from threading import Barrier
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import Approval, Customer, Quote
+from backend_core.db.models import Approval, Customer, CustomerProperty, Quote, Ticket
 from backend_core.schemas.workflow import StepResult
+from backend_core.services.approval_service import ApprovalResult, ApprovalService
 from flows.job_flow import JobFlow
 from handlers.registration import HandlerRegistryFactory
 from services.input_registration import InputResolverFactory
@@ -62,15 +64,36 @@ def started_approval(db_session, readers, booking_request):
     return _start_approval(db_session, readers, booking_request)
 
 
-def _decide(session, case, decision, *, role="customer"):
-    # Simulate Flask committing the authorised response.
+def _wait_for_approval(session, readers, request):
     with session.begin():
-        row = session.scalars(select(Approval).where(
-            Approval.ticket_id == case.ticket_id, Approval.decision_maker == role,
-        )).one()
-        row.decided_at = session.scalar(select(func.clock_timestamp()))
-        row.decision = decision
-        return row.id
+        case, claim = _booking_case(session, request, approval=True)
+    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
+    assert waiting.status == "waiting"
+    with session.begin():
+        _end(session, case, waiting.state_version)
+    return case, waiting
+
+
+def _decision_args(session, case, *, role="customer"):
+    with session.begin():
+        row = session.execute(
+            select(Approval.id, Approval.target_id, CustomerProperty.customer_id)
+            .join_from(Approval, Ticket).join_from(Ticket, CustomerProperty)
+            .where(Approval.ticket_id == case.ticket_id, Approval.decision_maker == role)
+        ).one()
+    args = dict(ticket_id=case.ticket_id, approval_id=row.id)
+    if role == "owner":
+        return dict(**args, owner_id=uuid4(), verify_owner=Mock(return_value=True))
+    return dict(**args, customer_id=row.customer_id, quote_id=row.target_id)
+
+
+def _decide(session, readers, case, decision, *, role="customer"):
+    args = _decision_args(session, case, role=role)
+    service = ApprovalService(readers)
+    record = service.record_owner_decision if role == "owner" else service.record_quote_decision
+    result = record(**args, decision=decision)
+    assert result == ApprovalResult(args["approval_id"], decision)
+    return result.id
 
 
 def _resume_decision(session, readers, case, version, approval_id, decision):
@@ -95,12 +118,8 @@ def _resume_decision(session, readers, case, version, approval_id, decision):
 
 @pytest.mark.parametrize("decision", ["approved", "declined"])
 def test_booking_waits_then_resumes_once_with_the_selected_approval(db_session, readers, booking_request, decision):
+    case, waiting = _wait_for_approval(db_session, readers, booking_request)
     with db_session.begin():
-        case, claim = _booking_case(db_session, booking_request, approval=True)
-    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
-    assert waiting.status == "waiting"
-    with db_session.begin():
-        _end(db_session, case, waiting.state_version)
         quote = db_session.scalars(select(Quote).where(Quote.ticket_id == case.ticket_id)).one()
         row = db_session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
         assert quote.status == "offered"
@@ -108,20 +127,25 @@ def test_booking_waits_then_resumes_once_with_the_selected_approval(db_session, 
         assert row.requested_by_step_run_id == waiting.job.steps[3].step_run_id
         assert row.decision == "pending" and row.decided_at is None and row.expires_at is None
     assert _discover(db_session, case) is None
-    approval_id = _decide(db_session, case, decision)
+    approval_id = _decide(db_session, readers, case, decision)
     _resume_decision(db_session, readers, case, waiting.state_version, approval_id, decision)
+    # A client retry after the Worker has applied the decision cannot reopen the Job.
+    assert _decide(db_session, readers, case, decision) == approval_id
+    assert _discover(db_session, case) is None
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_decision_before_wait_commit_survives_retry(db_session, readers, started_approval, interrupted):
+@pytest.mark.parametrize("interrupted,early", [(False, True), (True, True), (True, False)])
+def test_quote_decision_before_or_after_wait_commit(db_session, readers, started_approval, interrupted, early):
     case, started, identity, inputs = started_approval
     registry = HandlerRegistryFactory(readers).build()
     handler = registry.resolve("request_quote_approval")
     first = handler(inputs, identity)
     assert first.status == "waiting" and registry.supports_retry("request_quote_approval")
     assert handler(inputs, identity) == first
-    approval_id = _decide(db_session, case, "approved")
+    approval_id = UUID(first.outputs["approval"]["id"])
     assert first.outputs == {"approval": {"entity": "Approval", "id": str(approval_id)}}
+    if early:
+        assert _decide(db_session, readers, case, "approved") == approval_id
     if interrupted:
         with db_session.begin():
             _expire_lease(db_session, case)
@@ -132,7 +156,9 @@ def test_decision_before_wait_commit_survives_retry(db_session, readers, started
         previous = case.attempt_id
         case = _next(case)
         with db_session.begin():
-            claim = _resume(db_session, case, previous, started.state_version + 1, supports_retry=registry.supports_retry)
+            claim = _resume(
+                db_session, case, previous, started.state_version + 1, supports_retry=registry.supports_retry,
+            )
         waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
         assert waiting.status == "waiting"
     else:
@@ -142,16 +168,15 @@ def test_decision_before_wait_commit_survives_retry(db_session, readers, started
         _end(db_session, case, waiting.state_version)
         row = db_session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
         assert row.id == approval_id and row.requested_by_step_run_id == started.step_run_id
+    if not early:
+        assert _discover(db_session, case, supports_retry=registry.supports_retry) is None
+        assert _decide(db_session, readers, case, "approved") == approval_id
     _resume_decision(db_session, readers, case, waiting.state_version, approval_id, "approved")
 
 
 def test_crash_after_accepting_quote_reuses_the_same_decision(db_session, readers, booking_request):
-    with db_session.begin():
-        case, claim = _booking_case(db_session, booking_request, approval=True)
-    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
-    with db_session.begin():
-        _end(db_session, case, waiting.state_version)
-    approval_id = _decide(db_session, case, "approved")
+    case, waiting = _wait_for_approval(db_session, readers, booking_request)
+    approval_id = _decide(db_session, readers, case, "approved")
     resumed = _next(case)
     with db_session.begin():
         claim = _resume(db_session, resumed, case.attempt_id, waiting.state_version, approval_id)
@@ -174,12 +199,8 @@ def test_crash_after_accepting_quote_reuses_the_same_decision(db_session, reader
 
 @pytest.mark.parametrize("problem", ["owner", "late", "new_revision"])
 def test_stale_or_unrelated_decision_cannot_accept_the_quote(db_session, readers, booking_request, problem):
-    with db_session.begin():
-        case, claim = _booking_case(db_session, booking_request, approval=True)
-    waiting = JobFlow(execution=_execution(readers, claim)).kickoff()
-    with db_session.begin():
-        _end(db_session, case, waiting.state_version)
-    approval_id = _decide(db_session, case, "approved")
+    case, waiting = _wait_for_approval(db_session, readers, booking_request)
+    approval_id = _decide(db_session, readers, case, "approved")
     with db_session.begin():
         request = db_session.get(Approval, approval_id)
         quote_id = request.target_id

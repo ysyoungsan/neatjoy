@@ -1,8 +1,9 @@
-"""Request and resume owner assessments and customer Quote decisions."""
+"""Request, record and resume owner assessments and customer Quote decisions."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from uuid import UUID, uuid5
+from typing import get_args
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,7 +14,7 @@ from backend_core.repositories.quote import QuoteRepository
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.booking import BookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT
 from backend_core.schemas.state import JobProgress, StateData
-from backend_core.schemas.statuses import ApprovalStatus
+from backend_core.schemas.statuses import ApprovalDecision, ApprovalStatus
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,8 @@ class ApprovalService:
             if quote is None:
                 return None
             request = Approval(
-                id=uuid5(ticket_id, operation_key), ticket_id=ticket_id, requested_by_step_run_id=step_run_id,
+                id=ApprovalRepository.quote_approval_id(ticket_id, operation_key),
+                ticket_id=ticket_id, requested_by_step_run_id=step_run_id,
                 target_type="Quote", target_id=quote_id, decision_maker="customer",
                 decision="pending", expires_at=quote.expires_at,
             )
@@ -116,3 +118,64 @@ class ApprovalService:
             session.add(request)
         # Publish the wait first, even if a decision arrived during crash recovery.
         return ApprovalResult(request.id, "pending")
+
+    def record_owner_decision(
+        self, *, ticket_id: UUID, approval_id: UUID, owner_id: UUID,
+        verify_owner: Callable[[Session, UUID, UUID], bool], decision: ApprovalDecision,
+    ) -> ApprovalResult:
+        """Verify the business owner locally on every submission, including retries."""
+        self._validate_decision(ticket_id, approval_id, decision)
+        with self._session_factory() as session, session.begin():
+            if (not isinstance(owner_id, UUID) or not callable(verify_owner)
+                    or verify_owner(session, owner_id, ticket_id) is not True):
+                raise PermissionError("Owner authorisation required")
+            approvals = ApprovalRepository(session)
+            ticket = approvals.lock_ticket(ticket_id)
+            request = approvals.lock_decision_request(ticket, approval_id)
+            return self._record_decision(session, request, decision)
+
+    def record_quote_decision(
+        self, *, ticket_id: UUID, approval_id: UUID, quote_id: UUID,
+        customer_id: UUID, decision: ApprovalDecision,
+    ) -> ApprovalResult:
+        """Use the authenticated customer's ID and the exact Quote they reviewed."""
+        self._validate_decision(ticket_id, approval_id, decision)
+        if not isinstance(customer_id, UUID):
+            raise PermissionError("Customer authorisation required")
+        if not isinstance(quote_id, UUID):
+            raise ValueError("Quote ID required")
+        with self._session_factory() as session, session.begin():
+            approvals = ApprovalRepository(session)
+            ticket = approvals.lock_ticket(ticket_id, customer_id=customer_id)
+            request = approvals.lock_decision_request(ticket, approval_id, quote_id=quote_id)
+            quote = QuoteRepository(session).latest_quote(ticket_id)
+            if quote is None or quote.id != quote_id:
+                raise ValueError("Quote is no longer current")
+            return self._record_decision(session, request, decision, quote)
+
+    @staticmethod
+    def _validate_decision(ticket_id: UUID, approval_id: UUID, decision: ApprovalDecision) -> None:
+        if not isinstance(ticket_id, UUID) or not isinstance(approval_id, UUID):
+            raise TypeError("Ticket and Approval IDs must be UUIDs")
+        if decision not in get_args(ApprovalDecision):
+            raise ValueError("Expected approved or declined")
+
+    @staticmethod
+    def _record_decision(
+        session: Session, request: Approval, decision: ApprovalDecision, quote: Quote | None = None,
+    ) -> ApprovalResult:
+        """Only the first response writes. The Worker applies it on resumption."""
+        if request.decision != "pending":
+            if request.decision != decision:
+                raise ValueError("Approval already has a different decision")
+            return ApprovalResult(request.id, decision)
+
+        now = session.scalar(select(func.clock_timestamp()))
+        if quote is not None:
+            if quote.status != "offered" or (quote.expires_at is not None and quote.expires_at <= now):
+                raise ValueError("Quote is not open for a decision")
+        if not ApprovalRepository.within_window(request, now):
+            raise ValueError("Approval is not open for a decision")
+        request.decision = decision
+        request.decided_at = now
+        return ApprovalResult(request.id, decision)

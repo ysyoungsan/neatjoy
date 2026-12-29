@@ -43,11 +43,8 @@ ExecutionStatus = Literal[
 
 
 # Customer/owner approval decision.
-ApprovalStatus = Literal[
-    "pending",
-    "approved",
-    "declined",
-]
+ApprovalDecision = Literal["approved", "declined"]
+ApprovalStatus = Literal["pending", ApprovalDecision]
 
 
 # Handler result vocabulary (not execution-history status).
