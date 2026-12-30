@@ -191,6 +191,37 @@ The API chooses the owner and message role. Unknown fields and repeated query pa
 | 409 | The conversation is closed to new messages, a key was reused with different content, or a reply target is unavailable. |
 | 503 | A required service is unavailable. |
 
+## Booking decisions
+
+The [approval endpoints](src/resources/approval.py) record a decision on an existing Approval created by the Worker. Send the appropriate Supabase bearer token and use the UUIDs from the booking or quote under review.
+
+| Request | Who can decide |
+| --- | --- |
+| `POST /tickets/{ticket_id}/owner-reviews/{approval_id}/decision` | An active business owner who signed in with password and MFA. The decision applies to the original booking request. |
+| `POST /tickets/{ticket_id}/quotes/{quote_id}/approvals/{approval_id}/decision` | The signed-in customer linked to the Ticket through CustomerProperty. The decision applies to the exact Quote revision shown. |
+
+Send `application/json` with only `decision`, either `approved` or `declined`. The body limit is 4 KiB. Both routes reject query parameters. Flask supplies the verified actor ID.
+
+```json
+{"decision":"approved"}
+```
+
+The first valid decision and an authorised retry of that same decision return `200` with the saved result. A retry preserves the original decision time.
+
+```json
+{"approval_id":"c93859d4-c793-4633-93f0-5e6b8b52c707","decision":"approved"}
+```
+
+The [Approval service](../../packages/backend_core/services/approval_service.py) writes only the decision and timestamp. The [Worker](../worker/README.md#recording-a-decision) resumes the waiting Step. Owner approval permits pricing under the pinned rules. Customer approval is still required before the Worker accepts the Quote.
+
+| Status | Meaning |
+| --- | --- |
+| 400 / 413 / 415 | Invalid decision or request, oversized body, or unsupported media type. |
+| 401 / 403 | Missing or invalid credentials, incorrect role, insufficient verification, or a cross-site browser request. |
+| 404 | The Ticket is inaccessible or the Approval does not match the supplied target. |
+| 409 | A different decision was recorded, or the request is stale, expired, blocked or superseded. |
+| 503 | A required service is unavailable. |
+
 ## Verify the API
 
 Once the API is running, make the request with `curl` (`curl.exe` in Windows PowerShell). Use a second terminal if the server is running in the foreground.

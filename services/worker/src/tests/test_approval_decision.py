@@ -12,7 +12,9 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import Approval, Quote, Ticket
+from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
+from backend_core.repositories.approval import ApprovalConflict, ApprovalNotFound
+from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
 
 from .test_booking_request import booking_request
@@ -53,7 +55,7 @@ def test_only_the_first_decision_writes_and_retries_recheck_access(db_session, r
             args["verify_owner"].assert_called_once_with(ANY, args["owner_id"], case.ticket_id)
 
     assert record(**args, decision="approved") == response
-    with pytest.raises(ValueError, match="different decision"):
+    with pytest.raises(ApprovalConflict, match="different decision"):
         record(**args, decision="declined")
     if role == "owner":
         args["verify_owner"].return_value = False
@@ -73,12 +75,12 @@ def test_invalid_or_unauthorised_decision_leaves_request_pending(db_session, rea
     for decision in ("pending", "accepted", None, True):
         with pytest.raises(ValueError, match="approved or declined"):
             record(**args, decision=decision)
-    with pytest.raises(LookupError):
+    with pytest.raises(ApprovalNotFound):
         record(**(args | {"approval_id": uuid4()}), decision="declined")
     with pytest.raises(PermissionError):
         record(**(args | {"ticket_id": uuid4()}), decision="approved")
     if role == "customer":
-        with pytest.raises(LookupError):
+        with pytest.raises(ApprovalNotFound):
             record(**(args | {"quote_id": uuid4()}), decision="approved")
         args["customer_id"] = uuid4()
     else:
@@ -90,9 +92,27 @@ def test_invalid_or_unauthorised_decision_leaves_request_pending(db_session, rea
         assert (row.decision, row.decided_at) == ("pending", None)
 
 
+def test_owner_must_still_be_active_when_recording_or_replaying(fresh_postgres_engine, owner_admin, booking_request):
+    sessions = partial(Session, fresh_postgres_engine)
+    with sessions() as session:
+        _, record, args = _pending(session, sessions, booking_request, "owner")
+    args["verify_owner"] = BusinessOwnerRepository.can_review_ticket
+    with pytest.raises(PermissionError):
+        record(**args, decision="approved")
+
+    with owner_admin.begin():
+        owner = BusinessOwner(id=args["owner_id"], auth_user_id=uuid4(), is_active=True)
+        owner_admin.add(owner)
+    assert record(**args, decision="approved") == ApprovalResult(args["approval_id"], "approved")
+    with owner_admin.begin():
+        owner.is_active = False
+    with pytest.raises(PermissionError):
+        record(**args, decision="approved")
+
+
 def test_business_owner_cannot_accept_a_customers_offer(db_session, readers, booking_request):
     case, _, args = _pending(db_session, readers, booking_request, "customer")
-    with pytest.raises(LookupError):
+    with pytest.raises(ApprovalNotFound):
         ApprovalService(readers).record_owner_decision(
             ticket_id=case.ticket_id, approval_id=args["approval_id"], owner_id=uuid4(),
             verify_owner=Mock(return_value=True), decision="approved",
@@ -128,7 +148,7 @@ def test_stale_approval_cannot_be_decided(db_session, readers, booking_request, 
             db_session.get(Quote, args["quote_id"]).status = "superseded"
         else:
             _quote(db_session, case, revision=2)
-    with pytest.raises(ValueError):
+    with pytest.raises(ApprovalConflict):
         record(**args, decision="approved")
     with db_session.begin():
         row = db_session.get(Approval, args["approval_id"])
@@ -146,7 +166,7 @@ def test_concurrent_conflicting_decisions_have_one_winner(fresh_postgres_engine,
         ready.wait()
         try:
             return record(**args, decision=decision)
-        except ValueError as error:
+        except ApprovalConflict as error:
             assert "different decision" in str(error)
             return None
 

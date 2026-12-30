@@ -16,6 +16,14 @@ from backend_core.schemas.statuses import ApprovalDecision
 from .state import StateRepository
 
 
+class ApprovalNotFound(LookupError):
+    """No unique approval matches the supplied ticket and target."""
+
+
+class ApprovalConflict(ValueError):
+    """The approval or its target no longer permits this decision."""
+
+
 class ApprovalRepository:
     """Lock approval requests in the caller's Ticket transaction."""
 
@@ -78,7 +86,7 @@ class ApprovalRepository:
             .limit(2).with_for_update(of=Approval).execution_options(populate_existing=True)
         ).all()
         if len(rows) != 1 or rows[0].Approval.id != approval_id:
-            raise LookupError("Approval does not match the requested target")
+            raise ApprovalNotFound("Approval does not match the requested target")
         row = rows[0]
         run = row.StepRun
         if owner:
@@ -86,7 +94,7 @@ class ApprovalRepository:
         else:
             expected = self.quote_approval_id(ticket.id, run.operation_key)
         if expected != approval_id or run.operation_key != f"{row.job_id}:{run.step_key}":
-            raise ValueError("Approval request has changed")
+            raise ApprovalConflict("Approval request has changed")
         if row.Approval.decision == "pending":
             self._check_current_request(ticket, row.Approval, row.job_id, run)
         return row.Approval
@@ -94,19 +102,19 @@ class ApprovalRepository:
     def _check_current_request(self, ticket: Ticket, request: Approval, job_id: UUID, run: StepRun) -> None:
         state = StateRepository(self._session).latest(ticket.id)
         if state is None or ticket.execution_block is not None:
-            raise ValueError("Ticket is unavailable for a decision")
+            raise ApprovalConflict("Ticket is unavailable for a decision")
         progress = StateData.model_validate(state.data)
         job = next((item for item in progress.jobs if item.id == job_id), None)
         if (progress.ticket.id != ticket.id or progress.ticket.status != "in_progress"
                 or job is None or job.status not in ("running", "waiting")):
-            raise ValueError("Approval Job is no longer active")
+            raise ApprovalConflict("Approval Job is no longer active")
         step = next((item for item in job.steps if item.key == run.step_key), None)
         if step is None or step.status != job.status:
-            raise ValueError("Approval Step is no longer active")
+            raise ApprovalConflict("Approval Step is no longer active")
 
         # A retry can publish the Approval created by an interrupted run of this Step.
         if step.step_run_id != run.id and run.status != "failed":
-            raise ValueError("Approval does not match the active Step")
+            raise ApprovalConflict("Approval does not match the active Step")
         self._check_references(progress, job_id, step, request)
 
     def _check_references(self, progress: StateData, job_id: UUID, step: StepProgress, request: Approval) -> None:
@@ -116,7 +124,7 @@ class ApprovalRepository:
         if step.status == "waiting":
             expected[key] = {"entity": "Approval", "id": str(request.id)}
         elif key in progress.outputs:
-            raise ValueError("Running Step already has an Approval output")
+            raise ApprovalConflict("Running Step already has an Approval output")
         if request.target_type == "Quote":
             expected["quote"] = {"entity": "Quote", "id": str(request.target_id)}
         if not expected:
@@ -130,6 +138,6 @@ class ApprovalRepository:
         for name, reference in expected.items():
             output = outputs.get(progress.outputs.get(name))
             if output is None or output.key != name or output.value_json != reference:
-                raise ValueError("Approval target is no longer selected")
+                raise ApprovalConflict("Approval target is no longer selected")
             if name == key and output.produced_by_step_run_id != step.step_run_id:
-                raise ValueError("Approval does not belong to the waiting Step")
+                raise ApprovalConflict("Approval does not belong to the waiting Step")

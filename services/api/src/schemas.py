@@ -4,6 +4,7 @@ from uuid import UUID
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE
 from backend_core.schemas.conversation import ConversationSummary
+from backend_core.schemas.statuses import ApprovalDecision
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -19,6 +20,19 @@ class ErrorResponse(BaseModel):
         if status == 413:
             return cls(code="payload_too_large", error="Payload Too Large")
         return cls(code=status.name.lower(), error=status.phrase)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    decision: ApprovalDecision
+
+
+class ApprovalDecisionResult(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    approval_id: UUID
+    decision: ApprovalDecision
 
 
 class ConversationList(BaseModel):

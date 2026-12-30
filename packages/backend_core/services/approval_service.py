@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import Approval, Quote, Ticket
-from backend_core.repositories.approval import ApprovalRepository
+from backend_core.repositories.approval import ApprovalConflict, ApprovalRepository
 from backend_core.repositories.quote import QuoteRepository
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.booking import BookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT
@@ -150,7 +150,7 @@ class ApprovalService:
             request = approvals.lock_decision_request(ticket, approval_id, quote_id=quote_id)
             quote = QuoteRepository(session).latest_quote(ticket_id)
             if quote is None or quote.id != quote_id:
-                raise ValueError("Quote is no longer current")
+                raise ApprovalConflict("Quote is no longer current")
             return self._record_decision(session, request, decision, quote)
 
     @staticmethod
@@ -167,15 +167,15 @@ class ApprovalService:
         """Only the first response writes. The Worker applies it on resumption."""
         if request.decision != "pending":
             if request.decision != decision:
-                raise ValueError("Approval already has a different decision")
+                raise ApprovalConflict("Approval already has a different decision")
             return ApprovalResult(request.id, decision)
 
         now = session.scalar(select(func.clock_timestamp()))
         if quote is not None:
             if quote.status != "offered" or (quote.expires_at is not None and quote.expires_at <= now):
-                raise ValueError("Quote is not open for a decision")
+                raise ApprovalConflict("Quote is not open for a decision")
         if not ApprovalRepository.within_window(request, now):
-            raise ValueError("Approval is not open for a decision")
+            raise ApprovalConflict("Approval is not open for a decision")
         request.decision = decision
         request.decided_at = now
         return ApprovalResult(request.id, decision)
