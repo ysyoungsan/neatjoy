@@ -3,15 +3,13 @@
 from contextlib import contextmanager
 from functools import wraps
 from http import HTTPStatus
-from typing import NoReturn
 from uuid import UUID
 
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
-from flask import Response, abort, after_this_request, current_app, jsonify, request
-from sqlalchemy.exc import SQLAlchemyError
+from flask import Response, abort, after_this_request, current_app, request
 
-from src.clients.supabase_auth_client import InvalidAccessToken, SupabaseAuthUnavailable
+from src.clients.supabase_auth_client import InvalidAccessToken
 
 
 class GuestSessionCookie:
@@ -41,26 +39,15 @@ class Access:
     def bearer_token() -> str:
         parts = request.headers.get("Authorization", "").split()
         if len(parts) != 2 or parts[0].lower() != "bearer":
-            Access._deny(HTTPStatus.UNAUTHORIZED)
+            abort(HTTPStatus.UNAUTHORIZED)
         return parts[1]
 
     @staticmethod
     def service() -> AuthenticationService:
         auth = current_app.extensions.get("authentication_service")
         if auth is None:
-            Access._deny(HTTPStatus.SERVICE_UNAVAILABLE)
+            abort(HTTPStatus.SERVICE_UNAVAILABLE)
         return auth
-
-    @staticmethod
-    def _deny(status: HTTPStatus) -> NoReturn:
-        response = jsonify(error=status.phrase)
-        response.status_code = status
-        abort(response)
-
-    @staticmethod
-    def prevent_caching(response: Response) -> Response:
-        response.headers["Cache-Control"] = "no-store"
-        return response
 
     @staticmethod
     @contextmanager
@@ -69,12 +56,9 @@ class Access:
         try:
             yield
         except InvalidAccessToken:
-            Access._deny(HTTPStatus.UNAUTHORIZED)
+            abort(HTTPStatus.UNAUTHORIZED)
         except PermissionError:
-            Access._deny(HTTPStatus.FORBIDDEN)
-        except (SupabaseAuthUnavailable, SQLAlchemyError):
-            current_app.logger.warning("Authentication dependency unavailable.")
-            Access._deny(HTTPStatus.SERVICE_UNAVAILABLE)
+            abort(HTTPStatus.FORBIDDEN)
 
     @staticmethod
     def _customer() -> dict[str, UUID]:
@@ -94,12 +78,12 @@ class Access:
 
         guests: GuestSessionService | None = current_app.extensions.get("guest_session_service")
         if guests is None:
-            Access._deny(HTTPStatus.SERVICE_UNAVAILABLE)
+            abort(HTTPStatus.SERVICE_UNAVAILABLE)
         cookie = GuestSessionCookie()
         try:
             guest = guests.require_guest_access(cookie.token)
         except PermissionError:
-            Access._deny(HTTPStatus.UNAUTHORIZED)
+            abort(HTTPStatus.UNAUTHORIZED)
 
         @after_this_request
         def renew_cookie(response: Response) -> Response:
@@ -113,9 +97,8 @@ class Access:
     def _protect(view, resolve):
         @wraps(view)
         def protected(*args, **kwargs):
-            after_this_request(Access.prevent_caching)
             if request.headers.get("Sec-Fetch-Site") == "cross-site":
-                Access._deny(HTTPStatus.FORBIDDEN)
+                abort(HTTPStatus.FORBIDDEN)
             with Access.authentication_errors():
                 identity = resolve()
             return view(*args, **kwargs, **identity)

@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 
-from backend_core.repositories.message import MessageRepository
+from backend_core.repositories.message import MessageConflict, MessageRepository
 from backend_core.services.conversation_service import ConversationService
 
 from .test_conversation_repositories import _customer, _guest, owner
@@ -28,14 +28,14 @@ def test_create_send_read_and_close(service, owner):
     assert sent.conversation_id == chat.id
     assert sent.content_json == {"blocks": [{"type": "text", "text": request["text"]}]}
     assert service.submit_message(chat.id, **request, **owner) == sent
-    with pytest.raises(ValueError, match="different message"):
+    with pytest.raises(MessageConflict, match="different message"):
         service.submit_message(chat.id, text="Changed", client_message_key="first", **owner)
 
     closed = service.close_conversation(chat.id, **owner)
     assert closed.status == "closed"
     assert service.close_conversation(chat.id, **owner) == closed
     assert service.submit_message(chat.id, **request, **owner) == sent
-    with pytest.raises(ValueError, match="closed"):
+    with pytest.raises(MessageConflict, match="closed"):
         service.submit_message(chat.id, text="Another message", client_message_key="second", **owner)
     history = service.get_history(chat.id, **owner)
     assert history.conversation == closed
@@ -53,7 +53,7 @@ def test_history_pages_hide_internal_messages_and_support_replies(service, sessi
         greeting_id = messages.append(chat.id, role="assistant", content_json={"text": "Hello"}).id
 
     request = dict(text="Hi", client_message_key="reply", reply_to_message_id=greeting_id)
-    with pytest.raises(ValueError, match="Reply target"):
+    with pytest.raises(MessageConflict, match="Reply target"):
         service.submit_message(other.id, **request, **owner)
     reply = service.submit_message(chat.id, **request, **owner)
     assert reply.reply_to_message_id == greeting_id

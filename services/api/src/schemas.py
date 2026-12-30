@@ -1,7 +1,30 @@
+from http import HTTPStatus
+from typing import Self
 from uuid import UUID
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE
+from backend_core.schemas.conversation import ConversationSummary
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class ErrorResponse(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    code: str
+    error: str
+
+    @classmethod
+    def for_status(cls, status: HTTPStatus) -> Self:
+        # The standard library renamed HTTP 413 across Python versions.
+        if status == 413:
+            return cls(code="payload_too_large", error="Payload Too Large")
+        return cls(code=status.name.lower(), error=status.phrase)
+
+
+class ConversationList(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    conversations: list[ConversationSummary]
 
 
 class HealthSchema(BaseModel):

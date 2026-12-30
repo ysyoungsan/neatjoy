@@ -69,7 +69,7 @@ def test_business_owner_is_rechecked_on_each_request(client, auth):
     first = client.get(OWNER, headers=headers)
     assert first.status_code == 200 and first.json == {"actor": str(owner_id)}
     second = client.get(OWNER, headers=headers)
-    assert second.status_code == 403 and second.json == {"error": "Forbidden"}
+    assert second.status_code == 403 and second.json == {"code": "forbidden", "error": "Forbidden"}
     assert auth.mock_calls == [call.require_business_owner("verified-token")] * 2
     assert not client.application.extensions["guest_session_service"].mock_calls
 

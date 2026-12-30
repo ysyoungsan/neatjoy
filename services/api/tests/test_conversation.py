@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend_core.repositories.message import MessageConflict
 from backend_core.schemas.conversation import ConversationHistory, ConversationSummary, MessageResult
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.conversation_service import ConversationService
@@ -153,7 +154,7 @@ def test_missing_and_foreign_conversations_are_indistinguishable(client, path, m
     for operation in (chats.get_history, chats.submit_message, chats.close_conversation):
         operation.side_effect = PermissionError
     response = client.open(path, method=method, json=BODY if method == "POST" and path == MESSAGES else None)
-    assert response.status_code == 404 and response.json == {"error": "Not Found"}
+    assert response.status_code == 404 and response.json == {"code": "not_found", "error": "Not Found"}
     assert response.headers["Cache-Control"] == "no-store"
     assert "Set-Cookie" not in response.headers
 
@@ -164,9 +165,9 @@ def test_replay_returns_the_saved_message_and_key_conflicts_are_safe(client, mes
     first = client.post(MESSAGES, json=BODY)
     replay = client.post(MESSAGES, json=BODY)
     assert first.status_code == replay.status_code == 200 and first.json == replay.json
-    chats.submit_message.side_effect = ValueError("private details")
+    chats.submit_message.side_effect = MessageConflict("private details")
     conflict = client.post(MESSAGES, json={**BODY, "text": "Different message"})
-    assert conflict.status_code == 409 and conflict.json == {"error": "Conflict"}
+    assert conflict.status_code == 409 and conflict.json == {"code": "conflict", "error": "Conflict"}
 
 
 @pytest.mark.parametrize("changes", [
@@ -177,17 +178,37 @@ def test_replay_returns_the_saved_message_and_key_conflicts_are_safe(client, mes
 ])
 def test_bad_messages_and_caller_supplied_identity_are_rejected(client, changes):
     response = client.post(MESSAGES, json={**BODY, **changes})
-    assert response.status_code == 400 and response.json == {"error": "Bad Request"}
+    assert response.status_code == 400 and response.json == {"code": "bad_request", "error": "Bad Request"}
     assert not client.application.extensions["conversation_service"].mock_calls
 
 
 def test_message_requires_bounded_json_with_a_key(client):
-    assert client.post(MESSAGES, data="private").status_code == 415
+    unsupported = client.post(MESSAGES, data="private")
+    assert unsupported.status_code == 415 and unsupported.json["code"] == "unsupported_media_type"
     assert client.post(MESSAGES, data="{", content_type="application/json").status_code == 400
     assert client.post(MESSAGES, json={"text": "private"}).status_code == 400
     client.application.config["CONVERSATION_MAX_REQUEST_BYTES"] = 100
-    assert client.post(MESSAGES, json={**BODY, "text": "x" * 101}).status_code == 413
+    oversized = client.post(MESSAGES, json={**BODY, "text": "x" * 101})
+    assert oversized.status_code == 413 and oversized.json["code"] == "payload_too_large"
     assert not client.application.extensions["conversation_service"].mock_calls
+
+
+def test_unexpected_message_error_is_not_a_conflict(client, caplog):
+    chats = client.application.extensions["conversation_service"]
+    chats.submit_message.side_effect = ValueError("private message details")
+    response = client.post(MESSAGES, json=BODY)
+    assert response.status_code == 500
+    assert response.json == {"code": "internal_server_error", "error": "Internal Server Error"}
+    assert "private message details" not in response.text + caplog.text
+    assert "Set-Cookie" not in response.headers
+
+
+def test_invalid_service_output_is_not_a_client_error(client, caplog):
+    chats = client.application.extensions["conversation_service"]
+    chats.list_conversations.return_value = [{"id": "private invalid result"}]
+    response = client.get(CHATS)
+    assert response.status_code == 500 and response.json["code"] == "internal_server_error"
+    assert "private invalid result" not in response.text + caplog.text
 
 
 @pytest.mark.parametrize("path", [CHATS, CLOSE])

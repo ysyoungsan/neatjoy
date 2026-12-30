@@ -13,6 +13,10 @@ from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, Conversati
 MessageRole = Literal["customer", "assistant", "system"]
 
 
+class MessageConflict(ValueError):
+    """The message conflicts with the current conversation or an earlier submission."""
+
+
 class MessageRepository:
     def __init__(
         self, session: Session, *, customer_id: UUID | None = None, guest_session_id: UUID | None = None,
@@ -65,11 +69,11 @@ class MessageRepository:
             if existing is not None:
                 return existing
         if conversation.status != "open":
-            raise ValueError("Conversation is closed")
+            raise MessageConflict("Conversation is closed")
         if reply_to_message_id is not None:
             target = self._visible(conversation_id).where(Message.id == reply_to_message_id)
             if not self._session.scalar(select(target.exists())):
-                raise ValueError("Reply target unavailable in this conversation")
+                raise MessageConflict("Reply target unavailable in this conversation")
 
         next_sequence = (
             select(func.coalesce(func.max(Message.sequence_no), 0) + 1)
@@ -93,5 +97,5 @@ class MessageRepository:
         if row is None:
             return None
         if row.Message.role != "customer" or not row.same_content or row.Message.reply_to_message_id != reply_to_id:
-            raise ValueError("Client message key already used for a different message")
+            raise MessageConflict("Client message key already used for a different message")
         return row.Message

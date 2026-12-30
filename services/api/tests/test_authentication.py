@@ -64,7 +64,7 @@ def test_new_customer_can_supply_a_name_without_losing_the_guest_session(client,
     client.set_cookie(COOKIE, token)
     auth.complete_customer_sign_in.side_effect = [CustomerNameRequired(), uuid4()]
     missing = client.post(SIGN_IN, headers=AUTH, json={})
-    assert missing.status_code == 400 and missing.json == {"error": "Name required"}
+    assert missing.status_code == 400 and missing.json == {"code": "name_required", "error": "Name required"}
     assert "Set-Cookie" not in missing.headers and client.get_cookie(COOKIE).value == token
     completed = client.post(SIGN_IN, headers=AUTH, json={"name": "Alex"})
     assert completed.status_code == 200 and client.get_cookie(COOKIE) is None
@@ -108,7 +108,7 @@ def test_guest_cookie_alone_or_invalid_bearer_header_cannot_complete_sign_in(cli
 ])
 def test_sign_in_rejects_invalid_names_and_caller_supplied_credentials(client, auth, body):
     response = client.post(SIGN_IN, headers=AUTH, json=body)
-    assert response.status_code == 400 and response.json == {"error": "Bad Request"}
+    assert response.status_code == 400 and response.json == {"code": "bad_request", "error": "Bad Request"}
     assert not auth.mock_calls
 
 

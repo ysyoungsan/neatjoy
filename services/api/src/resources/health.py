@@ -1,9 +1,9 @@
 from http import HTTPStatus
 
 from backend_core.database import Database
-from flask import Blueprint, current_app
-from sqlalchemy.exc import SQLAlchemyError
+from flask import Blueprint, Response, abort, current_app
 
+from src.responses import ApiResponse
 from src.schemas import HealthSchema
 
 blp = Blueprint("health", __name__)
@@ -14,22 +14,14 @@ class HealthResource:
 
     @staticmethod
     @blp.get("/health")
-    def get_health() -> dict[str, str]:
-        response = HealthSchema(status="ok", service="API Service")
-        return response.model_dump(mode="json")
+    def get_health() -> Response:
+        return ApiResponse.json(HealthSchema(status="ok", service=current_app.config["API_TITLE"]))
 
     @staticmethod
     @blp.get("/ready")
-    def get_readiness() -> tuple[dict[str, str], int]:
+    def get_readiness() -> Response:
         engine = current_app.extensions.get("database_engine")
-        status, status_code = "unavailable", HTTPStatus.SERVICE_UNAVAILABLE
-        if engine is not None:
-            try:
-                Database(engine).check()
-            except SQLAlchemyError:
-                current_app.logger.warning("Database readiness check failed.")
-            else:
-                status, status_code = "ok", HTTPStatus.OK
-
-        response = HealthSchema(status=status, service="API Service")
-        return response.model_dump(mode="json"), status_code
+        if engine is None:
+            abort(HTTPStatus.SERVICE_UNAVAILABLE)
+        Database(engine).check()
+        return HealthResource.get_health()

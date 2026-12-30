@@ -1,15 +1,14 @@
 from http import HTTPStatus
 
 from backend_core.repositories.customer import CustomerEmailConflict, CustomerNameRequired
-from flask import Blueprint, Response, abort, current_app, jsonify, request
+from flask import Blueprint, Response, abort, current_app, request
 from pydantic import ValidationError
-from werkzeug.exceptions import HTTPException
 
 from src.access import Access, GuestSessionCookie
-from src.schemas import CustomerSignInRequest, CustomerSignInResult
+from src.responses import ApiResponse
+from src.schemas import CustomerSignInRequest, CustomerSignInResult, ErrorResponse
 
 blp = Blueprint("authentication", __name__)
-blp.after_request(Access.prevent_caching)
 
 
 class AuthenticationResource:
@@ -28,7 +27,7 @@ class AuthenticationResource:
 
     @staticmethod
     @blp.post("/auth/customer/sign-in/complete")
-    def complete_customer_sign_in() -> Response | tuple[dict, int]:
+    def complete_customer_sign_in() -> Response:
         if request.headers.get("Sec-Fetch-Site") == "cross-site":
             abort(HTTPStatus.FORBIDDEN)
         if request.args:
@@ -43,18 +42,12 @@ class AuthenticationResource:
             with Access.authentication_errors():
                 customer_id = auth.complete_customer_sign_in(token, name=details.name, guest_token=guest_token)
         except CustomerNameRequired:
-            return {"error": "Name required"}, HTTPStatus.BAD_REQUEST
+            return ApiResponse.json(ErrorResponse(code="name_required", error="Name required"), HTTPStatus.BAD_REQUEST)
         except CustomerEmailConflict:
             abort(HTTPStatus.CONFLICT)
 
-        result = CustomerSignInResult(customer_id=customer_id)
-        response = jsonify(result.model_dump(mode="json"))
+        response = ApiResponse.json(CustomerSignInResult(customer_id=customer_id))
         # The service commits the transfer and revocation before returning.
         if guest_token is not None:
             cookie.clear(response)
         return response
-
-    @staticmethod
-    @blp.errorhandler(HTTPException)
-    def http_error(error: HTTPException) -> tuple[dict, int]:
-        return {"error": error.name}, error.code

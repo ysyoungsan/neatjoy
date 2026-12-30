@@ -12,11 +12,13 @@ from src.resources.authentication import blp as AuthenticationBlueprint
 from src.resources.conversation import blp as ConversationBlueprint
 from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
+from src.responses import ApiResponse
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
+    ApiResponse.register(app)
 
     auth_config = SupabaseAuthConfig.from_env()
     guest_config = GuestSessionConfig.from_env()

@@ -44,6 +44,31 @@ After generating the [local credentials](../../infra/local/README.md), run this 
 docker compose -f infra/local/docker-compose.yml up --build --detach api
 ```
 
+## Response format
+
+Successful requests return the documented JSON object directly. `201` indicates a newly created conversation. A `204` response and all `HEAD` responses have no body. The [shared response handler](src/responses.py) sets `Cache-Control: no-store`.
+
+Errors use the HTTP status and two JSON fields. Use `code` for client logic. The `error` field is a short description.
+
+```json
+{"code":"name_required","error":"Name required"}
+```
+
+| HTTP status | Code |
+| --- | --- |
+| 400 | `bad_request` or `name_required` |
+| 401 | `unauthorized` |
+| 403 | `forbidden` |
+| 404 | `not_found` |
+| 405 | `method_not_allowed` |
+| 409 | `conflict` |
+| 413 | `payload_too_large` |
+| 415 | `unsupported_media_type` |
+| 500 | `internal_server_error` |
+| 503 | `service_unavailable` |
+
+Routing errors use the same format. A `405` response includes an `Allow` header listing the supported methods.
+
 ## Guest sessions
 
 Flask registers [GuestSessionService](../../packages/backend_core/services/guest_session_service.py) when `DATABASE_URL` is set. Guest access expires **24 hours after the last activity** by default. PostgreSQL checks the deadline and records the new activity time and expiry together.
@@ -126,11 +151,11 @@ On success, Flask returns `200` with the NeatJoy customer ID.
 
 Customer creation, transfer of all open and closed conversations from the active guest session, and guest revocation commit together. Messages and conversation status are preserved. Flask clears the guest cookie after success. A missing, unknown, expired or revoked cookie allows sign-in without transferring history. Retrying is safe. Continue sending the Supabase access token for customer requests.
 
-On failure, Flask leaves the guest cookie intact. All responses use `Cache-Control: no-store`.
+On failure, Flask leaves the guest cookie intact.
 
 | Status | Meaning |
 | --- | --- |
-| 400 | For `{"error":"Name required"}`, ask for a name and retry. Other invalid requests return `{"error":"Bad Request"}`. |
+| 400 | For `name_required`, ask for a name and retry. Other invalid requests return `bad_request`. |
 | 401 / 403 | Missing or invalid bearer token, missing customer email OTP verification, or cross-site browser request. |
 | 409 | The verified email is linked to a different customer identity. |
 | 413 / 415 | Request too large or unsupported media type. |
@@ -156,7 +181,7 @@ Send messages as `application/json`. Both strings must contain non-whitespace ch
 {"text":"Can I get a quote for two bathrooms?","client_message_key":"request-1"}
 ```
 
-The API chooses the owner and message role. Unknown fields and repeated query parameters are rejected. Conversation responses use `Cache-Control: no-store`. Errors on matched routes use a short JSON response such as `{"error":"Not Found"}`.
+The API chooses the owner and message role. Unknown fields and repeated query parameters are rejected.
 
 | Status | Meaning |
 | --- | --- |
@@ -175,7 +200,7 @@ curl -i http://127.0.0.1:8000/health
 curl -i http://127.0.0.1:8000/ready
 ```
 
-`/health` returns HTTP `200 OK` with the following JSON body. `/ready` returns the same body when the PostgreSQL check succeeds. If the database is unconfigured or unreachable, `/ready` returns HTTP `503 Service Unavailable` with `status` set to `unavailable`.
+`/health` returns HTTP `200 OK` with the following JSON body. `/ready` returns the same body when the PostgreSQL check succeeds. If the database is unconfigured or unreachable, `/ready` returns HTTP `503` with `{"code":"service_unavailable","error":"Service Unavailable"}`.
 
 ```json
 {"service":"API Service","status":"ok"}

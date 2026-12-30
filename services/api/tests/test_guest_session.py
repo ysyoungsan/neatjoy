@@ -88,6 +88,7 @@ def test_cross_site_requests_cannot_replace_or_revoke_guest_access(method):
     app.extensions["guest_session_service"] = service
     response = app.test_client().open("/guest-session", method=method, headers={"Sec-Fetch-Site": "cross-site"})
     assert response.status_code == 403 and "Set-Cookie" not in response.headers
+    assert response.json == {"code": "forbidden", "error": "Forbidden"}
     assert not service.mock_calls
 
 
@@ -100,4 +101,5 @@ def test_database_failure_keeps_credentials_out_of_response_and_logs(caplog):
     service.start_session.side_effect = SQLAlchemyError("private database error")
     response = client.post("/guest-session")
     assert response.status_code == 503 and "Set-Cookie" not in response.headers
+    assert response.json == {"code": "service_unavailable", "error": "Service Unavailable"}
     assert "private database error" not in caplog.text + response.text
