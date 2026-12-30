@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
 from src.app import create_app
 from src.config import GuestSessionConfig
@@ -22,12 +23,14 @@ def guest_environment(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-def test_guest_service_only_requires_a_database(monkeypatch):
+def test_guest_and_conversation_services_only_require_a_database(monkeypatch):
+    assert "conversation_service" not in create_app().extensions
     assert GuestSessionConfig.from_env().idle_timeout_seconds == 86400
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://localhost/postgres")
     monkeypatch.setenv("GUEST_SESSION_IDLE_TIMEOUT_SECONDS", "900")
     app = create_app()
     assert isinstance(app.extensions["guest_session_service"], GuestSessionService)
+    assert isinstance(app.extensions["conversation_service"], ConversationService)
     assert "supabase_auth_client" not in app.extensions
     assert GuestSessionConfig.from_env().idle_timeout_seconds == 900
 

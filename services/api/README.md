@@ -96,6 +96,20 @@ python -m pip install pytest
 python -m pytest -q tests
 ```
 
+## Conversations
+
+With a database configured, Flask registers [ConversationService](../../packages/backend_core/services/conversation_service.py) in `app.extensions["conversation_service"]`. Pass exactly one verified owner per call. Use `customer_id` from `require_customer()` or `guest_session_id` from `require_guest()`. Never take an owner ID from the request body.
+
+| Operation | Behaviour |
+| --- | --- |
+| `create_conversation()` | Opens a conversation for the verified owner. |
+| `list_conversations()` | Lists that owner's conversations, newest first, with `limit` and `offset`. |
+| `submit_message()` | Saves guest or customer text with a required `client_message_key` and optional `reply_to_message_id`. An exact retry returns the original message. |
+| `get_history()` | Returns the conversation and visible messages in sequence order. Use `after_sequence` and `limit` to read subsequent pages. |
+| `close_conversation()` | Keeps the history readable and prevents new messages. Repeating closure is safe. |
+
+Each operation uses its own transaction and returns [conversation results](../../packages/backend_core/schemas/conversation.py). Message submission stores the text without invoking Joy.
+
 ## Verify the API
 
 Once the API is running, make the request with `curl` (`curl.exe` in Windows PowerShell). Use a second terminal if the server is running in the foreground.

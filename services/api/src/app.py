@@ -2,6 +2,7 @@ import os
 
 from backend_core.database import Database
 from backend_core.services.authentication_service import AuthenticationService
+from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionService
 from flask import Flask
 
@@ -22,6 +23,7 @@ def create_app() -> Flask:
     database = Database(Database.create_engine(database_url)) if database_url else None
     if database is not None:
         app.extensions["database_engine"] = database.engine
+        app.extensions["conversation_service"] = ConversationService(database.session)
         app.extensions["guest_session_service"] = GuestSessionService(
             database.session, idle_timeout_seconds=guest_config.idle_timeout_seconds,
         )
