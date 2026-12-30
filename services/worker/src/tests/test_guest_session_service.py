@@ -43,17 +43,15 @@ def test_valid_activity_renews_the_same_session_from_database_time(guests, sessi
         guest.expires_at -= timedelta(hours=23)
         before = session.scalar(select(func.clock_timestamp()))
 
-    if resume:
-        renewed = guests.start_session(access.token)
-        assert renewed.token == access.token
-        assert renewed.guest_session_id == access.guest_session_id
-    else:
-        assert guests.require_guest(access.token) == access.guest_session_id
+    renewed = guests.start_session(access.token) if resume else guests.require_guest_access(access.token)
+    assert renewed.token == access.token
+    assert renewed.guest_session_id == access.guest_session_id
 
     with sessions() as session:
         guest = session.get(GuestSession, access.guest_session_id)
         assert before <= guest.last_seen_at <= session.scalar(select(func.clock_timestamp()))
-        assert guest.expires_at == guest.last_seen_at + timedelta(days=1)
+        assert renewed.expires_at == guest.expires_at == guest.last_seen_at + timedelta(days=1)
+    assert guests.require_guest(access.token) == access.guest_session_id
 
 
 @pytest.mark.parametrize("stamp", ["2026-04-04T12:00:00+11:00", "2026-10-03T12:00:00+10:00"])

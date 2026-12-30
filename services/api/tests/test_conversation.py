@@ -1,0 +1,224 @@
+from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
+from unittest.mock import Mock, call
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend_core.schemas.conversation import ConversationHistory, ConversationSummary, MessageResult
+from backend_core.services.authentication_service import AuthenticationService
+from backend_core.services.conversation_service import ConversationService
+from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
+from src.app import create_app
+from src.clients.supabase_auth_client import InvalidAccessToken, SupabaseAuthUnavailable
+
+
+CHATS = "/conversations"
+CHAT_ID = uuid4()
+MESSAGES = f"{CHATS}/{CHAT_ID}/messages"
+CLOSE = f"{CHATS}/{CHAT_ID}/close"
+BODY = {"text": "Can I get a quote?", "client_message_key": "first"}
+AUTH = {"Authorization": "Bearer customer-token"}
+COOKIE = "__Host-neatjoy_guest"
+
+
+@pytest.fixture
+def client(monkeypatch):
+    for key in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_ISSUER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GUEST_SESSION_COOKIE_SECURE", "true")
+    app = create_app()
+    app.testing = True
+    client = app.test_client()
+    auth = Mock(spec=AuthenticationService)
+    auth.require_customer.return_value = uuid4()
+    guests = Mock(spec=GuestSessionService)
+    expiry = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
+    guest = GuestSessionAccess(uuid4(), expiry, token_urlsafe(32))
+    guests.require_guest_access.return_value = guest
+    client.set_cookie(COOKIE, guest.token)
+    app.extensions.update(
+        conversation_service=Mock(spec=ConversationService),
+        authentication_service=auth,
+        guest_session_service=guests,
+    )
+    return client
+
+
+@pytest.fixture
+def message():
+    return MessageResult(
+        id=uuid4(), conversation_id=CHAT_ID, sequence_no=4, role="customer",
+        content_json={"blocks": [{"type": "text", "text": BODY["text"]}]},
+        client_message_key=BODY["client_message_key"], reply_to_message_id=uuid4(), created_at=datetime.now(UTC),
+    )
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_conversation_lifecycle_uses_one_verified_owner_per_request(client, signed_in, message):
+    services = client.application.extensions
+    auth = services["authentication_service"]
+    guests = services["guest_session_service"]
+    guest = guests.require_guest_access.return_value
+    chats = services["conversation_service"]
+    customer_id = auth.require_customer.return_value
+    owner = {"customer_id": customer_id} if signed_in else {"guest_session_id": guest.guest_session_id}
+    headers = AUTH if signed_in else {}
+    chat = ConversationSummary(id=CHAT_ID, status="open", created_at=message.created_at)
+    reply_id = message.reply_to_message_id
+    history = ConversationHistory(conversation=chat, messages=[message])
+    closed = chat.model_copy(update={"status": "closed"})
+    chats.create_conversation.return_value = chat
+    chats.list_conversations.return_value = [chat]
+    chats.submit_message.return_value = message
+    chats.get_history.return_value = history
+    chats.close_conversation.return_value = closed
+
+    created = client.post(CHATS, headers=headers)
+    listing = client.get(CHATS + "?limit=5&offset=2", headers=headers)
+    submitted = client.post(MESSAGES, json={**BODY, "reply_to_message_id": str(reply_id)}, headers=headers)
+    page = client.get(MESSAGES + "?after_sequence=3&limit=4", headers=headers)
+    ended = client.post(CLOSE, json={}, headers=headers)
+    assert created.json == chat.model_dump(mode="json")
+    assert listing.json == {"conversations": [created.json]}
+    assert submitted.json == message.model_dump(mode="json")
+    assert page.json == history.model_dump(mode="json")
+    assert ended.json == closed.model_dump(mode="json")
+    assert chats.mock_calls == [
+        call.create_conversation(**owner),
+        call.list_conversations(limit=5, offset=2, **owner),
+        call.submit_message(CHAT_ID, **BODY, reply_to_message_id=reply_id, **owner),
+        call.get_history(CHAT_ID, after_sequence=3, limit=4, **owner),
+        call.close_conversation(CHAT_ID, **owner),
+    ]
+    for response in (created, listing, submitted, page, ended):
+        assert response.status_code == (201 if response is created else 200)
+        assert response.headers["Cache-Control"] == "no-store"
+        assert str(customer_id) not in response.text and str(guest.guest_session_id) not in response.text
+        assert guest.token not in response.text
+        if signed_in:
+            assert "Set-Cookie" not in response.headers
+        else:
+            assert "HttpOnly" in response.headers["Set-Cookie"]
+    if signed_in:
+        assert auth.mock_calls == [call.require_customer("customer-token")] * 5
+        assert not guests.mock_calls
+    else:
+        assert guests.mock_calls == [call.require_guest_access(guest.token)] * 5
+        assert not auth.mock_calls
+        assert client.get_cookie(COOKIE).expires == guest.expires_at
+
+
+@pytest.mark.parametrize("header", ["", "Basic token", "Bearer", "Bearer two tokens"])
+def test_malformed_authorization_never_falls_back_to_guest(client, header):
+    response = client.get(CHATS, headers={"Authorization": header})
+    assert response.status_code == 401
+    assert all(not service.mock_calls for service in client.application.extensions.values())
+
+
+@pytest.mark.parametrize("error, status", [
+    (InvalidAccessToken, 401), (PermissionError, 403), (SupabaseAuthUnavailable, 503),
+])
+def test_rejected_customer_never_falls_back_or_creates_a_profile(client, error, status, caplog):
+    services = client.application.extensions
+    auth = services["authentication_service"]
+    auth.require_customer.side_effect = error("private authentication details")
+    response = client.post(CHATS, headers=AUTH)
+    assert response.status_code == status and "Set-Cookie" not in response.headers
+    assert "private authentication details" not in caplog.text + response.text
+    assert auth.mock_calls == [call.require_customer("customer-token")]
+    assert not services["guest_session_service"].mock_calls
+    assert not services["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_missing_or_expired_guest_cannot_start_a_replacement_session(client, missing):
+    services = client.application.extensions
+    guests = services["guest_session_service"]
+    if missing:
+        client.delete_cookie(COOKIE)
+    guests.require_guest_access.side_effect = PermissionError
+    response = client.get(MESSAGES)
+    assert response.status_code == 401 and "Set-Cookie" not in response.headers
+    token = None if missing else guests.require_guest_access.return_value.token
+    guests.require_guest_access.assert_called_once_with(token)
+    guests.start_session.assert_not_called()
+    assert not services["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("path, method", [(MESSAGES, "GET"), (MESSAGES, "POST"), (CLOSE, "POST")])
+def test_missing_and_foreign_conversations_are_indistinguishable(client, path, method):
+    chats = client.application.extensions["conversation_service"]
+    for operation in (chats.get_history, chats.submit_message, chats.close_conversation):
+        operation.side_effect = PermissionError
+    response = client.open(path, method=method, json=BODY if method == "POST" and path == MESSAGES else None)
+    assert response.status_code == 404 and response.json == {"error": "Not Found"}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "Set-Cookie" not in response.headers
+
+
+def test_replay_returns_the_saved_message_and_key_conflicts_are_safe(client, message):
+    chats = client.application.extensions["conversation_service"]
+    chats.submit_message.return_value = message.model_copy(update={"reply_to_message_id": None})
+    first = client.post(MESSAGES, json=BODY)
+    replay = client.post(MESSAGES, json=BODY)
+    assert first.status_code == replay.status_code == 200 and first.json == replay.json
+    chats.submit_message.side_effect = ValueError("private details")
+    conflict = client.post(MESSAGES, json={**BODY, "text": "Different message"})
+    assert conflict.status_code == 409 and conflict.json == {"error": "Conflict"}
+
+
+@pytest.mark.parametrize("changes", [
+    {"text": None}, {"text": "  "}, {"text": 1}, {"text": "bad\x00text"},
+    {"client_message_key": ""}, {"client_message_key": "x" * 151}, {"client_message_key": None},
+    {"role": "assistant"}, {"customer_id": str(uuid4())}, {"guest_session_id": str(uuid4())},
+    {"reply_to_message_id": "not-a-uuid"}, {"content_json": {}},
+])
+def test_bad_messages_and_caller_supplied_identity_are_rejected(client, changes):
+    response = client.post(MESSAGES, json={**BODY, **changes})
+    assert response.status_code == 400 and response.json == {"error": "Bad Request"}
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+def test_message_requires_bounded_json_with_a_key(client):
+    assert client.post(MESSAGES, data="private").status_code == 415
+    assert client.post(MESSAGES, data="{", content_type="application/json").status_code == 400
+    assert client.post(MESSAGES, json={"text": "private"}).status_code == 400
+    client.application.config["CONVERSATION_MAX_REQUEST_BYTES"] = 100
+    assert client.post(MESSAGES, json={**BODY, "text": "x" * 101}).status_code == 413
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("path", [CHATS, CLOSE])
+def test_create_and_close_reject_owner_fields_and_cross_site_requests(client, path):
+    assert client.post(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.post(path, json={"customer_id": str(uuid4())}).status_code == 400
+    assert client.post(path + "?guest_session_id=1").status_code == 400
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("path", [
+    CHATS + "?limit=0", CHATS + "?limit=101", CHATS + "?offset=-1", CHATS + "?limit=1&limit=2",
+    CHATS + "?customer_id=1", MESSAGES + "?after_sequence=1.0", MESSAGES + "?after_sequence=2147483648",
+    MESSAGES + "?offset=2", MESSAGES + "?limit=abc",
+])
+def test_invalid_pagination_is_rejected(client, path):
+    assert client.get(path).status_code == 400
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("missing, headers", [
+    ("conversation_service", {}), ("authentication_service", AUTH), ("guest_session_service", {}),
+])
+def test_unconfigured_service_fails_closed(client, missing, headers):
+    del client.application.extensions[missing]
+    assert client.get(CHATS, headers=headers).status_code == 503
+
+
+def test_database_failure_does_not_expose_private_details(client, caplog):
+    chats = client.application.extensions["conversation_service"]
+    chats.list_conversations.side_effect = SQLAlchemyError("private database details")
+    response = client.get(CHATS)
+    assert response.status_code == 503 and "Set-Cookie" not in response.headers
+    assert "private database details" not in response.text + caplog.text

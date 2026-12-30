@@ -8,6 +8,7 @@ from flask import Flask
 
 from src.clients.supabase_auth_client import SupabaseAuthClient
 from src.config import Config, GuestSessionConfig, SupabaseAuthConfig
+from src.resources.conversation import blp as ConversationBlueprint
 from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
 
@@ -36,6 +37,7 @@ def create_app() -> Flask:
                 database.session, auth_client.verify_token,
             )
 
+    app.register_blueprint(ConversationBlueprint)
     app.register_blueprint(GuestSessionBlueprint)
     app.register_blueprint(HealthBlueprint)
 

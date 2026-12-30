@@ -98,17 +98,33 @@ python -m pytest -q tests
 
 ## Conversations
 
-With a database configured, Flask registers [ConversationService](../../packages/backend_core/services/conversation_service.py) in `app.extensions["conversation_service"]`. Pass exactly one verified owner per call. Use `customer_id` from `require_customer()` or `guest_session_id` from `require_guest()`. Never take an owner ID from the request body.
+The [conversation routes](src/resources/conversation.py) pass one verified owner to [ConversationService](../../packages/backend_core/services/conversation_service.py). Guests first call `POST /guest-session` and send the resulting cookie. Successful guest requests refresh the cookie to the database expiry. Customers send `Authorization: Bearer <access_token>` after completing sign-in. An explicit Authorization header always takes precedence, even if verification fails.
 
-| Operation | Behaviour |
+| Request | Success | Result |
+| --- | --- | --- |
+| `POST /conversations` | 201 | Open a conversation and return its summary. |
+| `GET /conversations?limit=50&offset=0` | 200 | Return a `conversations` array of the caller's open and closed summaries, newest first. |
+| `POST /conversations/{id}/messages` | 200 | Save the message or return the original on an exact retry. Joy is not invoked yet. |
+| `GET /conversations/{id}/messages?after_sequence=0&limit=50` | 200 | Return `conversation` and `messages` in ascending sequence order. Only customer and assistant messages are visible. |
+| `POST /conversations/{id}/close` | 200 | Return the closed summary. Repeating closure is safe. History remains readable. |
+
+Use the summary's `id` (UUID) in the path. A [summary](../../packages/backend_core/schemas/conversation.py) also includes `status` and `created_at`. Creating and closing accept an empty body or `{}`. The query values shown are defaults. Use a `limit` from 1 to 100 and a non-negative `offset` or `after_sequence`. For the next history page, send the last returned `sequence_no` as `after_sequence`.
+
+Send messages as `application/json`. Both strings must contain non-whitespace characters. Generate a unique `client_message_key` of up to 150 characters per message within the conversation and reuse it for retries. The optional `reply_to_message_id` can be null or the UUID of a visible message in that conversation.
+
+```json
+{"text":"Can I get a quote for two bathrooms?","client_message_key":"request-1"}
+```
+
+The API chooses the owner and message role. Unknown fields and repeated query parameters are rejected. Conversation responses use `Cache-Control: no-store`. Errors on matched routes use a short JSON response such as `{"error":"Not Found"}`.
+
+| Status | Meaning |
 | --- | --- |
-| `create_conversation()` | Opens a conversation for the verified owner. |
-| `list_conversations()` | Lists that owner's conversations, newest first, with `limit` and `offset`. |
-| `submit_message()` | Saves guest or customer text with a required `client_message_key` and optional `reply_to_message_id`. An exact retry returns the original message. |
-| `get_history()` | Returns the conversation and visible messages in sequence order. Use `after_sequence` and `limit` to read subsequent pages. |
-| `close_conversation()` | Keeps the history readable and prevents new messages. Repeating closure is safe. |
-
-Each operation uses its own transaction and returns [conversation results](../../packages/backend_core/schemas/conversation.py). Message submission stores the text without invoking Joy.
+| 400 / 413 / 415 | Invalid request, body over 64 KiB, or unsupported media type. |
+| 401 / 403 | Missing or invalid credentials, or access denied for a non-customer identity or cross-site browser request. |
+| 404 | The conversation is missing or belongs to someone else. |
+| 409 | The conversation is closed to new messages, a key was reused with different content, or a reply target is unavailable. |
+| 503 | A required service is unavailable. |
 
 ## Verify the API
 

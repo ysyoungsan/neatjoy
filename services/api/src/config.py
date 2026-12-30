@@ -7,6 +7,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, Secr
 class Config:
     API_TITLE = "API Service"
     API_VERSION = "v1"
+    CONVERSATION_MAX_REQUEST_BYTES = 64 * 1024
 
 
 class GuestSessionConfig(BaseModel):

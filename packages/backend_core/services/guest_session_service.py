@@ -36,12 +36,17 @@ class GuestSessionService:
             return GuestSessionAccess(guest.id, guest.expires_at, guest_token)
 
     def require_guest(self, guest_token: str | None) -> UUID:
-        """Renew valid guest access without creating a replacement on failure."""
+        return self.require_guest_access(guest_token).guest_session_id
+
+    def require_guest_access(self, guest_token: str | None) -> GuestSessionAccess:
+        """Renew the existing session and return its database expiry for the cookie."""
+        if not guest_token:
+            raise PermissionError("Active guest session required")
         with self._session_factory() as session, session.begin():
             guest = GuestSessionRepository(session).touch_active(guest_token, self._idle_timeout_seconds)
             if guest is None:
                 raise PermissionError("Active guest session required")
-            return guest.id
+            return GuestSessionAccess(guest.id, guest.expires_at, guest_token)
 
     def revoke_session(self, guest_token: str | None) -> None:
         with self._session_factory() as session, session.begin():
