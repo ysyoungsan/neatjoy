@@ -76,10 +76,6 @@ When the database and Auth are configured, Flask registers [AuthenticationServic
 
 Use the returned ID in backend operations. Each operation still checks access to the requested record.
 
-For sign-in from Joy, pass the opaque guest token when available. The service matches its SHA-256 digest to an unexpired, unrevoked guest session. It transfers all open and closed conversations from that session to the verified customer, preserving each status and message. Customer creation, transfer and guest session revocation commit together.
-
-An absent, unknown, expired or revoked guest token allows normal customer sign-in without transferring any history. A retry cannot transfer the same conversations again.
-
 | Environment variable | Host-run API |
 | --- | --- |
 | `SUPABASE_URL` | Use `http://127.0.0.1:55321` for local development. |
@@ -95,6 +91,36 @@ To run the API tests from `services/api`, activate the API environment and set `
 python -m pip install pytest
 python -m pytest -q tests
 ```
+
+## Complete customer sign-in
+
+After Supabase verifies the customer's email OTP, call [`POST /auth/customer/sign-in/complete`](src/resources/authentication.py) with `Authorization: Bearer <access_token>`. Send the existing guest cookie if available. The email and identity come from Supabase.
+
+A new customer needs a name. Send `Content-Type: application/json` and a body of up to 4 KiB.
+
+```json
+{"name":"Alex"}
+```
+
+Returning customers can omit the body, send `{}` or set `name` to null. A supplied name must be a non-blank string. Existing profiles stay unchanged. The endpoint rejects extra fields and query parameters.
+
+On success, Flask returns `200` with the NeatJoy customer ID.
+
+```json
+{"customer_id":"dcb77bf4-99ec-470b-a85a-5b2c1ba7ec47"}
+```
+
+Customer creation, transfer of all open and closed conversations from the active guest session, and guest revocation commit together. Messages and conversation status are preserved. Flask clears the guest cookie after success. A missing, unknown, expired or revoked cookie allows sign-in without transferring history. Retrying is safe. Continue sending the Supabase access token for customer requests.
+
+On failure, Flask leaves the guest cookie intact. All responses use `Cache-Control: no-store`.
+
+| Status | Meaning |
+| --- | --- |
+| 400 | For `{"error":"Name required"}`, ask for a name and retry. Other invalid requests return `{"error":"Bad Request"}`. |
+| 401 / 403 | Missing or invalid bearer token, missing customer email OTP verification, or cross-site browser request. |
+| 409 | The verified email is linked to a different customer identity. |
+| 413 / 415 | Request too large or unsupported media type. |
+| 503 | Authentication or database service unavailable. |
 
 ## Conversations
 

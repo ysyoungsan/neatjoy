@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models import BusinessOwner, Customer
 from backend_core.repositories.business_owner import BusinessOwnerRepository
-from backend_core.repositories.customer import CustomerEmailConflict, CustomerRepository
+from backend_core.repositories.customer import CustomerEmailConflict, CustomerNameRequired, CustomerRepository
 from backend_core.schemas.authentication import VerifiedIdentity
 
 
@@ -42,7 +42,7 @@ def test_first_sign_in_creates_one_customer_and_replays_preserve_profile(db_sess
 def test_new_customer_requires_name(db_session, identity, name):
     with db_session.begin():
         customers = CustomerRepository(db_session)
-        with pytest.raises(ValueError, match="name is required"):
+        with pytest.raises(CustomerNameRequired):
             customers.get_or_create(identity, name=name)
         assert customers.get_by_auth_user_id(identity.auth_user_id) is None
 

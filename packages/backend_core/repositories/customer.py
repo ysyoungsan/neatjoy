@@ -12,6 +12,10 @@ class CustomerEmailConflict(ValueError):
     """The verified email is already linked to another customer."""
 
 
+class CustomerNameRequired(ValueError):
+    """The verified identity has no profile and needs a name to create one."""
+
+
 class CustomerRepository:
     def __init__(self, session: Session):
         self._session = session
@@ -44,5 +48,5 @@ class CustomerRepository:
         if customer is not None:
             return customer
         if not name:
-            raise ValueError("A name is required for a new customer")
+            raise CustomerNameRequired("A name is required for a new customer")
         raise CustomerEmailConflict("Email is already linked to another customer")

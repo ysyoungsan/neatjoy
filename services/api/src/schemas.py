@@ -11,6 +11,18 @@ class HealthSchema(BaseModel):
     service: str
 
 
+class CustomerSignInRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
+
+    name: str | None = Field(default=None, min_length=1, pattern=r"^[^\x00]+$")
+
+
+class CustomerSignInResult(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    customer_id: UUID
+
+
 class MessageSubmission(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 

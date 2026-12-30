@@ -1,7 +1,6 @@
 from http import HTTPStatus
 from uuid import UUID
 
-from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
 from flask import Blueprint, Response, abort, current_app, g, request
@@ -10,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 
 from src.clients.supabase_auth_client import InvalidAccessToken, SupabaseAuthUnavailable
+from src.resources.authentication import AuthenticationResource
 from src.resources.guest_session import GuestSessionCookie
 from src.schemas import ConversationQuery, HistoryQuery, MessageSubmission, PageQuery
 
@@ -45,14 +45,10 @@ class ConversationResource:
 
     @staticmethod
     def _require_customer() -> UUID:
-        parts = request.headers["Authorization"].split()
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            abort(HTTPStatus.UNAUTHORIZED)
-        auth: AuthenticationService | None = current_app.extensions.get("authentication_service")
-        if auth is None:
-            abort(HTTPStatus.SERVICE_UNAVAILABLE)
+        token = AuthenticationResource.bearer_token()
+        auth = AuthenticationResource.service()
         try:
-            return auth.require_customer(parts[1])
+            return auth.require_customer(token)
         except InvalidAccessToken:
             abort(HTTPStatus.UNAUTHORIZED)
         except PermissionError:

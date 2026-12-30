@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import BusinessOwner, Conversation, GuestSession, Message
-from backend_core.repositories.customer import CustomerEmailConflict, CustomerRepository
+from backend_core.repositories.customer import CustomerEmailConflict, CustomerNameRequired, CustomerRepository
 from backend_core.repositories.guest_session import GuestSessionRepository
 from backend_core.schemas.authentication import VerifiedIdentity
 from backend_core.services.authentication_service import AuthenticationService
@@ -46,7 +46,7 @@ def test_customer_sign_in_and_protected_access(sessions, customer_identity):
 
     with pytest.raises(PermissionError):
         service.require_customer("unregistered")
-    with pytest.raises(ValueError, match="name is required"):
+    with pytest.raises(CustomerNameRequired):
         service.complete_customer_sign_in("first")
 
     customer_id = service.complete_customer_sign_in("first", name="Alex")
