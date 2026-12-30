@@ -7,12 +7,16 @@ import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend_core.repositories.message import MessageConflict
-from backend_core.schemas.conversation import ConversationHistory, ConversationSummary, MessageResult
+from backend_core.schemas.conversation import (
+    ConversationHistory, ConversationSummary, ConversationTurn, JoyReply, MessageResult, PendingTurn,
+)
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
+from src.agents.joy import JoyAgent
 from src.app import create_app
 from src.clients.supabase_auth_client import InvalidAccessToken, SupabaseAuthUnavailable
+from src.services.joy_service import JoyService, JoyUnavailable
 
 
 CHATS = "/conversations"
@@ -26,7 +30,9 @@ COOKIE = "__Host-neatjoy_guest"
 
 @pytest.fixture
 def client(monkeypatch):
-    for key in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_ISSUER"):
+    for key in (
+        "DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_ISSUER", "OPENAI_API_KEY", "JOY_MODEL",
+    ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GUEST_SESSION_COOKIE_SECURE", "true")
     app = create_app()
@@ -41,6 +47,7 @@ def client(monkeypatch):
     client.set_cookie(COOKIE, guest.token)
     app.extensions.update(
         conversation_service=Mock(spec=ConversationService),
+        joy_service=Mock(spec=JoyService),
         authentication_service=auth,
         guest_session_service=guests,
     )
@@ -48,31 +55,38 @@ def client(monkeypatch):
 
 
 @pytest.fixture
-def message():
-    return MessageResult(
+def turn():
+    question = MessageResult(
         id=uuid4(), conversation_id=CHAT_ID, sequence_no=4, role="customer",
         content_json={"blocks": [{"type": "text", "text": BODY["text"]}]},
         client_message_key=BODY["client_message_key"], reply_to_message_id=uuid4(), created_at=datetime.now(UTC),
     )
+    answer = MessageResult(
+        id=uuid4(), conversation_id=CHAT_ID, sequence_no=5, role="assistant",
+        content_json={"blocks": [{"type": "text", "text": "How many bathrooms?"}], "action": "none"},
+        client_message_key=None, reply_to_message_id=question.id, created_at=datetime.now(UTC),
+    )
+    return ConversationTurn(customer_message=question, assistant_message=answer)
 
 
 @pytest.mark.parametrize("signed_in", [False, True])
-def test_conversation_lifecycle_uses_one_verified_owner_per_request(client, signed_in, message):
+def test_conversation_lifecycle_uses_one_verified_owner_per_request(client, signed_in, turn):
     services = client.application.extensions
     auth = services["authentication_service"]
     guests = services["guest_session_service"]
     guest = guests.require_guest_access.return_value
     chats = services["conversation_service"]
+    joy = services["joy_service"]
     customer_id = auth.require_customer.return_value
     owner = {"customer_id": customer_id} if signed_in else {"guest_session_id": guest.guest_session_id}
     headers = AUTH if signed_in else {}
-    chat = ConversationSummary(id=CHAT_ID, status="open", created_at=message.created_at)
-    reply_id = message.reply_to_message_id
-    history = ConversationHistory(conversation=chat, messages=[message])
+    chat = ConversationSummary(id=CHAT_ID, status="open", created_at=turn.customer_message.created_at)
+    reply_id = turn.customer_message.reply_to_message_id
+    history = ConversationHistory(conversation=chat, messages=[turn.customer_message, turn.assistant_message])
     closed = chat.model_copy(update={"status": "closed"})
     chats.create_conversation.return_value = chat
     chats.list_conversations.return_value = [chat]
-    chats.submit_message.return_value = message
+    joy.submit_message.return_value = turn
     chats.get_history.return_value = history
     chats.close_conversation.return_value = closed
 
@@ -83,13 +97,14 @@ def test_conversation_lifecycle_uses_one_verified_owner_per_request(client, sign
     ended = client.post(CLOSE, json={}, headers=headers)
     assert created.json == chat.model_dump(mode="json")
     assert listing.json == {"conversations": [created.json]}
-    assert submitted.json == message.model_dump(mode="json")
+    assert submitted.json == turn.model_dump(mode="json")
+    assert submitted.json["assistant_message"]["reply_to_message_id"] == submitted.json["customer_message"]["id"]
+    joy.submit_message.assert_called_once_with(CHAT_ID, **BODY, reply_to_message_id=reply_id, **owner)
     assert page.json == history.model_dump(mode="json")
     assert ended.json == closed.model_dump(mode="json")
     assert chats.mock_calls == [
         call.create_conversation(**owner),
         call.list_conversations(limit=5, offset=2, **owner),
-        call.submit_message(CHAT_ID, **BODY, reply_to_message_id=reply_id, **owner),
         call.get_history(CHAT_ID, after_sequence=3, limit=4, **owner),
         call.close_conversation(CHAT_ID, **owner),
     ]
@@ -121,16 +136,18 @@ def test_malformed_authorization_never_falls_back_to_guest(client, header):
 @pytest.mark.parametrize("error, status", [
     (InvalidAccessToken, 401), (PermissionError, 403), (SupabaseAuthUnavailable, 503),
 ])
-def test_rejected_customer_never_falls_back_or_creates_a_profile(client, error, status, caplog):
+@pytest.mark.parametrize("path", [CHATS, MESSAGES])
+def test_rejected_customer_never_falls_back_or_creates_a_profile(client, error, status, path, caplog):
     services = client.application.extensions
     auth = services["authentication_service"]
     auth.require_customer.side_effect = error("private authentication details")
-    response = client.post(CHATS, headers=AUTH)
+    response = client.post(path, headers=AUTH, json=BODY if path == MESSAGES else None)
     assert response.status_code == status and "Set-Cookie" not in response.headers
     assert "private authentication details" not in caplog.text + response.text
     assert auth.mock_calls == [call.require_customer("customer-token")]
     assert not services["guest_session_service"].mock_calls
     assert not services["conversation_service"].mock_calls
+    services["joy_service"].submit_message.assert_not_called()
 
 
 @pytest.mark.parametrize("missing", [True, False])
@@ -151,7 +168,8 @@ def test_missing_or_expired_guest_cannot_start_a_replacement_session(client, mis
 @pytest.mark.parametrize("path, method", [(MESSAGES, "GET"), (MESSAGES, "POST"), (CLOSE, "POST")])
 def test_missing_and_foreign_conversations_are_indistinguishable(client, path, method):
     chats = client.application.extensions["conversation_service"]
-    for operation in (chats.get_history, chats.submit_message, chats.close_conversation):
+    joy = client.application.extensions["joy_service"]
+    for operation in (chats.get_history, joy.submit_message, chats.close_conversation):
         operation.side_effect = PermissionError
     response = client.open(path, method=method, json=BODY if method == "POST" and path == MESSAGES else None)
     assert response.status_code == 404 and response.json == {"code": "not_found", "error": "Not Found"}
@@ -159,27 +177,85 @@ def test_missing_and_foreign_conversations_are_indistinguishable(client, path, m
     assert "Set-Cookie" not in response.headers
 
 
-def test_replay_returns_the_saved_message_and_key_conflicts_are_safe(client, message):
-    chats = client.application.extensions["conversation_service"]
-    chats.submit_message.return_value = message.model_copy(update={"reply_to_message_id": None})
-    first = client.post(MESSAGES, json=BODY)
+def test_guest_can_retry_generation_and_replay_the_saved_pair(client, turn, caplog):
+    services = client.application.extensions
+    chats = services["conversation_service"]
+    agent = Mock(spec=JoyAgent, history_limit=10)
+    services["joy_service"] = JoyService(chats, agent)
+    turn.customer_message.reply_to_message_id = None
+    reply = JoyReply(text="Please verify your email.", action="request_sign_in")
+    turn.assistant_message.content_json = {"blocks": [{"type": "text", "text": reply.text}], "action": reply.action}
+    pending = PendingTurn(history=[turn.customer_message])
+    chats.start_turn.side_effect = [pending, pending, turn]
+    chats.save_assistant_reply.return_value = turn
+    agent.reply.side_effect = [TimeoutError("private provider details"), reply]
+
+    failed = client.post(MESSAGES, json=BODY)
+    assert failed.status_code == 503
+    assert failed.json == {"code": "service_unavailable", "error": "Service Unavailable"}
+    assert "private provider details" not in caplog.text + failed.text
+    assert "Set-Cookie" not in failed.headers
+    chats.save_assistant_reply.assert_not_called()
+
+    retry = client.post(MESSAGES, json=BODY)
     replay = client.post(MESSAGES, json=BODY)
-    assert first.status_code == replay.status_code == 200 and first.json == replay.json
-    chats.submit_message.side_effect = MessageConflict("private details")
+    assert retry.status_code == replay.status_code == 200
+    assert retry.json == replay.json == turn.model_dump(mode="json")
+    assert retry.json["assistant_message"]["content_json"]["action"] == "request_sign_in"
+    assert agent.reply.await_args_list == [call(pending, is_guest=True)] * 2
+    chats.save_assistant_reply.assert_called_once()
+
+
+def test_message_conflict_is_safe(client, caplog):
+    joy = client.application.extensions["joy_service"]
+    joy.submit_message.side_effect = MessageConflict("private details")
     conflict = client.post(MESSAGES, json={**BODY, "text": "Different message"})
     assert conflict.status_code == 409 and conflict.json == {"code": "conflict", "error": "Conflict"}
+    assert "private details" not in conflict.text + caplog.text
+
+
+def test_missing_joy_blocks_submission_but_keeps_history_available(client, turn):
+    services = client.application.extensions
+    del services["joy_service"]
+    chats = services["conversation_service"]
+    unavailable = client.post(MESSAGES, json=BODY)
+    assert unavailable.status_code == 503 and unavailable.json["code"] == "service_unavailable"
+    assert not chats.mock_calls
+    chats.get_history.return_value = ConversationHistory(
+        conversation=ConversationSummary(id=CHAT_ID, status="open", created_at=turn.customer_message.created_at),
+        messages=[turn.customer_message, turn.assistant_message],
+    )
+    assert client.get(MESSAGES).json == chats.get_history.return_value.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("failure", [JoyUnavailable, SQLAlchemyError])
+def test_message_failure_does_not_leak_details_or_return_a_partial_turn(client, caplog, failure):
+    client.application.extensions["joy_service"].submit_message.side_effect = failure("private details")
+    response = client.post(MESSAGES, json=BODY, headers=AUTH)
+    assert response.status_code == 503
+    assert response.json == {"code": "service_unavailable", "error": "Service Unavailable"}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "private details" not in response.text + caplog.text
+
+
+def test_incomplete_turn_is_never_a_successful_response(client, turn, caplog):
+    client.application.extensions["joy_service"].submit_message.return_value = turn.customer_message
+    response = client.post(MESSAGES, json=BODY)
+    assert response.status_code == 500 and response.json["code"] == "internal_server_error"
+    assert BODY["text"] not in response.text + caplog.text
 
 
 @pytest.mark.parametrize("changes", [
     {"text": None}, {"text": "  "}, {"text": 1}, {"text": "bad\x00text"},
     {"client_message_key": ""}, {"client_message_key": "x" * 151}, {"client_message_key": None},
     {"role": "assistant"}, {"customer_id": str(uuid4())}, {"guest_session_id": str(uuid4())},
-    {"reply_to_message_id": "not-a-uuid"}, {"content_json": {}},
+    {"reply_to_message_id": "not-a-uuid"}, {"content_json": {}}, {"action": "request_sign_in"}, {"is_guest": True},
 ])
 def test_bad_messages_and_caller_supplied_identity_are_rejected(client, changes):
     response = client.post(MESSAGES, json={**BODY, **changes})
     assert response.status_code == 400 and response.json == {"code": "bad_request", "error": "Bad Request"}
     assert not client.application.extensions["conversation_service"].mock_calls
+    client.application.extensions["joy_service"].submit_message.assert_not_called()
 
 
 def test_message_requires_bounded_json_with_a_key(client):
@@ -191,11 +267,12 @@ def test_message_requires_bounded_json_with_a_key(client):
     oversized = client.post(MESSAGES, json={**BODY, "text": "x" * 101})
     assert oversized.status_code == 413 and oversized.json["code"] == "payload_too_large"
     assert not client.application.extensions["conversation_service"].mock_calls
+    client.application.extensions["joy_service"].submit_message.assert_not_called()
 
 
 def test_unexpected_message_error_is_not_a_conflict(client, caplog):
-    chats = client.application.extensions["conversation_service"]
-    chats.submit_message.side_effect = ValueError("private message details")
+    joy = client.application.extensions["joy_service"]
+    joy.submit_message.side_effect = ValueError("private message details")
     response = client.post(MESSAGES, json=BODY)
     assert response.status_code == 500
     assert response.json == {"code": "internal_server_error", "error": "Internal Server Error"}
@@ -211,12 +288,13 @@ def test_invalid_service_output_is_not_a_client_error(client, caplog):
     assert "private invalid result" not in response.text + caplog.text
 
 
-@pytest.mark.parametrize("path", [CHATS, CLOSE])
-def test_create_and_close_reject_owner_fields_and_cross_site_requests(client, path):
+@pytest.mark.parametrize("path", [CHATS, MESSAGES, CLOSE])
+def test_writes_reject_owner_fields_and_cross_site_requests(client, path):
     assert client.post(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     assert client.post(path, json={"customer_id": str(uuid4())}).status_code == 400
     assert client.post(path + "?guest_session_id=1").status_code == 400
     assert not client.application.extensions["conversation_service"].mock_calls
+    client.application.extensions["joy_service"].submit_message.assert_not_called()
 
 
 @pytest.mark.parametrize("path", [

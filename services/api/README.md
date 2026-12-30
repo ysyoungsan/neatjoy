@@ -52,9 +52,7 @@ Leave both values blank to run without Joy. Providing only one fails startup. Us
 
 Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply(turn, is_guest=...)` method takes a saved pending turn and the caller’s verified guest status. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py). Only guests can receive the `request_sign_in` action.
 
-With Joy and the database configured, Flask also registers [JoyService](src/services/joy_service.py) as `app.extensions["joy_service"]`. Its `submit_message()` method commits the customer message, runs Joy outside the transaction and returns the saved message pair. The HTTP endpoint still only saves customer messages.
-
-If generation fails, `JoyUnavailable` leaves the message pending. Retry with the same conversation, `client_message_key`, text and reply target. Completed turns replay without calling Joy. Concurrent retries can both invoke Joy, but the first committed reply wins.
+With Joy and the database configured, Flask registers [JoyService](src/services/joy_service.py) as `app.extensions["joy_service"]`. The [message endpoint](src/resources/conversation.py) uses it to commit the customer message, run Joy outside the transaction and save the reply. Without Joy, message submission returns `503` before saving anything. Creating, listing, reading and closing conversations remain available.
 
 | Optional setting | Default | Meaning |
 | --- | ---: | --- |
@@ -194,7 +192,7 @@ On failure, Flask leaves the guest cookie intact.
 | --- | --- | --- |
 | `POST /conversations` | 201 | Open a conversation and return its summary. |
 | `GET /conversations?limit=50&offset=0` | 200 | Return a `conversations` array of the caller's open and closed summaries, newest first. |
-| `POST /conversations/{id}/messages` | 200 | Save the message or return the original on an exact retry. Joy is not invoked yet. |
+| `POST /conversations/{id}/messages` | 200 | Return both the saved customer message and Joy’s reply. |
 | `GET /conversations/{id}/messages?after_sequence=0&limit=50` | 200 | Return `conversation` and `messages` in ascending sequence order. Only customer and assistant messages are visible. |
 | `POST /conversations/{id}/close` | 200 | Return the closed summary. Repeating closure is safe. History remains readable. |
 
@@ -208,13 +206,17 @@ Send messages as `application/json`. Both strings must contain non-whitespace ch
 
 The API chooses the owner and message role. Unknown fields and repeated query parameters are rejected.
 
+On success, the response is a [ConversationTurn](../../packages/backend_core/schemas/conversation.py) with two message objects, `customer_message` and `assistant_message`. Each has the same format as a history entry. The assistant’s `reply_to_message_id` matches the customer message’s `id`. Display the text in `assistant_message.content_json.blocks`. The `assistant_message.content_json.action` value is `none` or `request_sign_in`. The latter invites a guest to sign in and grants no permissions.
+
+After a timeout or `503`, retry the same conversation, key, text and reply target. If generation failed, the saved customer message remains in history and the retry resumes it. A completed turn returns the saved pair without calling Joy again, even after closure. Simultaneous retries can both invoke Joy, but only the first committed reply is saved.
+
 | Status | Meaning |
 | --- | --- |
 | 400 / 413 / 415 | Invalid request, body over 64 KiB, or unsupported media type. |
 | 401 / 403 | Missing or invalid credentials, or access denied for a non-customer identity or cross-site browser request. |
 | 404 | The conversation is missing or belongs to someone else. |
-| 409 | The conversation is closed to new messages, a key was reused with different content, or a reply target is unavailable. |
-| 503 | A required service is unavailable. |
+| 409 | The conversation is closed, an earlier message still needs a reply, the key conflicts with an earlier submission, or the reply target is unavailable. |
+| 503 | A required service is unavailable or Joy could not produce a valid reply. |
 
 ## Booking decisions
 

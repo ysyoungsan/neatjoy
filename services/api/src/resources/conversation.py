@@ -2,6 +2,7 @@ from http import HTTPStatus
 from uuid import UUID
 
 from backend_core.repositories.message import MessageConflict
+from backend_core.schemas.conversation import ConversationTurn
 from backend_core.services.conversation_service import ConversationService
 from flask import Blueprint, Response, abort, current_app, g, request
 from pydantic import ValidationError
@@ -72,11 +73,21 @@ class ConversationResource:
             submission = MessageSubmission.model_validate_json(request.get_data())
         except ValidationError:
             abort(HTTPStatus.BAD_REQUEST)
+
+        joy = current_app.extensions.get("joy_service")
+        if joy is None:
+            abort(HTTPStatus.SERVICE_UNAVAILABLE)
+
+        # Keep the SDK out of Flask startup when Joy is disabled.
+        from src.services.joy_service import JoyUnavailable
+
         try:
-            message = g.conversations.submit_message(conversation_id, **owner, **submission.model_dump())
+            turn = joy.submit_message(conversation_id, **owner, **submission.model_dump())
         except MessageConflict:
             abort(HTTPStatus.CONFLICT)
-        return ApiResponse.json(message)
+        except JoyUnavailable:
+            abort(HTTPStatus.SERVICE_UNAVAILABLE)
+        return ApiResponse.json(ConversationTurn.model_validate(turn))
 
     @staticmethod
     @blp.get("/<uuid:conversation_id>/messages")
