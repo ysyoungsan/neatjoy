@@ -7,6 +7,7 @@ from .conversation import Conversation
 from .customer import Customer
 from .customer_property import CustomerProperty
 from .feedback import Feedback
+from .guest_session import GuestSession
 from .input_request import InputRequest
 from .job import Job
 from .job_attempt import JobAttempt
@@ -20,7 +21,6 @@ from .property import Property
 from .quote import Quote
 from .recurring_service import RecurringService
 from .recurring_service_revision import RecurringServiceRevision
-from .session import Session
 from .state import State
 from .step_run import StepRun
 from .ticket import Ticket
@@ -37,6 +37,7 @@ __all__ = [
     "Customer",
     "CustomerProperty",
     "Feedback",
+    "GuestSession",
     "InputRequest",
     "Job",
     "JobAttempt",
@@ -50,7 +51,6 @@ __all__ = [
     "Quote",
     "RecurringService",
     "RecurringServiceRevision",
-    "Session",
     "State",
     "StepRun",
     "Ticket",

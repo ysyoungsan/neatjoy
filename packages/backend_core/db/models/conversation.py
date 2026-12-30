@@ -63,7 +63,7 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
     )
 
     guest_session_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("neatjoy.sessions.id", ondelete="RESTRICT"),
+        ForeignKey("neatjoy.guest_sessions.id", ondelete="RESTRICT"),
         index=True,
     )
 

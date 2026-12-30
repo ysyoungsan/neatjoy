@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import JSON, func, select, text, update
+from sqlalchemy import JSON, func, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from backend_core.db import models
@@ -52,6 +52,7 @@ ERROR_DETAILS = {
 RETIRED_MODELS = {
     "RecoveryAction": "neatjoy.recovery_actions",
     "GuestTicketAccess": "neatjoy.guest_ticket_access",
+    "Session": "neatjoy.sessions",
 }
 
 
@@ -66,6 +67,22 @@ def test_retired_models_absent_from_registry(model, table):
 def test_retired_tables_absent_from_postgresql(db_session, table):
     with db_session.begin():
         assert db_session.scalar(text("SELECT to_regclass(:table)"), {"table": table}) is None
+
+
+def test_guest_session_and_conversation_ownership_postgresql(db_session):
+    with db_session.begin():
+        schema = inspect(db_session.connection())
+        columns = schema.get_columns("guest_sessions", schema="neatjoy")
+        names = {column["name"] for column in columns}
+        assert names == set(models.GuestSession.__table__.columns.keys())
+        assert names.isdisjoint({"session_type", "customer_id"})
+
+        foreign_keys = schema.get_foreign_keys("conversations", schema="neatjoy")
+        guest_key = next(key for key in foreign_keys if key["constrained_columns"] == ["guest_session_id"])
+        assert guest_key["referred_schema"] == "neatjoy"
+        assert guest_key["referred_table"] == "guest_sessions"
+        assert guest_key["referred_columns"] == ["id"]
+        assert guest_key["options"]["ondelete"] == "RESTRICT"
 
 
 # Check the actual installed constraints, not the ORM metadata alone.
