@@ -7,7 +7,9 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from backend_core.database import Database
 from backend_core.schemas.authentication import VerifiedIdentity
+from backend_core.services.authentication_service import AuthenticationService
 from src.app import create_app
 from src.clients.supabase_auth_client import (
     InvalidAccessToken,
@@ -149,10 +151,12 @@ def test_provider_failures_are_distinct_and_safe(client, provider, response):
 
 
 def test_flask_factory_registers_auth_only_when_configured(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     for key in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_ISSUER", "SUPABASE_AUTH_TIMEOUT_SECONDS"):
         monkeypatch.delenv(key, raising=False)
     app = create_app()
     assert "supabase_auth_client" not in app.extensions
+    assert "authentication_service" not in app.extensions
     assert app.test_client().get("/health").status_code == 200
 
     monkeypatch.setenv("SUPABASE_URL", "https://project.example.test/")
@@ -160,10 +164,28 @@ def test_flask_factory_registers_auth_only_when_configured(monkeypatch):
         create_app()
     monkeypatch.setenv("SUPABASE_ANON_KEY", "test-key")
     assert str(SupabaseAuthConfig.from_env().issuer) == "https://project.example.test/auth/v1"
-    configured = create_app().extensions["supabase_auth_client"]
+    app = create_app()
+    assert "authentication_service" not in app.extensions
+    configured = app.extensions["supabase_auth_client"]
     assert isinstance(configured, SupabaseAuthClient)
     configured.close()
 
     monkeypatch.setenv("SUPABASE_AUTH_TIMEOUT_SECONDS", "0")
     with pytest.raises(ValueError):
         create_app()
+
+
+@pytest.mark.parametrize("status, error", [(401, InvalidAccessToken), (503, SupabaseAuthUnavailable)])
+def test_authentication_service_verifies_before_opening_a_session(monkeypatch, client, provider, status, error):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://localhost/postgres")
+    monkeypatch.setattr("src.app.SupabaseAuthClient", Mock(return_value=client))
+    sessions = Mock()
+    monkeypatch.setattr(Database, "session", sessions)
+    provider.return_value = httpx.Response(status)
+    app = create_app()
+    service = app.extensions["authentication_service"]
+    assert isinstance(service, AuthenticationService)
+    with pytest.raises(error):
+        service.complete_customer_sign_in(token(), name="Alex")
+    provider.assert_called_once()
+    sessions.assert_not_called()

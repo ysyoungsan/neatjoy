@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import BusinessOwner, Customer
@@ -84,29 +84,22 @@ def test_concurrent_first_sign_ins_return_the_same_customer(fresh_postgres_engin
         assert first == second == session.scalars(select(Customer.id)).one()
 
 
-def test_owner_lookup_rechecks_active_status(fresh_postgres_engine):
-    # Only the disposable cluster shares its temporary password across test roles.
-    migrator = create_engine(fresh_postgres_engine.url.set(username="neatjoy_migrator"))
+def test_owner_lookup_rechecks_active_status(fresh_postgres_engine, owner_admin):
     auth_user_id = uuid4()
-    try:
-        with Session(migrator) as admin, Session(fresh_postgres_engine) as session:
-            with admin.begin():
-                owner = BusinessOwner(auth_user_id=auth_user_id, is_active=True)
-                admin.add(owner)
-                admin.flush()
-                owner_id = owner.id
+    owner_id = uuid4()
+    with owner_admin.begin():
+        owner = BusinessOwner(id=owner_id, auth_user_id=auth_user_id, is_active=True)
+        owner_admin.add(owner)
 
-            owners = BusinessOwnerRepository(session)
-            with session.begin():
-                assert owners.get_active_by_auth_user_id(uuid4()) is None
-                active = owners.get_active_by_auth_user_id(auth_user_id)
-                assert active.id == owner_id
-                assert CustomerRepository(session).get_by_auth_user_id(auth_user_id) is None
+    with Session(fresh_postgres_engine) as session, session.begin():
+        owners = BusinessOwnerRepository(session)
+        assert owners.get_active_by_auth_user_id(uuid4()) is None
+        active = owners.get_active_by_auth_user_id(auth_user_id)
+        assert active.id == owner_id
+        assert CustomerRepository(session).get_by_auth_user_id(auth_user_id) is None
 
-                with admin.begin():
-                    owner.is_active = False
-                    # The repository must also filter inactive owners when RLS is bypassed.
-                    assert BusinessOwnerRepository(admin).get_active_by_auth_user_id(auth_user_id) is None
-                assert owners.get_active_by_auth_user_id(auth_user_id) is None
-    finally:
-        migrator.dispose()
+        with owner_admin.begin():
+            owner.is_active = False
+            # The repository must also filter inactive owners when RLS is bypassed.
+            assert BusinessOwnerRepository(owner_admin).get_active_by_auth_user_id(auth_user_id) is None
+        assert owners.get_active_by_auth_user_id(auth_user_id) is None

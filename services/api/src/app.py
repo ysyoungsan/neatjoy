@@ -1,6 +1,7 @@
 import os
 
 from backend_core.database import Database
+from backend_core.services.authentication_service import AuthenticationService
 from flask import Flask
 
 from src.clients.supabase_auth_client import SupabaseAuthClient
@@ -12,13 +13,19 @@ def create_app() -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
 
+    auth_config = SupabaseAuthConfig.from_env()
     database_url = os.getenv("DATABASE_URL", "").strip()
     if database_url:
         app.extensions["database_engine"] = Database.create_engine(database_url)
 
-    auth_config = SupabaseAuthConfig.from_env()
     if auth_config is not None:
-        app.extensions["supabase_auth_client"] = SupabaseAuthClient(auth_config)
+        auth_client = SupabaseAuthClient(auth_config)
+        app.extensions["supabase_auth_client"] = auth_client
+        if database_url:
+            database = Database(app.extensions["database_engine"])
+            app.extensions["authentication_service"] = AuthenticationService(
+                database.session, auth_client.verify_token,
+            )
 
     app.register_blueprint(HealthBlueprint)
 

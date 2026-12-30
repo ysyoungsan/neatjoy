@@ -48,6 +48,16 @@ docker compose -f infra/local/docker-compose.yml up --build --detach api
 
 Compose configures the [SupabaseAuthClient](src/clients/supabase_auth_client.py) in `app.extensions["supabase_auth_client"]`. Its `verify_token()` method takes the raw access token, checks it with Supabase Auth and returns the verified user ID, email, assurance level and sign-in methods. The caller is responsible for NeatJoy permissions.
 
+When the database and Auth are configured, Flask registers [AuthenticationService](../../packages/backend_core/services/authentication_service.py) in `app.extensions["authentication_service"]`. Each call verifies the raw access token before opening a database session.
+
+| Method | Required sign-in | Result |
+| --- | --- | --- |
+| `complete_customer_sign_in(token, name=...)` | Email OTP | Returns `Customer.id`. A new customer needs a name. |
+| `require_customer(token)` | Email OTP | Returns an existing `Customer.id` without creating a profile. |
+| `require_business_owner(token)` | Password and TOTP at `aal2` | Returns the active `BusinessOwner.id` for the verified Auth user. |
+
+Use the returned ID in backend operations. Each operation still checks access to the requested record.
+
 | Environment variable | Host-run API |
 | --- | --- |
 | `SUPABASE_URL` | Use `http://127.0.0.1:55321` for local development. |

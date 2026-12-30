@@ -99,6 +99,17 @@ def fresh_postgres_engine():
     yield from _test_engine(disposable=True)
 
 
+@pytest.fixture
+def owner_admin(fresh_postgres_engine):
+    """Only the disposable cluster shares a temporary password across test roles."""
+    migrator = create_engine(fresh_postgres_engine.url.set(username="neatjoy_migrator"))
+    try:
+        with Session(migrator) as session:
+            yield session
+    finally:
+        migrator.dispose()
+
+
 def _test_engine(*, disposable):
     with (_disposable_app_url() if disposable else _local_app_url()) as database_url:
         if database_url.host != "127.0.0.1" or (not disposable and database_url.port != 55322):
