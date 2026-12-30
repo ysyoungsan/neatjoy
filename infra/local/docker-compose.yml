@@ -2,6 +2,7 @@ name: neatjoy-local
 
 x-supabase-public-url: &supabase-public-url http://127.0.0.1:55321
 x-supabase-internal-url: &supabase-internal-url http://supabase-gateway:8000
+x-supabase-auth-issuer: &supabase-auth-issuer http://127.0.0.1:55321/auth/v1
 x-supabase-postgres-image: &supabase-postgres-image public.ecr.aws/supabase/postgres:17.12.0.006
 x-app-database-url: &app-database-url postgresql+psycopg://neatjoy_app:${LOCAL_SUPABASE_APP_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
 
@@ -13,10 +14,14 @@ services:
     depends_on:
       supabase-db-roles:
         condition: service_completed_successfully
+      supabase-gateway:
+        condition: service_healthy
     environment:
       DATABASE_URL: *app-database-url
       SUPABASE_URL: *supabase-internal-url
+      SUPABASE_JWT_ISSUER: *supabase-auth-issuer
       SUPABASE_ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY:?Run python init-supabase-env.py from infra/local}
+      SUPABASE_AUTH_TIMEOUT_SECONDS:
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -106,12 +111,12 @@ services:
     environment:
       GOTRUE_API_HOST: 0.0.0.0
       GOTRUE_API_PORT: 9999
-      API_EXTERNAL_URL: http://127.0.0.1:55321/auth/v1
+      API_EXTERNAL_URL: *supabase-auth-issuer
       GOTRUE_DB_DRIVER: postgres
       GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${LOCAL_SUPABASE_DB_PASSWORD}@supabase-db:5432/postgres
       GOTRUE_SITE_URL: http://127.0.0.1:3000
       GOTRUE_JWT_SECRET: ${LOCAL_SUPABASE_JWT_SECRET:?Run python init-supabase-env.py from infra/local}
-      GOTRUE_JWT_ISSUER: http://127.0.0.1:55321/auth/v1
+      GOTRUE_JWT_ISSUER: *supabase-auth-issuer
       GOTRUE_JWT_ADMIN_ROLES: service_role
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated

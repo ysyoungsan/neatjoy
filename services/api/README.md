@@ -38,10 +38,30 @@ docker run --rm --publish 127.0.0.1:8000:8000 neatjoy-api:local
 
 ## Run with Docker Compose
 
-After generating the [local credentials](../../infra/local/README.md), run this command from the repository root to build and start the API and its database dependencies.
+After generating the [local credentials](../../infra/local/README.md), run this command from the repository root to build and start the API and its database and Auth dependencies.
 
 ```sh
 docker compose -f infra/local/docker-compose.yml up --build --detach api
+```
+
+## Supabase Auth
+
+Compose configures the [SupabaseAuthClient](src/clients/supabase_auth_client.py) in `app.extensions["supabase_auth_client"]`. Its `verify_token()` method takes the raw access token, checks it with Supabase Auth and returns the verified user ID, email, assurance level and sign-in methods. The caller is responsible for NeatJoy permissions.
+
+| Environment variable | Host-run API |
+| --- | --- |
+| `SUPABASE_URL` | Use `http://127.0.0.1:55321` for local development. |
+| `SUPABASE_ANON_KEY` | Use `LOCAL_SUPABASE_ANON_KEY` from `infra/local/.env`. Keep the service role key and JWT signing secret out of Flask. |
+| `SUPABASE_JWT_ISSUER` | Defaults to `SUPABASE_URL` followed by `/auth/v1`. Compose sets the public issuer separately because containers connect through the internal gateway. |
+| `SUPABASE_AUTH_TIMEOUT_SECONDS` | Optional positive integer. Defaults to 5. |
+
+The standalone health endpoints can run with all Auth settings unset. A partial URL and key configuration fails at startup. Use a separate API virtual environment because the Worker pins a different Pydantic version.
+
+To run the API tests from `services/api`, activate the API environment and set `PYTHONPATH` as above. The tests use a mock Auth server.
+
+```sh
+python -m pip install pytest
+python -m pytest -q tests
 ```
 
 ## Verify the API
