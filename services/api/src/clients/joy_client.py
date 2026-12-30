@@ -17,12 +17,12 @@ class JoyClient:
         async with asyncio.timeout(config.timeout_seconds), AsyncOpenAI(
             api_key=config.api_key.get_secret_value(),
             timeout=config.timeout_seconds,
-            max_retries=0,  # A retry goes through the saved conversation turn.
+            max_retries=config.max_retries,
         ) as client:
             run_config = RunConfig(
                 model=OpenAIResponsesModel(model=config.model, openai_client=client),
-                model_settings=ModelSettings(max_tokens=config.max_output_tokens, store=False),
-                tracing_disabled=True,
-                trace_include_sensitive_data=False,
+                model_settings=ModelSettings(max_tokens=config.max_output_tokens, store=config.store),
+                tracing_disabled=config.tracing_disabled,
+                trace_include_sensitive_data=config.trace_include_sensitive_data,
             )
             return await Runner.run(agent, messages, run_config=run_config, max_turns=config.max_turns)

@@ -56,8 +56,12 @@ Leave both values blank to run without Joy. Providing only one fails startup. Us
 | `JOY_TIMEOUT_SECONDS` | 30 | Time limit for the whole run in seconds. |
 | `JOY_MAX_OUTPUT_TOKENS` | 1024 | Output token limit per model call. |
 | `JOY_MAX_TURNS` | 1 | Maximum model calls within one agent run. |
+| `JOY_MAX_RETRIES` | 0 | Automatic HTTP retries per OpenAI request. Zero disables retries. |
+| `JOY_TRACING_DISABLED` | `true` | Set to `false` to enable SDK tracing. |
+| `JOY_TRACE_INCLUDE_SENSITIVE_DATA` | `false` | Allow model and tool inputs and outputs in enabled traces. |
+| `JOY_STORE` | `false` | Request OpenAI response storage for later retrieval. |
 
-The [settings](src/config.py) require positive integers for these limits. Joy disables SDK tracing, requests `store=false` and disables automatic HTTP retries. Conversation retries use the original `client_message_key`.
+When Joy is enabled, Flask [validates these settings](src/config.py) at startup. Use a non-negative integer for retries, positive integers for the other limits and `true` or `false` for the switches. Keep sensitive tracing and response storage off for private conversations. Conversation retries use the original `client_message_key`.
 
 ## Response format
 

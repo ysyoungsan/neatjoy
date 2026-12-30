@@ -16,7 +16,8 @@ def environment(monkeypatch):
     for name in (
         "DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_ISSUER",
         "OPENAI_API_KEY", "JOY_MODEL", "JOY_HISTORY_LIMIT", "JOY_TIMEOUT_SECONDS",
-        "JOY_MAX_OUTPUT_TOKENS", "JOY_MAX_TURNS",
+        "JOY_MAX_OUTPUT_TOKENS", "JOY_MAX_TURNS", "JOY_MAX_RETRIES",
+        "JOY_TRACING_DISABLED", "JOY_TRACE_INCLUDE_SENSITIVE_DATA", "JOY_STORE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -47,6 +48,11 @@ def test_partial_configuration_fails_at_startup(configured, monkeypatch, missing
     ("JOY_TIMEOUT_SECONDS", "-1"),
     ("JOY_MAX_OUTPUT_TOKENS", "many"),
     ("JOY_MAX_TURNS", "1.5"),
+    ("JOY_MAX_RETRIES", "-1"),
+    ("JOY_MAX_RETRIES", "1.5"),
+    ("JOY_TRACING_DISABLED", "maybe"),
+    ("JOY_TRACE_INCLUDE_SENSITIVE_DATA", ""),
+    ("JOY_STORE", "2"),
 ])
 def test_invalid_settings_fail_at_startup(configured, monkeypatch, setting, value):
     monkeypatch.setenv(setting, value)
@@ -70,6 +76,10 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
     assert client.config.timeout_seconds == 30
     assert client.config.max_output_tokens == 1024
     assert client.config.max_turns == 1
+    assert client.config.max_retries == 0
+    assert client.config.tracing_disabled is True
+    assert client.config.trace_include_sensitive_data is False
+    assert client.config.store is False
     assert "test-joy-key" not in repr(client.config)
     assert "test-joy-key" not in client.config.model_dump_json()
     assert "test-joy-key" not in repr(app.config)
@@ -108,6 +118,24 @@ def test_run_uses_configured_sdk_without_tracing_or_response_storage(configured,
     assert request["model"] == "test-model"
     assert request["max_output_tokens"] == 256
     assert request["store"] is False
+
+
+def test_sdk_overrides_are_applied_without_exporting_traces(configured, monkeypatch):
+    monkeypatch.setenv("JOY_MAX_RETRIES", "2")
+    monkeypatch.setenv("JOY_TRACING_DISABLED", "false")
+    monkeypatch.setenv("JOY_TRACE_INCLUDE_SENSITIVE_DATA", "true")
+    monkeypatch.setenv("JOY_STORE", "true")
+    client = create_app().extensions["joy_client"]
+
+    # Inspect the settings before the runner can send any trace or model data.
+    with patch("src.clients.joy_client.AsyncOpenAI") as provider, patch.object(Runner, "run") as run:
+        asyncio.run(client.run(Agent(name="Test"), [{"role": "user", "content": "Hi"}]))
+
+    assert provider.call_args.kwargs["max_retries"] == 2
+    settings = run.await_args.kwargs["run_config"]
+    assert settings.tracing_disabled is False
+    assert settings.trace_include_sensitive_data is True
+    assert settings.model_settings.store is True
 
 
 def test_timeout_closes_the_client_without_retrying(configured):
