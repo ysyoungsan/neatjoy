@@ -7,6 +7,7 @@ def test_postgresql_connection(postgres_engine):
         assert connection.scalar(text("SELECT current_database()")) == "postgres"
         tables = inspect(connection).get_table_names(schema="neatjoy")
         required_tables = {
+            "business_owners",
             "tickets",
             "states",
             "workflows",
@@ -43,7 +44,10 @@ def test_database_permissions(db_session):
                     has_table_privilege(current_user, 'neatjoy.states', 'SELECT') AS read_state,
                     has_table_privilege(current_user, 'neatjoy.states', 'INSERT') AS append_state,
                     has_table_privilege(current_user, 'neatjoy.states', 'UPDATE, DELETE, TRUNCATE')
-                        AS change_history
+                        AS change_history,
+                    has_table_privilege(current_user, 'neatjoy.business_owners', 'SELECT') AS read_owners,
+                    has_table_privilege(current_user, 'neatjoy.business_owners', 'INSERT, UPDATE, DELETE, TRUNCATE')
+                        AS change_owners
             """)
         ).mappings().one()
 
@@ -51,3 +55,4 @@ def test_database_permissions(db_session):
         assert result["schema_usage"] and result["can_select"] and result["can_insert"]
         assert result["read_state"] and result["append_state"]
         assert not result["change_history"]
+        assert result["read_owners"] and not result["change_owners"]

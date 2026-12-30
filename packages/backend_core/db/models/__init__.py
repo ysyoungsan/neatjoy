@@ -1,6 +1,7 @@
 from ..base import Base
 from .appointment import Appointment
 from .approval import Approval
+from .business_owner import BusinessOwner
 from .complaint import Complaint
 from .context_item import ContextItem
 from .conversation import Conversation
@@ -31,6 +32,7 @@ __all__ = [
     "Base",
     "Appointment",
     "Approval",
+    "BusinessOwner",
     "Complaint",
     "ContextItem",
     "Conversation",
