@@ -24,6 +24,9 @@ services:
       SUPABASE_AUTH_TIMEOUT_SECONDS:
       GUEST_SESSION_IDLE_TIMEOUT_SECONDS:
       GUEST_SESSION_COOKIE_SECURE: ${GUEST_SESSION_COOKIE_SECURE:-false}
+    env_file:
+      - path: ../../services/api/.env
+        required: false
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:

@@ -8,7 +8,7 @@ from backend_core.services.guest_session_service import GuestSessionService
 from flask import Flask
 
 from src.clients.supabase_auth_client import SupabaseAuthClient
-from src.config import Config, GuestSessionConfig, SupabaseAuthConfig
+from src.config import Config, GuestSessionConfig, JoyConfig, SupabaseAuthConfig
 from src.resources.approval import blp as ApprovalBlueprint
 from src.resources.authentication import blp as AuthenticationBlueprint
 from src.resources.conversation import blp as ConversationBlueprint
@@ -24,6 +24,12 @@ def create_app() -> Flask:
 
     auth_config = SupabaseAuthConfig.from_env()
     guest_config = GuestSessionConfig.from_env()
+    joy_config = JoyConfig.from_env()
+    if joy_config is not None:
+        from src.clients.joy_client import JoyClient
+
+        app.extensions["joy_client"] = JoyClient(joy_config)
+
     app.config["GUEST_SESSION_COOKIE_SECURE"] = guest_config.cookie_secure
     database_url = os.getenv("DATABASE_URL", "").strip()
     database = Database(Database.create_engine(database_url)) if database_url else None

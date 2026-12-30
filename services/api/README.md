@@ -44,6 +44,21 @@ After generating the [local credentials](../../infra/local/README.md), run this 
 docker compose -f infra/local/docker-compose.yml up --build --detach api
 ```
 
+## Joy settings
+
+Joy is optional. For local Compose, copy [services/api/.env.example](.env.example) to the ignored `services/api/.env` and set both `OPENAI_API_KEY` and `JOY_MODEL`. Recreate the API container after changes. For a host-run API, set the same variables in the server process environment. Keep the key out of browser code and Git.
+
+Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) in `app.extensions["joy_client"]` without making a model request. The conversation endpoint still only saves messages.
+
+| Optional setting | Default | Meaning |
+| --- | ---: | --- |
+| `JOY_HISTORY_LIMIT` | 20 | Visible messages to load for Joy, including the current message, when conversation handling is connected. |
+| `JOY_TIMEOUT_SECONDS` | 30 | Time limit for the whole run in seconds. |
+| `JOY_MAX_OUTPUT_TOKENS` | 1024 | Output token limit per model call. |
+| `JOY_MAX_TURNS` | 1 | Maximum model calls within one agent run. |
+
+The [settings](src/config.py) require positive integers for these limits. Joy disables SDK tracing, requests `store=false` and disables automatic HTTP retries. Conversation retries use the original `client_message_key`.
+
 ## Response format
 
 Successful requests return the documented JSON object directly. `201` indicates a newly created conversation. A `204` response and all `HEAD` responses have no body. The [shared response handler](src/responses.py) sets `Cache-Control: no-store`.

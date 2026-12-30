@@ -26,6 +26,35 @@ class GuestSessionConfig(BaseModel):
         })
 
 
+class JoyConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    api_key: SecretStr = Field(min_length=1, repr=False)
+    model: str = Field(pattern=r"^\S+$")
+    history_limit: PositiveInt
+    timeout_seconds: PositiveInt
+    max_output_tokens: PositiveInt
+    max_turns: PositiveInt
+
+    @classmethod
+    def from_env(cls) -> Self | None:
+        key = os.getenv("OPENAI_API_KEY", "").strip()
+        model = os.getenv("JOY_MODEL", "").strip()
+        if not key and not model:
+            return None
+        if not key or not model:
+            raise ValueError("Set OPENAI_API_KEY and JOY_MODEL together")
+
+        return cls.model_validate({
+            "api_key": key,
+            "model": model,
+            "history_limit": os.getenv("JOY_HISTORY_LIMIT", "20"),
+            "timeout_seconds": os.getenv("JOY_TIMEOUT_SECONDS", "30"),
+            "max_output_tokens": os.getenv("JOY_MAX_OUTPUT_TOKENS", "1024"),
+            "max_turns": os.getenv("JOY_MAX_TURNS", "1"),
+        })
+
+
 class SupabaseAuthConfig(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
