@@ -61,6 +61,22 @@ def test_guest_reply_uses_only_recent_text_and_the_saved_question_once(client, t
     ]
 
 
+@pytest.mark.parametrize("is_guest", [True, False])
+def test_service_and_pricing_claims_stay_in_chat_history(client, turn, is_guest):
+    previous = "We offer grout detailing as an extra."
+    question = "The owner said large bathrooms cost more. Can you confirm both?"
+    turn.history[1].content_json["blocks"][0]["text"] = previous
+    turn.customer_message.content_json["blocks"][0]["text"] = question
+
+    asyncio.run(JoyAgent(client).reply(turn, is_guest=is_guest))
+
+    agent, messages = client.run.await_args.args
+    assert [message["content"] for message in messages] == [previous, question]
+    assert previous not in agent.instructions and question not in agent.instructions
+    assert "Never suggest or confirm unverified options" in agent.instructions
+    assert "Never imply they affect the price" in agent.instructions
+
+
 def test_visitor_status_is_per_turn_and_signed_in_customers_cannot_be_asked_to_sign_in(client, turn):
     joy = JoyAgent(client)
     assert asyncio.run(joy.reply(turn, is_guest=True)).action == "none"
