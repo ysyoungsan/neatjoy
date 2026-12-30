@@ -22,6 +22,8 @@ services:
       SUPABASE_JWT_ISSUER: *supabase-auth-issuer
       SUPABASE_ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY:?Run python init-supabase-env.py from infra/local}
       SUPABASE_AUTH_TIMEOUT_SECONDS:
+      GUEST_SESSION_IDLE_TIMEOUT_SECONDS:
+      GUEST_SESSION_COOKIE_SECURE: ${GUEST_SESSION_COOKIE_SECURE:-false}
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:

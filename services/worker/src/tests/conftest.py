@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -127,6 +128,12 @@ def _test_engine(*, disposable):
             yield engine
         finally:
             engine.dispose()
+
+
+@pytest.fixture
+def sessions(db_session):
+    """Provide fresh service sessions inside one rollback-isolated test."""
+    return partial(Session, db_session.get_bind(), join_transaction_mode="create_savepoint")
 
 
 @pytest.fixture

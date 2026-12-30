@@ -44,6 +44,24 @@ After generating the [local credentials](../../infra/local/README.md), run this 
 docker compose -f infra/local/docker-compose.yml up --build --detach api
 ```
 
+## Guest sessions
+
+Flask registers [GuestSessionService](../../packages/backend_core/services/guest_session_service.py) when `DATABASE_URL` is set. Guest access expires **24 hours after the last activity** by default. PostgreSQL checks the deadline and records the new activity time and expiry together.
+
+| Request | Behaviour |
+| --- | --- |
+| `POST /guest-session` | Start a session or renew the current one. A missing, invalid, expired or revoked cookie starts a separate session with no previous history. |
+| `DELETE /guest-session` | Revoke guest access and clear the cookie. Repeating this request is safe. |
+
+Both requests take no body and return `204` on success. Cross-site browser requests return `403`. An unavailable database returns `503`. The [Flask resource](src/resources/guest_session.py) sends the token only in a host-only, HttpOnly, SameSite=Lax cookie. The database stores its SHA-256 digest.
+
+Call `POST` in response to guest activity, never on a background timer. For an operation on existing history, use `require_guest(token)` to obtain the active guest session ID and scope access to that session. An invalid token cannot renew a session or grant access to its conversations.
+
+| Environment variable | Default |
+| --- | --- |
+| `GUEST_SESSION_IDLE_TIMEOUT_SECONDS` | `86400` (24 hours). Must be a positive integer. |
+| `GUEST_SESSION_COOKIE_SECURE` | `true` for HTTPS and the `__Host-neatjoy_guest` cookie. Local Compose uses `false` for loopback HTTP and the `neatjoy_guest` cookie. |
+
 ## Supabase Auth
 
 Compose configures the [SupabaseAuthClient](src/clients/supabase_auth_client.py) in `app.extensions["supabase_auth_client"]`. Its `verify_token()` method takes the raw access token, checks it with Supabase Auth and returns the verified user ID, email, assurance level and sign-in methods. The caller is responsible for NeatJoy permissions.

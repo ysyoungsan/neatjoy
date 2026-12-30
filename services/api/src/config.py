@@ -9,6 +9,20 @@ class Config:
     API_VERSION = "v1"
 
 
+class GuestSessionConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    idle_timeout_seconds: PositiveInt
+    cookie_secure: bool
+
+    @classmethod
+    def from_env(cls) -> Self:
+        return cls.model_validate({
+            "idle_timeout_seconds": os.getenv("GUEST_SESSION_IDLE_TIMEOUT_SECONDS", "86400"),
+            "cookie_secure": os.getenv("GUEST_SESSION_COOKIE_SECURE", "true"),
+        })
+
+
 class SupabaseAuthConfig(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 

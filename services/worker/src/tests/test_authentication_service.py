@@ -18,16 +18,12 @@ from backend_core.repositories.customer import CustomerEmailConflict, CustomerRe
 from backend_core.repositories.guest_session import GuestSessionRepository
 from backend_core.schemas.authentication import VerifiedIdentity
 from backend_core.services.authentication_service import AuthenticationService
+from backend_core.services.guest_session_service import GuestSessionService
 
 
 @pytest.fixture
 def customer_identity():
     return VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}))
-
-
-@pytest.fixture
-def sessions(db_session):
-    return partial(Session, db_session.get_bind(), join_transaction_mode="create_savepoint")
 
 
 def _guest_session(session, *, expired=False, revoked=False):
@@ -72,9 +68,11 @@ def test_customer_sign_in_and_protected_access(sessions, customer_identity):
 def test_sign_in_transfers_all_conversations_from_only_one_guest_session(sessions, customer_identity, returning):
     service = AuthenticationService(sessions, Mock(return_value=customer_identity))
     existing = service.complete_customer_sign_in("first", name="Alex") if returning else None
+    guests = GuestSessionService(sessions, idle_timeout_seconds=3600)
+    guest = guests.start_session()
+    token, guest_id = guest.token, guest.guest_session_id
     open_id, closed_id, other_id, message_id = uuid4(), uuid4(), uuid4(), uuid4()
     with sessions() as session, session.begin():
-        token, guest_id = _guest_session(session)
         _, other_guest_id = _guest_session(session)
         session.add_all([
             Conversation(id=open_id, guest_session_id=guest_id),
@@ -94,6 +92,8 @@ def test_sign_in_transfers_all_conversations_from_only_one_guest_session(session
         assert customer_id == existing
     assert service.require_customer("current") == customer_id
     assert service.complete_customer_sign_in("retry", guest_token=token) == customer_id
+    with pytest.raises(PermissionError):
+        guests.require_guest(token)
     with sessions() as session:
         for conversation_id, status in [(open_id, "open"), (closed_id, "closed")]:
             conversation = session.get(Conversation, conversation_id)

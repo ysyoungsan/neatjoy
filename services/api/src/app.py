@@ -2,10 +2,12 @@ import os
 
 from backend_core.database import Database
 from backend_core.services.authentication_service import AuthenticationService
+from backend_core.services.guest_session_service import GuestSessionService
 from flask import Flask
 
 from src.clients.supabase_auth_client import SupabaseAuthClient
-from src.config import Config, SupabaseAuthConfig
+from src.config import Config, GuestSessionConfig, SupabaseAuthConfig
+from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
 
 
@@ -14,19 +16,25 @@ def create_app() -> Flask:
     app.config.from_object(Config)
 
     auth_config = SupabaseAuthConfig.from_env()
+    guest_config = GuestSessionConfig.from_env()
+    app.config["GUEST_SESSION_COOKIE_SECURE"] = guest_config.cookie_secure
     database_url = os.getenv("DATABASE_URL", "").strip()
-    if database_url:
-        app.extensions["database_engine"] = Database.create_engine(database_url)
+    database = Database(Database.create_engine(database_url)) if database_url else None
+    if database is not None:
+        app.extensions["database_engine"] = database.engine
+        app.extensions["guest_session_service"] = GuestSessionService(
+            database.session, idle_timeout_seconds=guest_config.idle_timeout_seconds,
+        )
 
     if auth_config is not None:
         auth_client = SupabaseAuthClient(auth_config)
         app.extensions["supabase_auth_client"] = auth_client
-        if database_url:
-            database = Database(app.extensions["database_engine"])
+        if database is not None:
             app.extensions["authentication_service"] = AuthenticationService(
                 database.session, auth_client.verify_token,
             )
 
+    app.register_blueprint(GuestSessionBlueprint)
     app.register_blueprint(HealthBlueprint)
 
     return app
