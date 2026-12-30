@@ -12,8 +12,7 @@ class Customer(UUIDMixin, TimestampMixin, Base):
 
     __tablename__ = "customers"
 
-    # Existing customers remain unlinked until their Supabase identity is verified.
-    auth_user_id: Mapped[UUID | None] = mapped_column(Uuid)
+    auth_user_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(Text)
     email: Mapped[str] = mapped_column(Text, nullable=False)
     phone: Mapped[str | None] = mapped_column(Text)

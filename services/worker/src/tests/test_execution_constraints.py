@@ -69,20 +69,21 @@ def test_retired_tables_absent_from_postgresql(db_session, table):
         assert db_session.scalar(text("SELECT to_regclass(:table)"), {"table": table}) is None
 
 
-def test_customer_auth_user_id_is_optional_and_unique_postgresql(db_session):
-    with db_session.begin():
-        first = models.Customer(name="First", email=f"{uuid4()}@example.test")
-        second = models.Customer(name="Second", email=f"{uuid4()}@example.test")
-        db_session.add_all([first, second])
-        db_session.flush()
-        assert first.auth_user_id is None and second.auth_user_id is None
+def test_customer_auth_user_id_is_required_postgresql(db_session):
+    with pytest.raises(IntegrityError) as error, db_session.begin():
+        db_session.add(models.Customer(name="Test", email=f"{uuid4()}@example.test"))
+    assert error.value.orig.sqlstate == "23502"
+    assert error.value.orig.diag.column_name == "auth_user_id"
 
-        first.auth_user_id = uuid4()
-        db_session.flush()
-        with pytest.raises(IntegrityError) as error, db_session.begin_nested():
-            second.auth_user_id = first.auth_user_id
-            db_session.flush()
-        assert error.value.orig.diag.constraint_name == "uq_customers_auth_user_id"
+
+def test_customer_auth_user_id_is_unique_postgresql(db_session):
+    auth_user_id = uuid4()
+    with pytest.raises(IntegrityError) as error, db_session.begin():
+        db_session.add_all([
+            models.Customer(auth_user_id=auth_user_id, name="First", email=f"{uuid4()}@example.test"),
+            models.Customer(auth_user_id=auth_user_id, name="Second", email=f"{uuid4()}@example.test"),
+        ])
+    assert error.value.orig.diag.constraint_name == "uq_customers_auth_user_id"
 
 
 def test_guest_session_and_conversation_ownership_postgresql(db_session):

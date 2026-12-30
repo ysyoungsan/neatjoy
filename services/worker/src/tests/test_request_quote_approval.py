@@ -226,7 +226,7 @@ def test_invalid_request_never_offers_a_draft(db_session, readers, started_appro
     quote_id = inputs["quote"].id
     with db_session.begin():
         if problem == "customer":
-            inputs["customer"] = Customer(id=uuid4())
+            inputs["customer"] = Customer(id=uuid4(), auth_user_id=uuid4())
         elif problem == "quote":
             inputs["quote"] = Quote(id=uuid4())
         elif problem == "operation":

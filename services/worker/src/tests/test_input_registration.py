@@ -55,7 +55,7 @@ def _context(case, started, response_id=None):
 
 
 def _link_property(session, case, *, postcode="2000"):
-    customer = Customer(name="Test", email=f"{case.suffix}@example.com")
+    customer = Customer(auth_user_id=uuid4(), name="Test", email=f"{case.suffix}@example.com")
     address = Property(street_address="1 Test St", suburb="Test", postcode=postcode, region="NSW")
     session.add_all([customer, address])
     session.flush()

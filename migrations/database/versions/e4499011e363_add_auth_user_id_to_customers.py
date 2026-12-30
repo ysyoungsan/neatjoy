@@ -1,4 +1,4 @@
-"""Link customers to a unique Supabase Auth user when verified.
+"""Require a unique Supabase Auth user ID for each customer.
 
 Revision ID: e4499011e363
 Revises: 09c2cb820639
@@ -14,7 +14,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("customers", sa.Column("auth_user_id", sa.Uuid(), nullable=True), schema="neatjoy")
+    op.add_column("customers", sa.Column("auth_user_id", sa.Uuid(), nullable=False), schema="neatjoy")
     op.create_unique_constraint("uq_customers_auth_user_id", "customers", ["auth_user_id"], schema="neatjoy")
 
 
