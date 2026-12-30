@@ -7,7 +7,14 @@ from sqlalchemy.orm import Session
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, ConversationRepository
 from backend_core.repositories.message import MessageRepository
-from backend_core.schemas.conversation import ConversationHistory, ConversationSummary, MessageResult
+from backend_core.schemas.conversation import (
+    ConversationHistory,
+    ConversationSummary,
+    ConversationTurn,
+    JoyReply,
+    MessageResult,
+    PendingTurn,
+)
 
 
 class ConversationService:
@@ -32,26 +39,58 @@ class ConversationService:
             page = conversations.list_conversations(limit=limit, offset=offset)
             return [ConversationSummary.model_validate(chat) for chat in page]
 
+    @staticmethod
+    def _text_content(text: str) -> dict:
+        if not isinstance(text, str) or not text.strip() or "\x00" in text:
+            raise ValueError("Message text is required")
+        return {"blocks": [{"type": "text", "text": text}]}
+
     def submit_message(
         self, conversation_id: UUID, *, text: str, client_message_key: str,
         customer_id: UUID | None = None, guest_session_id: UUID | None = None,
         reply_to_message_id: UUID | None = None,
     ) -> MessageResult:
-        """Guests and customers submit text. Only backend code can write Joy's replies."""
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("Message text is required")
+        """Record a standalone guest or customer message without invoking Joy."""
         if client_message_key is None:
             raise ValueError("A client message key is required")
-        if reply_to_message_id is not None and not isinstance(reply_to_message_id, UUID):
-            raise TypeError("Reply target must be a message ID")
-
         with self._session_factory() as session, session.begin():
             messages = MessageRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
             message = messages.append(
-                conversation_id, role="customer", content_json={"blocks": [{"type": "text", "text": text}]},
+                conversation_id, role="customer", content_json=self._text_content(text),
                 client_message_key=client_message_key, reply_to_message_id=reply_to_message_id,
             )
             return MessageResult.model_validate(message)
+
+    def start_turn(
+        self, conversation_id: UUID, *, text: str, client_message_key: str,
+        customer_id: UUID | None = None, guest_session_id: UUID | None = None,
+        reply_to_message_id: UUID | None = None, history_limit: int = DEFAULT_PAGE_SIZE,
+    ) -> PendingTurn | ConversationTurn:
+        """Commit the message before Joy runs, or return both saved messages on retry."""
+        with self._session_factory() as session, session.begin():
+            messages = MessageRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
+            customer, reply = messages.start_turn(
+                conversation_id, content_json=self._text_content(text),
+                client_message_key=client_message_key, reply_to_message_id=reply_to_message_id,
+            )
+            if reply is not None:
+                return ConversationTurn(customer_message=customer, assistant_message=reply)
+            return PendingTurn(history=messages.list_recent_messages(conversation_id, limit=history_limit))
+
+    def save_assistant_reply(
+        self, conversation_id: UUID, customer_message_id: UUID, *, reply: JoyReply,
+        customer_id: UUID | None = None, guest_session_id: UUID | None = None,
+    ) -> ConversationTurn:
+        """Only trusted backend code supplies the reply and its target."""
+        reply = JoyReply.model_validate(reply)
+        content = self._text_content(reply.text)
+        content["action"] = reply.action
+        with self._session_factory() as session, session.begin():
+            messages = MessageRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
+            customer, saved = messages.save_assistant_reply(
+                conversation_id, customer_message_id, content_json=content,
+            )
+            return ConversationTurn(customer_message=customer, assistant_message=saved)
 
     def get_history(
         self, conversation_id: UUID, *, customer_id: UUID | None = None, guest_session_id: UUID | None = None,

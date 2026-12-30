@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models import Conversation, GuestSession, Message
 from backend_core.repositories.conversation import ConversationRepository
-from backend_core.repositories.message import MessageRepository
+from backend_core.repositories.message import MessageConflict, MessageRepository
 from backend_core.schemas.authentication import VerifiedIdentity
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.guest_session_service import GuestSessionService
@@ -78,6 +78,11 @@ def test_owner_can_read_and_close_but_cannot_append_after_closure(db_session, ow
         assert messages.get(chat.id, internal.id) is None
         assert messages.list_messages(chat.id, limit=1) == [question]
         assert messages.list_messages(chat.id, after_sequence=1) == [answer]
+        assert messages.list_recent_messages(chat.id, limit=1) == [answer]
+        assert messages.get_assistant_reply(chat.id, question.id) is answer
+        assert messages.append(
+            chat.id, role="assistant", content_json={"text": "Retry"}, reply_to_message_id=question.id,
+        ) is answer
         assert messages.get(chat.id, answer.id).reply_to_message_id == question.id
         with pytest.raises(ValueError, match="Reply target"):
             messages.append(chat.id, role="customer", content_json={}, reply_to_message_id=internal.id)
@@ -97,12 +102,15 @@ def test_other_guests_and_customers_cannot_access_even_cached_rows(db_session, s
         message = MessageRepository(db_session, **owner).append(
             chat.id, role="customer", content_json={"text": "Private"}, client_message_key="first",
         )
+        MessageRepository(db_session, **owner).save_assistant_reply(chat.id, message.id, content_json={"text": "Hi"})
         for stranger in strangers:
             conversations = ConversationRepository(db_session, **stranger)
             messages = MessageRepository(db_session, **stranger)
             assert conversations.list_conversations() == []
             assert messages.get(chat.id, message.id) is None
             assert messages.list_messages(chat.id) == []
+            assert messages.list_recent_messages(chat.id) == []
+            assert messages.get_assistant_reply(chat.id, message.id) is None
             with pytest.raises(PermissionError):
                 conversations.get(chat.id)
             with pytest.raises(PermissionError):
@@ -132,6 +140,20 @@ def test_replies_and_client_keys_are_scoped_to_one_conversation(db_session, owne
         with pytest.raises(ValueError, match="Reply target"):
             messages.append(second.id, role="assistant", content_json={}, reply_to_message_id=sent.id)
         assert messages.list_messages(first.id) == [prompt, sent]
+
+
+def test_older_unanswered_messages_cannot_displace_a_newer_turn(db_session, owner):
+    with db_session.begin():
+        chat = ConversationRepository(db_session, **owner).create()
+        messages = MessageRepository(db_session, **owner)
+        first = dict(content_json={"text": "Hello"}, client_message_key="first")
+        old = messages.append(chat.id, role="customer", **first)
+        current = messages.append(chat.id, role="customer", content_json={"text": "Newer"}, client_message_key="next")
+        with pytest.raises(MessageConflict, match="superseded"):
+            messages.start_turn(chat.id, **first)
+        with pytest.raises(MessageConflict, match="Reply target"):
+            messages.save_assistant_reply(chat.id, old.id, content_json={"text": "Late"})
+        assert messages.list_recent_messages(chat.id) == [old, current]
 
 
 @pytest.mark.parametrize("role, key", [("owner", None), ("customer", " "), ("customer", "k" * 151), ("assistant", "k")])
@@ -164,12 +186,15 @@ def test_guest_access_ends_immediately_even_with_a_known_session_id(sessions, ch
         assert chats.list_conversations() == []
         assert messages.get(chat_id, message_id) is None
         assert messages.list_messages(chat_id) == []
+        assert messages.list_recent_messages(chat_id) == []
         with pytest.raises(PermissionError):
             chats.create()
         with pytest.raises(PermissionError):
             chats.close(chat_id)
         with pytest.raises(PermissionError):
             messages.append(chat_id, role="customer", content_json={})
+        with pytest.raises(PermissionError):
+            messages.save_assistant_reply(chat_id, message_id, content_json={"text": "Late"})
         if change == "transferred":
             assert ConversationRepository(session, customer_id=customer_id).get(chat_id).customer_id == customer_id
             assert MessageRepository(session, customer_id=customer_id).get(chat_id, message_id).id == message_id

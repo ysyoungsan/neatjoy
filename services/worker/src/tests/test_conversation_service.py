@@ -1,10 +1,16 @@
 """Guest and customer conversations across independent service transactions."""
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
 from backend_core.repositories.message import MessageConflict, MessageRepository
+from backend_core.schemas.conversation import ConversationTurn, JoyReply, PendingTurn
 from backend_core.services.conversation_service import ConversationService
 
 from .test_conversation_repositories import _customer, _guest, owner
@@ -104,3 +110,149 @@ def test_invalid_submission_does_not_add_a_message(service, sessions, text, key)
     with pytest.raises(ValueError):
         service.submit_message(chat.id, text=text, client_message_key=key, customer_id=customer_id)
     assert service.get_history(chat.id, customer_id=customer_id).messages == []
+
+
+def test_retry_before_and_after_a_reply(service, owner):
+    chat = service.create_conversation(**owner)
+    request = dict(text="Can I get a quote?", client_message_key="quote")
+    pending = service.start_turn(chat.id, **request, **owner)
+    assert isinstance(pending, PendingTurn)
+    question = pending.customer_message
+    assert pending.history == [question] == service.get_history(chat.id, **owner).messages
+
+    # If generation times out, the same submission can continue the turn.
+    assert service.start_turn(chat.id, **request, **owner) == pending
+    with pytest.raises(MessageConflict, match="unanswered"):
+        service.start_turn(chat.id, text="More", client_message_key="other", **owner)
+    with pytest.raises(MessageConflict, match="different message"):
+        service.start_turn(chat.id, text="Changed", client_message_key="quote", **owner)
+
+    reply = JoyReply(text="Please sign in first.", action="request_sign_in")
+    turn = service.save_assistant_reply(chat.id, question.id, reply=reply, **owner)
+    assert isinstance(turn, ConversationTurn)
+    assert turn.customer_message == question
+    answer = turn.assistant_message
+    assert answer.role == "assistant" and answer.client_message_key is None
+    assert answer.reply_to_message_id == question.id
+    assert answer.content_json == {
+        "blocks": [{"type": "text", "text": reply.text}], "action": "request_sign_in",
+    }
+    assert service.start_turn(chat.id, **request, **owner) == turn
+    assert service.get_history(chat.id, **owner).messages == [question, answer]
+
+    # A guest can keep chatting after declining sign-in. An older retry stays paired.
+    follow_up = dict(text="Maybe later", client_message_key="later", reply_to_message_id=answer.id)
+    next_turn = service.start_turn(chat.id, **follow_up, **owner)
+    assert next_turn.customer_message.reply_to_message_id == answer.id
+    with pytest.raises(MessageConflict, match="different message"):
+        service.start_turn(chat.id, text="Maybe later", client_message_key="later", **owner)
+    assert service.start_turn(chat.id, **request, **owner) == turn
+    late = JoyReply(text="Late answer", action="none")
+    assert service.save_assistant_reply(chat.id, question.id, reply=late, **owner) == turn
+    service.close_conversation(chat.id, **owner)
+    assert service.start_turn(chat.id, **request, **owner) == turn
+    with pytest.raises(MessageConflict, match="closed"):
+        service.start_turn(chat.id, **follow_up, **owner)
+    with pytest.raises(MessageConflict, match="closed"):
+        service.save_assistant_reply(chat.id, next_turn.customer_message.id, reply=reply, **owner)
+
+
+def test_recent_turn_history_limits_visible_messages_in_order(service, sessions, owner):
+    chat = service.create_conversation(**owner)
+    first = service.start_turn(chat.id, text="Hi", client_message_key="one", **owner)
+    turn = service.save_assistant_reply(
+        chat.id, first.customer_message.id, reply=JoyReply(text="Hello", action="none"), **owner,
+    )
+    with sessions() as session, session.begin():
+        MessageRepository(session, **owner).append(chat.id, role="system", content_json={"text": "Private"})
+    request = dict(text="Thanks", client_message_key="two")
+    for limit in (0, -1, True):
+        with pytest.raises(ValueError, match="limit"):
+            service.start_turn(chat.id, **request, history_limit=limit, **owner)
+    assert service.get_history(chat.id, **owner).messages == [first.customer_message, turn.assistant_message]
+    pending = service.start_turn(chat.id, **request, history_limit=2, **owner)
+    assert pending.history == [turn.assistant_message, pending.customer_message]
+    assert pending.customer_message.sequence_no == 4
+    assert service.start_turn(chat.id, **request, history_limit=1, **owner).history == [pending.customer_message]
+
+
+def test_replies_require_the_correct_conversation_owner_and_customer_message(service, sessions, owner):
+    chat = service.create_conversation(**owner)
+    other = service.create_conversation(**owner)
+    request = dict(text="Private", client_message_key="one")
+    first = service.start_turn(chat.id, **request, **owner).customer_message
+    other_message = service.start_turn(other.id, **request, **owner).customer_message
+    reply = JoyReply(text="Hello", action="none")
+    stranger = {"customer_id": _customer(sessions)}
+    with pytest.raises(PermissionError):
+        service.save_assistant_reply(chat.id, first.id, reply=reply, **stranger)
+    with sessions() as session, session.begin():
+        internal_id = MessageRepository(session, **owner).append(
+            chat.id, role="system", content_json={}, reply_to_message_id=first.id,
+        ).id
+    for target in (other_message.id, internal_id, uuid4()):
+        with pytest.raises(MessageConflict, match="Reply target"):
+            service.save_assistant_reply(chat.id, target, reply=reply, **owner)
+    turn = service.save_assistant_reply(chat.id, first.id, reply=reply, **owner)
+    with pytest.raises(MessageConflict, match="Reply target"):
+        service.save_assistant_reply(chat.id, turn.assistant_message.id, reply=reply, **owner)
+    with pytest.raises(PermissionError):
+        service.start_turn(chat.id, **request, **stranger)
+
+
+def test_sign_in_during_generation_requires_customer_retry(service, sessions):
+    guest = _guest(sessions)
+    chat = service.create_conversation(guest_session_id=guest.guest_session_id)
+    request = dict(text="Hello", client_message_key="hello")
+    pending = service.start_turn(chat.id, **request, guest_session_id=guest.guest_session_id)
+    customer_id = _customer(sessions, guest.token)
+    reply = JoyReply(text="Welcome", action="none")
+    with pytest.raises(PermissionError):
+        service.save_assistant_reply(
+            chat.id, pending.customer_message.id, reply=reply, guest_session_id=guest.guest_session_id,
+        )
+    assert service.start_turn(chat.id, **request, customer_id=customer_id) == pending
+    turn = service.save_assistant_reply(chat.id, pending.customer_message.id, reply=reply, customer_id=customer_id)
+    assert service.start_turn(chat.id, **request, customer_id=customer_id) == turn
+
+
+@pytest.mark.parametrize("invalid", [
+    {"text": " "}, {"text": "\x00"}, {"text": 123}, {"action": "book"}, {"role": "system"},
+])
+def test_invalid_joy_output_is_rejected(invalid):
+    with pytest.raises(ValidationError):
+        JoyReply.model_validate({"text": "Hello", "action": "none"} | invalid)
+
+
+def test_concurrent_turn_retries_save_one_question_and_one_reply(fresh_postgres_engine):
+    sessions = partial(Session, fresh_postgres_engine)
+    service = ConversationService(sessions)
+    owner = {"customer_id": _customer(sessions)}
+    chat = service.create_conversation(**owner)
+    ready = Barrier(2, timeout=10)
+
+    def retry(text):
+        ready.wait()
+        pending = service.start_turn(chat.id, text="Hi", client_message_key="one", **owner)
+        ready.wait()
+        return service.save_assistant_reply(
+            chat.id, pending.customer_message.id, reply=JoyReply(text=text, action="none"), **owner,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(retry, ["Hello", "Welcome"])
+    assert first == second
+    assert service.get_history(chat.id, **owner).messages == [first.customer_message, first.assistant_message]
+
+    def start(key):
+        ready.wait()
+        try:
+            return service.start_turn(chat.id, text=key, client_message_key=key, **owner)
+        except MessageConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, ["two", "three"]))
+    assert results.count(None) == 1
+    pending = next(result for result in results if result is not None)
+    assert pending.history == [first.customer_message, first.assistant_message, pending.customer_message]
