@@ -26,9 +26,12 @@ def create_app() -> Flask:
     guest_config = GuestSessionConfig.from_env()
     joy_config = JoyConfig.from_env()
     if joy_config is not None:
+        from src.agents.joy import JoyAgent
         from src.clients.joy_client import JoyClient
 
-        app.extensions["joy_client"] = JoyClient(joy_config)
+        joy_client = JoyClient(joy_config)
+        app.extensions["joy_client"] = joy_client
+        app.extensions["joy_agent"] = JoyAgent(joy_client)
 
     app.config["GUEST_SESSION_COOKIE_SECURE"] = guest_config.cookie_secure
     database_url = os.getenv("DATABASE_URL", "").strip()

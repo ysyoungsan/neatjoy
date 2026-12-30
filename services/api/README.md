@@ -48,11 +48,13 @@ docker compose -f infra/local/docker-compose.yml up --build --detach api
 
 Joy is optional. For local Compose, copy [services/api/.env.example](.env.example) to the ignored `services/api/.env` and set both `OPENAI_API_KEY` and `JOY_MODEL`. Recreate the API container after changes. For a host-run API, set the same variables in the server process environment. Keep the key out of browser code and Git.
 
-Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) in `app.extensions["joy_client"]` without making a model request. The conversation endpoint still only saves messages.
+Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) and [JoyAgent](src/agents/joy.py) as `joy_client` and `joy_agent` in `app.extensions` without making a model request.
+
+Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply(turn, is_guest=...)` method takes a saved pending turn and the caller’s verified guest status. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py). Only guests can receive the `request_sign_in` action. The conversation endpoint still only saves messages.
 
 | Optional setting | Default | Meaning |
 | --- | ---: | --- |
-| `JOY_HISTORY_LIMIT` | 20 | Visible messages to load for Joy, including the current message, when conversation handling is connected. |
+| `JOY_HISTORY_LIMIT` | 20 | Maximum number of recent messages sent to Joy, including the current message. |
 | `JOY_TIMEOUT_SECONDS` | 30 | Time limit for the whole run in seconds. |
 | `JOY_MAX_OUTPUT_TOKENS` | 1024 | Output token limit per model call. |
 | `JOY_MAX_TURNS` | 1 | Maximum model calls within one agent run. |

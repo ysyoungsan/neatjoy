@@ -1,11 +1,15 @@
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
 from agents import Agent, Runner
 from openai.types.responses import Response, ResponseOutputMessage, ResponseOutputText
 from pydantic import ValidationError
 
+from backend_core.schemas.conversation import JoyReply, MessageResult, PendingTurn
+from src.agents.joy import JoyAgent
 from src.app import create_app
 from src.clients.joy_client import JoyClient
 from src.config import JoyConfig
@@ -31,6 +35,7 @@ def configured(monkeypatch):
 def test_api_runs_without_joy():
     app = create_app()
     assert "joy_client" not in app.extensions
+    assert "joy_agent" not in app.extensions
     assert app.test_client().get("/health").status_code == 200
 
 
@@ -70,6 +75,8 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
 
     client = app.extensions["joy_client"]
     assert isinstance(client, JoyClient)
+    assert isinstance(app.extensions["joy_agent"], JoyAgent)
+    assert app.extensions["joy_agent"] is not other.extensions["joy_agent"]
     assert client.config.model == "test-model"
     assert other.extensions["joy_client"].config.model == "another-model"
     assert client.config.history_limit == 20
@@ -90,13 +97,20 @@ def test_run_uses_configured_sdk_without_tracing_or_response_storage(configured,
     monkeypatch.setenv("JOY_TIMEOUT_SECONDS", "12")
     monkeypatch.setenv("JOY_MAX_OUTPUT_TOKENS", "256")
     monkeypatch.setenv("JOY_MAX_TURNS", "2")
-    client = create_app().extensions["joy_client"]
-    assert client.config.history_limit == 8
+    app = create_app()
+    assert app.extensions["joy_client"].config.history_limit == 8
 
     # Exercise the real SDK runner and model adapter with a local provider response.
+    question = MessageResult(
+        id=uuid4(), conversation_id=uuid4(), sequence_no=1, role="customer",
+        content_json={"blocks": [{"type": "text", "text": "Hi"}]},
+        client_message_key="first", reply_to_message_id=None, created_at=datetime.now(UTC),
+    )
+    turn = PendingTurn(history=[question])
+    expected = JoyReply(text="Hello", action="none")
     answer = ResponseOutputMessage(
         id="msg_test", role="assistant", type="message", status="completed",
-        content=[ResponseOutputText(type="output_text", text="Hello", annotations=[])],
+        content=[ResponseOutputText(type="output_text", text=expected.model_dump_json(), annotations=[])],
     )
     response = Response.model_construct(id="resp_test", status="completed", output=[answer])
     with (
@@ -105,9 +119,9 @@ def test_run_uses_configured_sdk_without_tracing_or_response_storage(configured,
     ):
         api = provider.return_value.__aenter__.return_value
         api.responses.create = AsyncMock(return_value=response)
-        result = asyncio.run(client.run(Agent(name="Test"), [{"role": "user", "content": "Hi"}]))
+        result = asyncio.run(app.extensions["joy_agent"].reply(turn, is_guest=True))
 
-    assert result.final_output == "Hello"
+    assert result == expected
     provider.assert_called_once_with(api_key="test-joy-key", timeout=12, max_retries=0)
     provider.return_value.__aexit__.assert_awaited_once()
     assert run.await_args.kwargs["max_turns"] == 2
@@ -115,6 +129,8 @@ def test_run_uses_configured_sdk_without_tracing_or_response_storage(configured,
     assert settings.tracing_disabled and not settings.trace_include_sensitive_data
     api.responses.create.assert_awaited_once()
     request = api.responses.create.await_args.kwargs
+    assert request["text"]["format"]["type"] == "json_schema"
+    assert "current visitor is a guest" in request["instructions"]
     assert request["model"] == "test-model"
     assert request["max_output_tokens"] == 256
     assert request["store"] is False
