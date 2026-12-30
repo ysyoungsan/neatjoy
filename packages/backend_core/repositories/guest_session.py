@@ -5,7 +5,7 @@ from datetime import timedelta
 from hashlib import sha256
 from uuid import UUID
 
-from sqlalchemy import func, insert, literal, update
+from sqlalchemy import and_, func, insert, literal, select, update
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import Conversation, GuestSession
@@ -41,15 +41,21 @@ class GuestSessionRepository:
             .returning(GuestSession)
         ).one()
 
+    @staticmethod
+    def _active():
+        return and_(GuestSession.revoked_at.is_(None), GuestSession.expires_at > func.clock_timestamp())
+
+    @classmethod
+    def active_id_query(cls, guest_session_id: UUID, *, for_update: bool = False):
+        """Lock the session before guest writes to serialise them with sign-in."""
+        query = select(GuestSession.id).where(GuestSession.id == guest_session_id, cls._active())
+        return query.with_for_update() if for_update else query
+
     def _active_update(self, token: str | None):
         self._require_transaction()
         if not isinstance(token, str) or not self._TOKEN.fullmatch(token):
             return None
-        return update(GuestSession).where(
-            GuestSession.token_hash == self.hash_token(token),
-            GuestSession.revoked_at.is_(None),
-            GuestSession.expires_at > func.clock_timestamp(),
-        )
+        return update(GuestSession).where(GuestSession.token_hash == self.hash_token(token), self._active())
 
     def touch_active(self, token: str | None, idle_timeout_seconds: int) -> GuestSession | None:
         """Check access and renew the inactivity deadline in one database statement."""
