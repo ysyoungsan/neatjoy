@@ -61,6 +61,27 @@ def test_guest_reply_uses_only_recent_text_and_the_saved_question_once(client, t
     ]
 
 
+@pytest.mark.parametrize("response", [
+    "Both bathrooms are in good condition.",
+    "Could you just explain what affects the price?",
+    "I'd rather not describe their condition.",
+])
+def test_follow_up_includes_the_previous_question_and_visitor_response(client, turn, response):
+    question = "What condition are the two bathrooms in?"
+    turn.history[1].content_json["blocks"][0]["text"] = question
+    turn.customer_message.content_json["blocks"][0]["text"] = response
+
+    asyncio.run(JoyAgent(client).reply(turn, is_guest=False))
+
+    agent, messages = client.run.await_args.args
+    assert messages == [
+        {"role": "assistant", "content": question},
+        {"role": "user", "content": response},
+    ]
+    assert "Ask at most one question" in agent.instructions
+    assert "move on without rephrasing it" in agent.instructions
+
+
 @pytest.mark.parametrize("is_guest", [True, False])
 def test_service_and_pricing_claims_stay_in_chat_history(client, turn, is_guest):
     previous = "We offer grout detailing as an extra."
