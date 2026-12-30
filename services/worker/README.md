@@ -127,7 +127,7 @@ entry = HandlerRegistration(
 
 ## JobAttempt lease settings
 
-For Docker Compose, set these variables in `services/worker/.env` using the [example](.env.example). For direct Python runs, set them in the shell environment. Restart the Worker to apply changes.
+For Docker Compose, set these variables in the existing `infra/local/.env` using the [local template](../../infra/local/.env.example). Run `docker compose up -d worker` from `infra/local` to apply changes. For direct Python runs, set them in the shell environment.
 
 | Environment variable | Default in seconds | Purpose |
 | --- | ---: | --- |

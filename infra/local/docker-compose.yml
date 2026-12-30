@@ -24,9 +24,16 @@ services:
       SUPABASE_AUTH_TIMEOUT_SECONDS:
       GUEST_SESSION_IDLE_TIMEOUT_SECONDS:
       GUEST_SESSION_COOKIE_SECURE: ${GUEST_SESSION_COOKIE_SECURE:-false}
-    env_file:
-      - path: ../../services/api/.env
-        required: false
+      OPENAI_API_KEY:
+      JOY_MODEL:
+      JOY_HISTORY_LIMIT:
+      JOY_TIMEOUT_SECONDS:
+      JOY_MAX_OUTPUT_TOKENS:
+      JOY_MAX_TURNS:
+      JOY_MAX_RETRIES:
+      JOY_TRACING_DISABLED:
+      JOY_TRACE_INCLUDE_SENSITIVE_DATA:
+      JOY_STORE:
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -44,9 +51,20 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: *app-database-url
-    env_file:
-      - path: ../../services/worker/.env
-        required: false
+      OPENAI_API_KEY:
+      OPENAI_MODEL:
+      OPENAI_TIMEOUT_SECONDS:
+      OPENAI_MAX_RETRIES:
+      WORKER_POLL_INTERVAL_SECONDS:
+      WORKER_POLL_BATCH_SIZE:
+      WORKER_LEASE_DURATION_SECONDS:
+      WORKER_RENEWAL_INTERVAL_SECONDS:
+      WORKER_DATABASE_TIMEOUT_SECONDS:
+      WORKER_LIFECYCLE_TIMEOUT_SECONDS:
+      WORKER_CLAIM_MAX_RETRIES:
+      WORKER_CLAIM_RETRY_DELAY_SECONDS:
+      WORKER_RECONCILIATION_MAX_ATTEMPTS:
+      WORKER_RECONCILIATION_DELAY_SECONDS:
 
   alembic:
     profiles: [tools]

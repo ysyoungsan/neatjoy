@@ -12,7 +12,17 @@ python init-supabase-env.py
 docker compose up -d --wait supabase-studio supabase-mail
 ```
 
-The Python script creates the ignored `infra/local/.env` file with local database and Supabase credentials. On an existing setup, rerun it to add any missing credentials. The script preserves existing passwords and keys. Compose starts the dependencies and pulls the pinned images on the first run.
+The Python script uses [the local template](.env.example) to create the Git-ignored `infra/local/.env` and generate Supabase credentials. Rerunning it preserves existing values and adds missing application database role passwords. Compose starts the dependencies and pulls the pinned images on the first run.
+
+## Local settings
+
+Keep local Supabase, Flask, Joy and Worker settings in `infra/local/.env`. When upgrading an existing installation, keep its generated credentials and copy any custom settings from the old API or Worker files. Use the [template](.env.example) for optional overrides. Leave settings commented to use application defaults.
+
+Set `OPENAI_API_KEY` and `JOY_MODEL` together to enable Joy. The [Compose file](docker-compose.yml) passes the shared key to Flask and the Worker, and passes each service only its own settings. Shell variables take precedence, so clear stale overrides if a value differs from the file.
+
+After editing, run `docker compose config --quiet` to validate without printing credentials, then `docker compose up -d api` or `docker compose up -d worker` to apply changes to the affected service. Set production values separately in Railway.
+
+## Local services
 
 | Service | Local address |
 | --- | --- |

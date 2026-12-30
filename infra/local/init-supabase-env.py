@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 class LocalSupabaseEnv:
-    """Create local credentials or add missing application role passwords."""
+    """Initialise local Compose settings without rotating existing credentials."""
 
     def __init__(self, env_path: Path):
         self._env_path = env_path
@@ -48,28 +48,34 @@ class LocalSupabaseEnv:
             **database_roles,
         }
 
-        try:
-            file_descriptor = os.open(self._env_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            with self._env_path.open("a+", encoding="utf-8") as env_file:
-                env_file.seek(0)
-                existing = env_file.read()
-                names = {
-                    line.partition("=")[0].strip().removeprefix("export ")
-                    for line in existing.splitlines()
-                }
-                missing = "".join(
-                    f"{name}={value}\n" for name, value in database_roles.items() if name not in names
-                )
-                if missing:
-                    separator = "\n" if existing and not existing.endswith("\n") else ""
-                    env_file.write(separator + missing)
-            print("Updated infra/local/.env" if missing else "Keeping existing infra/local/.env")
-            return
+        template = Path(__file__).with_name(".env.example").read_text(encoding="utf-8")
+        descriptor = os.open(self._env_path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(descriptor, "r+", encoding="utf-8") as env_file:
+            existing = env_file.read()
+            content = existing or template
+            settings = {}
+            for line in content.splitlines():
+                key, separator, value = line.partition("=")
+                if separator:
+                    settings[key.strip().removeprefix("export ")] = value.strip()
 
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as env_file:
-            env_file.writelines(f"{name}={value}\n" for name, value in values.items())
-        print("Created infra/local/.env")
+            # Generate the JWT secret and its signed keys together on first setup.
+            generated = database_roles if any(settings.get(key) for key in values) else values
+            missing = {key: value for key, value in generated.items() if not settings.get(key)}
+            if not missing:
+                print("Keeping existing infra/local/.env")
+                return
+
+            lines = content.splitlines()
+            for index, line in enumerate(lines):
+                key = line.partition("=")[0].strip().removeprefix("export ")
+                if key in missing:
+                    lines[index] = f"{key}={missing.pop(key)}"
+            lines.extend(f"{key}={value}" for key, value in missing.items())
+            env_file.seek(0)
+            env_file.write("\n".join(lines) + "\n")
+            env_file.truncate()
+        print("Updated infra/local/.env" if existing else "Created infra/local/.env")
 
 
 if __name__ == "__main__":

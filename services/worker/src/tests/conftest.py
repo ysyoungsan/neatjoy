@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 import psycopg
 import pytest
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from psycopg import sql
 from sqlalchemy import create_engine, text, URL
 from sqlalchemy.orm import Session
@@ -21,12 +21,10 @@ from sqlalchemy.orm import Session
 def _local_app_url():
     project_root = Path(__file__).resolve().parents[4]
 
-    load_dotenv(
-        project_root / "infra" / "local" / ".env"
-    )
-
     password_variable = "LOCAL_SUPABASE_APP_PASSWORD"
-    password = os.environ.get(password_variable)
+    password = os.environ.get(password_variable) or dotenv_values(
+        project_root / "infra" / "local" / ".env"
+    ).get(password_variable)
     if not password:
         raise ValueError(f"Set {password_variable} in infra/local/.env")
 

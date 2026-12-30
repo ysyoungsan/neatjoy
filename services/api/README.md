@@ -46,7 +46,7 @@ docker compose -f infra/local/docker-compose.yml up --build --detach api
 
 ## Joy settings
 
-Joy is optional. For local Compose, copy [services/api/.env.example](.env.example) to the ignored `services/api/.env` and set both `OPENAI_API_KEY` and `JOY_MODEL`. Recreate the API container after changes. For a host-run API, set the same variables in the server process environment. Keep the key out of browser code and Git.
+Joy is optional. For local Compose, set both `OPENAI_API_KEY` and `JOY_MODEL` in the existing `infra/local/.env`. See the [local template](../../infra/local/.env.example) and [setup guide](../../infra/local/README.md#local-settings). Run `docker compose up -d api` from `infra/local` after changes. For a host-run API, set the same variables in the server process environment. Keep the key out of browser code and Git.
 
 Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) and [JoyAgent](src/agents/joy.py) as `joy_client` and `joy_agent` in `app.extensions` without making a model request.
 
