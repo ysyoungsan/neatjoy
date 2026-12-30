@@ -1,30 +1,12 @@
 from http import HTTPStatus
 
-from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
+from backend_core.services.guest_session_service import GuestSessionService
 from flask import Blueprint, Response, current_app, request
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.access import GuestSessionCookie
+
 blp = Blueprint("guest_session", __name__)
-
-
-class GuestSessionCookie:
-    """Keep the guest credential in a host-only cookie, out of response bodies."""
-
-    def __init__(self):
-        self.secure = current_app.config["GUEST_SESSION_COOKIE_SECURE"]
-        self.name = "__Host-neatjoy_guest" if self.secure else "neatjoy_guest"
-
-    @property
-    def token(self) -> str | None:
-        return request.cookies.get(self.name)
-
-    def set(self, response: Response, guest: GuestSessionAccess) -> None:
-        response.set_cookie(
-            self.name, guest.token, expires=guest.expires_at, secure=self.secure, httponly=True, samesite="Lax",
-        )
-
-    def clear(self, response: Response) -> None:
-        response.delete_cookie(self.name, secure=self.secure, httponly=True, samesite="Lax")
 
 
 class GuestSessionResource:

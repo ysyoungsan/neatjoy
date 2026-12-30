@@ -92,6 +92,20 @@ python -m pip install pytest
 python -m pytest -q tests
 ```
 
+## Protecting Flask endpoints
+
+Place one [Access decorator](src/access.py) directly below the Flask route decorator. The view receives a verified NeatJoy UUID as a keyword argument. Reserve these argument names for the caller's identity and give record IDs in the URL distinct names.
+
+| Decorator | Requirement | Argument |
+| --- | --- | --- |
+| `@Access.customer_required` | Email OTP and an existing customer | `customer_id` |
+| `@Access.business_owner_required` | Password and TOTP at `aal2` and an active business owner | `business_owner_id` |
+| `@Access.guest_or_customer_required` | An active guest session or a verified customer | Exactly one of `guest_session_id` or `customer_id` |
+
+The [conversation routes](src/resources/conversation.py) accept the verified ID through `**owner` and pass it to the service. For a single role, declare a keyword-only parameter such as `*, customer_id: UUID`. The business operation still checks the caller's access to the requested record.
+
+Each request checks credentials again. An explicit Authorization header takes precedence over a guest cookie even if verification fails. The decorators return `401` for missing or invalid credentials, `403` for insufficient permissions or cross-site browser requests, and `503` for unavailable authentication dependencies.
+
 ## Complete customer sign-in
 
 After Supabase verifies the customer's email OTP, call [`POST /auth/customer/sign-in/complete`](src/resources/authentication.py) with `Authorization: Bearer <access_token>`. Send the existing guest cookie if available. The email and identity come from Supabase.
@@ -124,7 +138,7 @@ On failure, Flask leaves the guest cookie intact. All responses use `Cache-Contr
 
 ## Conversations
 
-The [conversation routes](src/resources/conversation.py) pass one verified owner to [ConversationService](../../packages/backend_core/services/conversation_service.py). Guests first call `POST /guest-session` and send the resulting cookie. Successful guest requests refresh the cookie to the database expiry. Customers send `Authorization: Bearer <access_token>` after completing sign-in. An explicit Authorization header always takes precedence, even if verification fails.
+[ConversationService](../../packages/backend_core/services/conversation_service.py) scopes each operation to the verified owner. Guests first call `POST /guest-session` and send the resulting cookie. Successful guest requests refresh the cookie to the database expiry. Customers send `Authorization: Bearer <access_token>` after completing sign-in.
 
 | Request | Success | Result |
 | --- | --- | --- |

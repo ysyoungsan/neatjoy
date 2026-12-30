@@ -2,15 +2,12 @@ from http import HTTPStatus
 from uuid import UUID
 
 from backend_core.services.conversation_service import ConversationService
-from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
 from flask import Blueprint, Response, abort, current_app, g, request
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 
-from src.clients.supabase_auth_client import InvalidAccessToken, SupabaseAuthUnavailable
-from src.resources.authentication import AuthenticationResource
-from src.resources.guest_session import GuestSessionCookie
+from src.access import Access
 from src.schemas import ConversationQuery, HistoryQuery, MessageSubmission, PageQuery
 
 blp = Blueprint("conversations", __name__, url_prefix="/conversations")
@@ -24,8 +21,6 @@ class ConversationResource:
     def prepare_request() -> None:
         if request.method == "OPTIONS":
             return
-        if request.headers.get("Sec-Fetch-Site") == "cross-site":
-            abort(HTTPStatus.FORBIDDEN)
 
         request.max_content_length = current_app.config["CONVERSATION_MAX_REQUEST_BYTES"]
         if request.method == "POST" and request.args:
@@ -36,41 +31,10 @@ class ConversationResource:
             abort(HTTPStatus.SERVICE_UNAVAILABLE)
         g.conversations = service
 
-        # An explicit credential must never fall back to a guest cookie.
-        if "Authorization" in request.headers:
-            g.owner = {"customer_id": ConversationResource._require_customer()}
-        else:
-            g.guest = ConversationResource._require_guest()
-            g.owner = {"guest_session_id": g.guest.guest_session_id}
-
-    @staticmethod
-    def _require_customer() -> UUID:
-        token = AuthenticationResource.bearer_token()
-        auth = AuthenticationResource.service()
-        try:
-            return auth.require_customer(token)
-        except InvalidAccessToken:
-            abort(HTTPStatus.UNAUTHORIZED)
-        except PermissionError:
-            abort(HTTPStatus.FORBIDDEN)
-
-    @staticmethod
-    def _require_guest() -> GuestSessionAccess:
-        guests: GuestSessionService | None = current_app.extensions.get("guest_session_service")
-        if guests is None:
-            abort(HTTPStatus.SERVICE_UNAVAILABLE)
-        try:
-            return guests.require_guest_access(GuestSessionCookie().token)
-        except PermissionError:
-            abort(HTTPStatus.UNAUTHORIZED)
-
     @staticmethod
     @blp.after_request
     def prepare_response(response: Response) -> Response:
         response.headers["Cache-Control"] = "no-store"
-        guest = g.pop("guest", None)
-        if guest is not None and response.status_code < 300:
-            GuestSessionCookie().set(response, guest)
         return response
 
     @staticmethod
@@ -87,26 +51,29 @@ class ConversationResource:
 
     @staticmethod
     @blp.post("")
-    def create_conversation() -> tuple[dict, int]:
+    @Access.guest_or_customer_required
+    def create_conversation(**owner: UUID) -> tuple[dict, int]:
         ConversationResource._require_empty_body()
-        conversation = g.conversations.create_conversation(**g.owner)
+        conversation = g.conversations.create_conversation(**owner)
         return conversation.model_dump(mode="json"), HTTPStatus.CREATED
 
     @staticmethod
     @blp.get("")
-    def list_conversations() -> dict:
+    @Access.guest_or_customer_required
+    def list_conversations(**owner: UUID) -> dict:
         page = ConversationResource._page(ConversationQuery)
-        conversations = g.conversations.list_conversations(**g.owner, **page)
+        conversations = g.conversations.list_conversations(**owner, **page)
         return {"conversations": [item.model_dump(mode="json") for item in conversations]}
 
     @staticmethod
     @blp.post("/<uuid:conversation_id>/messages")
-    def submit_message(conversation_id: UUID) -> dict:
+    @Access.guest_or_customer_required
+    def submit_message(conversation_id: UUID, **owner: UUID) -> dict:
         if not request.is_json:
             abort(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
         submission = MessageSubmission.model_validate_json(request.get_data())
         try:
-            message = g.conversations.submit_message(conversation_id, **g.owner, **submission.model_dump())
+            message = g.conversations.submit_message(conversation_id, **owner, **submission.model_dump())
         except ValueError:
             # The conversation is closed, the key conflicts or the reply target is unavailable.
             abort(HTTPStatus.CONFLICT)
@@ -114,16 +81,18 @@ class ConversationResource:
 
     @staticmethod
     @blp.get("/<uuid:conversation_id>/messages")
-    def get_history(conversation_id: UUID) -> dict:
+    @Access.guest_or_customer_required
+    def get_history(conversation_id: UUID, **owner: UUID) -> dict:
         page = ConversationResource._page(HistoryQuery)
-        history = g.conversations.get_history(conversation_id, **g.owner, **page)
+        history = g.conversations.get_history(conversation_id, **owner, **page)
         return history.model_dump(mode="json")
 
     @staticmethod
     @blp.post("/<uuid:conversation_id>/close")
-    def close_conversation(conversation_id: UUID) -> dict:
+    @Access.guest_or_customer_required
+    def close_conversation(conversation_id: UUID, **owner: UUID) -> dict:
         ConversationResource._require_empty_body()
-        conversation = g.conversations.close_conversation(conversation_id, **g.owner)
+        conversation = g.conversations.close_conversation(conversation_id, **owner)
         return conversation.model_dump(mode="json")
 
     @staticmethod
@@ -143,7 +112,6 @@ class ConversationResource:
 
     @staticmethod
     @blp.errorhandler(SQLAlchemyError)
-    @blp.errorhandler(SupabaseAuthUnavailable)
     def unavailable(error: Exception) -> tuple[dict, int]:
         current_app.logger.warning("Conversation service dependency unavailable.")
         return {"error": "Service Unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE
