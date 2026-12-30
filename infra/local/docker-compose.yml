@@ -1,6 +1,7 @@
 name: neatjoy-local
 
 x-supabase-public-url: &supabase-public-url http://127.0.0.1:55321
+x-supabase-internal-url: &supabase-internal-url http://supabase-gateway:8000
 x-supabase-postgres-image: &supabase-postgres-image public.ecr.aws/supabase/postgres:17.12.0.006
 x-app-database-url: &app-database-url postgresql+psycopg://neatjoy_app:${LOCAL_SUPABASE_APP_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
 
@@ -14,6 +15,8 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: *app-database-url
+      SUPABASE_URL: *supabase-internal-url
+      SUPABASE_ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY:?Run python init-supabase-env.py from infra/local}
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -78,6 +81,19 @@ services:
       timeout: 5s
       retries: 20
 
+  # Auth fetches email templates over HTTP on the Compose network.
+  supabase-auth-templates:
+    image: python:3.13-slim
+    user: "65534:65534"
+    command: ["python", "-m", "http.server", "8000", "--directory", "/templates"]
+    volumes:
+      - ./supabase/templates:/templates:ro
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/otp.html', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   supabase-auth:
     image: public.ecr.aws/supabase/gotrue:v2.199.0
     depends_on:
@@ -85,6 +101,8 @@ services:
         condition: service_healthy
       supabase-mail:
         condition: service_started
+      supabase-auth-templates:
+        condition: service_healthy
     environment:
       GOTRUE_API_HOST: 0.0.0.0
       GOTRUE_API_PORT: 9999
@@ -98,7 +116,16 @@ services:
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
       GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
-      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
+      GOTRUE_MAILER_OTP_LENGTH: 6
+      GOTRUE_MAILER_OTP_EXP: 600
+      GOTRUE_MAILER_TEMPLATES_CONFIRMATION: &otp-template http://supabase-auth-templates:8000/otp.html
+      GOTRUE_MAILER_TEMPLATES_MAGIC_LINK: *otp-template
+      GOTRUE_MAILER_SUBJECTS_CONFIRMATION: &otp-subject "Your NeatJoy sign-in code"
+      GOTRUE_MAILER_SUBJECTS_MAGIC_LINK: *otp-subject
+      GOTRUE_MFA_TOTP_ENROLL_ENABLED: "true"
+      GOTRUE_MFA_TOTP_VERIFY_ENABLED: "true"
       GOTRUE_SMTP_HOST: supabase-mail
       GOTRUE_SMTP_PORT: 1025
       GOTRUE_SMTP_ADMIN_EMAIL: dev@neatjoy.test
@@ -205,7 +232,7 @@ services:
       PG_META_CRYPTO_KEY: ${LOCAL_SUPABASE_META_CRYPTO_KEY}
       DEFAULT_ORGANIZATION_NAME: NeatJoy
       DEFAULT_PROJECT_NAME: NeatJoy Local
-      SUPABASE_URL: http://supabase-gateway:8000
+      SUPABASE_URL: *supabase-internal-url
       SUPABASE_PUBLIC_URL: *supabase-public-url
       SUPABASE_ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY}
       SUPABASE_SERVICE_KEY: ${LOCAL_SUPABASE_SERVICE_ROLE_KEY}

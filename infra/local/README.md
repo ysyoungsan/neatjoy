@@ -17,9 +17,19 @@ The Python script creates the ignored `infra/local/.env` file with local databas
 | Service | Local address |
 | --- | --- |
 | PostgreSQL | `127.0.0.1:55322` |
+| Auth API | `http://127.0.0.1:55321/auth/v1` |
 | Storage API | `http://127.0.0.1:55321/storage/v1` |
 | Studio | [http://127.0.0.1:55323](http://127.0.0.1:55323) |
 | Mailpit | [http://127.0.0.1:55324](http://127.0.0.1:55324) |
+
+## Local Supabase Auth
+
+From `infra/local`, run `docker compose up -d --wait supabase-gateway` to start Auth and its dependencies. Compose supplies the API container with `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Keep the service role key out of the application and browser.
+
+- **Customers** request an email code through `POST /auth/v1/otp`. Read the six-digit code in [Mailpit](http://127.0.0.1:55324) and submit it with the email address and `type: "email"` to `POST /auth/v1/verify`. Codes expire after 10 minutes. Both first and repeat sign-ins use the [same template](supabase/templates/otp.html), served only inside Compose.
+- **Business owners** use a manually provisioned account with a password and an enrolled authenticator app. Password sign-in gives `aal1`. A successful TOTP challenge gives `aal2`. Before granting owner access, Flask must verify both sign-in methods and match the Auth user ID to an active `BusinessOwner`.
+
+Use synthetic accounts for testing. Supabase Auth does not create NeatJoy customer or owner records. Never put passwords, codes or tokens in Joy messages.
 
 ## Verify the stack
 
