@@ -25,14 +25,6 @@ def create_app() -> Flask:
     auth_config = SupabaseAuthConfig.from_env()
     guest_config = GuestSessionConfig.from_env()
     joy_config = JoyConfig.from_env()
-    if joy_config is not None:
-        from src.agents.joy import JoyAgent
-        from src.clients.joy_client import JoyClient
-
-        joy_client = JoyClient(joy_config)
-        app.extensions["joy_client"] = joy_client
-        app.extensions["joy_agent"] = JoyAgent(joy_client)
-
     app.config["GUEST_SESSION_COOKIE_SECURE"] = guest_config.cookie_secure
     database_url = os.getenv("DATABASE_URL", "").strip()
     database = Database(Database.create_engine(database_url)) if database_url else None
@@ -43,6 +35,18 @@ def create_app() -> Flask:
         app.extensions["guest_session_service"] = GuestSessionService(
             database.session, idle_timeout_seconds=guest_config.idle_timeout_seconds,
         )
+
+    if joy_config is not None:
+        from src.agents.joy import JoyAgent
+        from src.clients.joy_client import JoyClient
+        from src.services.joy_service import JoyService
+
+        joy_client = JoyClient(joy_config)
+        joy_agent = JoyAgent(joy_client)
+        app.extensions["joy_client"] = joy_client
+        app.extensions["joy_agent"] = joy_agent
+        if database is not None:
+            app.extensions["joy_service"] = JoyService(app.extensions["conversation_service"], joy_agent)
 
     if auth_config is not None:
         auth_client = SupabaseAuthClient(auth_config)

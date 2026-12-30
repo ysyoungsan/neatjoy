@@ -1,0 +1,98 @@
+from datetime import UTC, datetime
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from agents.exceptions import ModelBehaviorError
+from openai import OpenAIError
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend_core.repositories.message import MessageConflict
+from backend_core.schemas.conversation import ConversationTurn, JoyReply, MessageResult, PendingTurn
+from backend_core.services.conversation_service import ConversationService
+from src.agents.joy import JoyAgent
+from src.services.joy_service import JoyService, JoyUnavailable
+
+
+CHAT_ID = uuid4()
+SUBMISSION = {"text": "Hello", "client_message_key": "first", "reply_to_message_id": uuid4()}
+
+
+@pytest.fixture
+def conversations():
+    question = MessageResult(
+        id=uuid4(), conversation_id=CHAT_ID, sequence_no=2, role="customer",
+        content_json={"blocks": [{"type": "text", "text": SUBMISSION["text"]}]},
+        client_message_key=SUBMISSION["client_message_key"], reply_to_message_id=SUBMISSION["reply_to_message_id"],
+        created_at=datetime.now(UTC),
+    )
+    answer = MessageResult(
+        id=uuid4(), conversation_id=CHAT_ID, sequence_no=3, role="assistant",
+        content_json={"blocks": [{"type": "text", "text": "Welcome"}], "action": "none"},
+        client_message_key=None, reply_to_message_id=question.id, created_at=datetime.now(UTC),
+    )
+    conversations = Mock(spec=ConversationService)
+    conversations.start_turn.return_value = PendingTurn(history=[question])
+    conversations.save_assistant_reply.return_value = ConversationTurn(
+        customer_message=question, assistant_message=answer,
+    )
+    return conversations
+
+
+@pytest.fixture
+def agent():
+    agent = Mock(spec=JoyAgent)
+    agent.history_limit = 7
+    agent.reply.return_value = JoyReply(text="Hello there", action="none")
+    return agent
+
+
+@pytest.mark.parametrize("guest", [True, False])
+def test_submit_returns_the_persisted_turn_and_replays_without_generation(conversations, agent, guest):
+    service = JoyService(conversations, agent)
+    owner = {"guest_session_id": uuid4() if guest else None, "customer_id": None if guest else uuid4()}
+    pending = conversations.start_turn.return_value
+    saved = conversations.save_assistant_reply.return_value
+
+    # A concurrent caller may have committed a different reply first.
+    assert service.submit_message(CHAT_ID, **SUBMISSION, **owner) is saved
+    conversations.start_turn.assert_called_once_with(CHAT_ID, **SUBMISSION, **owner, history_limit=7)
+    conversations.start_turn.return_value = saved
+    assert service.submit_message(CHAT_ID, **SUBMISSION, **owner) is saved
+    agent.reply.assert_awaited_once_with(pending, is_guest=guest)
+    conversations.save_assistant_reply.assert_called_once_with(
+        CHAT_ID, pending.customer_message.id, reply=agent.reply.return_value, **owner,
+    )
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, OpenAIError, ModelBehaviorError, ValueError])
+def test_generation_failure_leaves_the_message_pending_for_an_explicit_retry(conversations, agent, failure):
+    service = JoyService(conversations, agent)
+    request = dict(SUBMISSION, customer_id=uuid4())
+    agent.reply.side_effect = [failure("private details"), agent.reply.return_value]
+
+    with pytest.raises(JoyUnavailable) as error:
+        service.submit_message(CHAT_ID, **request)
+    assert "private details" not in str(error.value)
+    agent.reply.assert_awaited_once()
+    conversations.save_assistant_reply.assert_not_called()
+
+    assert service.submit_message(CHAT_ID, **request) is conversations.save_assistant_reply.return_value
+    assert conversations.start_turn.call_count == 2
+    assert agent.reply.await_count == 2
+    conversations.save_assistant_reply.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [PermissionError, MessageConflict, SQLAlchemyError])
+@pytest.mark.parametrize("operation", ["start_turn", "save_assistant_reply"])
+def test_conversation_errors_propagate_without_retry(conversations, agent, operation, failure):
+    service = JoyService(conversations, agent)
+    getattr(conversations, operation).side_effect = failure("Conversation unavailable")
+    with pytest.raises(failure):
+        service.submit_message(CHAT_ID, **SUBMISSION, guest_session_id=uuid4())
+    if operation == "start_turn":
+        agent.reply.assert_not_awaited()
+        conversations.save_assistant_reply.assert_not_called()
+    else:
+        agent.reply.assert_awaited_once()
+        conversations.save_assistant_reply.assert_called_once()

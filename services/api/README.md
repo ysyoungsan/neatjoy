@@ -50,7 +50,11 @@ Joy is optional. For local Compose, copy [services/api/.env.example](.env.exampl
 
 Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) and [JoyAgent](src/agents/joy.py) as `joy_client` and `joy_agent` in `app.extensions` without making a model request.
 
-Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply(turn, is_guest=...)` method takes a saved pending turn and the caller’s verified guest status. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py). Only guests can receive the `request_sign_in` action. The conversation endpoint still only saves messages.
+Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply(turn, is_guest=...)` method takes a saved pending turn and the caller’s verified guest status. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py). Only guests can receive the `request_sign_in` action.
+
+With Joy and the database configured, Flask also registers [JoyService](src/services/joy_service.py) as `app.extensions["joy_service"]`. Its `submit_message()` method commits the customer message, runs Joy outside the transaction and returns the saved message pair. The HTTP endpoint still only saves customer messages.
+
+If generation fails, `JoyUnavailable` leaves the message pending. Retry with the same conversation, `client_message_key`, text and reply target. Completed turns replay without calling Joy. Concurrent retries can both invoke Joy, but the first committed reply wins.
 
 | Optional setting | Default | Meaning |
 | --- | ---: | --- |

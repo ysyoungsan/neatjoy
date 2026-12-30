@@ -13,6 +13,7 @@ from src.agents.joy import JoyAgent
 from src.app import create_app
 from src.clients.joy_client import JoyClient
 from src.config import JoyConfig
+from src.services.joy_service import JoyService
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +37,16 @@ def test_api_runs_without_joy():
     app = create_app()
     assert "joy_client" not in app.extensions
     assert "joy_agent" not in app.extensions
+    assert "joy_service" not in app.extensions
     assert app.test_client().get("/health").status_code == 200
+
+
+def test_joy_service_requires_both_database_and_joy_settings(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://localhost/postgres")
+    assert "joy_service" not in create_app().extensions
+    monkeypatch.setenv("OPENAI_API_KEY", "test-joy-key")
+    monkeypatch.setenv("JOY_MODEL", "test-model")
+    assert isinstance(create_app().extensions["joy_service"], JoyService)
 
 
 @pytest.mark.parametrize("missing", ["OPENAI_API_KEY", "JOY_MODEL"])
@@ -76,6 +86,7 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
     client = app.extensions["joy_client"]
     assert isinstance(client, JoyClient)
     assert isinstance(app.extensions["joy_agent"], JoyAgent)
+    assert "joy_service" not in app.extensions
     assert app.extensions["joy_agent"] is not other.extensions["joy_agent"]
     assert client.config.model == "test-model"
     assert other.extensions["joy_client"].config.model == "another-model"

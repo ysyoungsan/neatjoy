@@ -15,6 +15,10 @@ class JoyAgent:
         if "{visitor}" not in self._instructions:
             raise ValueError("Joy's instructions must include the {visitor} placeholder")
 
+    @property
+    def history_limit(self) -> int:
+        return self._client.config.history_limit
+
     async def reply(self, turn: PendingTurn, *, is_guest: bool) -> JoyReply:
         """The caller supplies the verified visitor status separately from the conversation."""
         if type(is_guest) is not bool:
@@ -38,7 +42,7 @@ class JoyAgent:
 
         messages: list[TResponseInputItem] = []
         last_sequence = 0
-        for message in turn.history[-self._client.config.history_limit:]:
+        for message in turn.history[-self.history_limit:]:
             if message.conversation_id != current.conversation_id or message.sequence_no <= last_sequence:
                 raise ValueError("Joy requires ordered messages from one conversation")
             messages.append({
