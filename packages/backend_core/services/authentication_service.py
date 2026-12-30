@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.repositories.customer import CustomerRepository
+from backend_core.repositories.guest_session import GuestSessionRepository
 from backend_core.schemas.authentication import VerifiedIdentity
 
 
@@ -23,11 +24,16 @@ class AuthenticationService:
             raise PermissionError("Customer email verification required")
         return identity
 
-    def complete_customer_sign_in(self, access_token: str, *, name: str | None = None) -> UUID:
-        """Only explicit sign-in can create a customer profile."""
+    def complete_customer_sign_in(
+        self, access_token: str, *, name: str | None = None, guest_token: str | None = None,
+    ) -> UUID:
+        """Create or find the customer and transfer their guest history atomically."""
         identity = self._customer_identity(access_token)
         with self._session_factory() as session, session.begin():
-            return CustomerRepository(session).get_or_create(identity, name=name).id
+            customer = CustomerRepository(session).get_or_create(identity, name=name)
+            if guest_token is not None:
+                GuestSessionRepository(session).transfer_conversations(guest_token=guest_token, customer_id=customer.id)
+            return customer.id
 
     def require_customer(self, access_token: str) -> UUID:
         identity = self._customer_identity(access_token)

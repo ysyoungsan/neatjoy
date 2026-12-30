@@ -52,11 +52,15 @@ When the database and Auth are configured, Flask registers [AuthenticationServic
 
 | Method | Required sign-in | Result |
 | --- | --- | --- |
-| `complete_customer_sign_in(token, name=...)` | Email OTP | Returns `Customer.id`. A new customer needs a name. |
+| `complete_customer_sign_in(token, name=..., guest_token=...)` | Email OTP | Returns `Customer.id`. A new customer needs a name. |
 | `require_customer(token)` | Email OTP | Returns an existing `Customer.id` without creating a profile. |
 | `require_business_owner(token)` | Password and TOTP at `aal2` | Returns the active `BusinessOwner.id` for the verified Auth user. |
 
 Use the returned ID in backend operations. Each operation still checks access to the requested record.
+
+For sign-in from Joy, pass the opaque guest token when available. The service matches its SHA-256 digest to an unexpired, unrevoked guest session. It transfers all open and closed conversations from that session to the verified customer, preserving each status and message. Customer creation, transfer and guest session revocation commit together.
+
+An absent, unknown, expired or revoked guest token allows normal customer sign-in without transferring any history. A retry cannot transfer the same conversations again.
 
 | Environment variable | Host-run API |
 | --- | --- |

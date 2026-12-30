@@ -186,6 +186,6 @@ def test_authentication_service_verifies_before_opening_a_session(monkeypatch, c
     service = app.extensions["authentication_service"]
     assert isinstance(service, AuthenticationService)
     with pytest.raises(error):
-        service.complete_customer_sign_in(token(), name="Alex")
+        service.complete_customer_sign_in(token(), name="Alex", guest_token="guest")
     provider.assert_called_once()
     sessions.assert_not_called()
