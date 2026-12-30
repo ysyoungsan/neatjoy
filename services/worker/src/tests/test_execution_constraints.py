@@ -1,4 +1,4 @@
-"""Post-migration PostgreSQL checks through revision 636df00f59ee.
+"""Post-migration PostgreSQL checks for the current schema.
 
 Use the existing neatjoy_app / rollback-isolated db_session fixture.
 These tests intentionally write directly to test-owned rows to exercise
@@ -49,15 +49,23 @@ ERROR_DETAILS = {
 }
 
 
-def test_recovery_action_removed_from_registry():
-    assert "RecoveryAction" not in models.__all__
-    assert not hasattr(models, "RecoveryAction")
-    assert "neatjoy.recovery_actions" not in models.Base.metadata.tables
+RETIRED_MODELS = {
+    "RecoveryAction": "neatjoy.recovery_actions",
+    "GuestTicketAccess": "neatjoy.guest_ticket_access",
+}
 
 
-def test_recovery_actions_table_removed_postgresql(db_session):
+@pytest.mark.parametrize("model,table", RETIRED_MODELS.items())
+def test_retired_models_absent_from_registry(model, table):
+    assert model not in models.__all__
+    assert not hasattr(models, model)
+    assert table not in models.Base.metadata.tables
+
+
+@pytest.mark.parametrize("table", RETIRED_MODELS.values())
+def test_retired_tables_absent_from_postgresql(db_session, table):
     with db_session.begin():
-        assert db_session.scalar(text("SELECT to_regclass('neatjoy.recovery_actions')")) is None
+        assert db_session.scalar(text("SELECT to_regclass(:table)"), {"table": table}) is None
 
 
 # Check the actual installed constraints, not the ORM metadata alone.

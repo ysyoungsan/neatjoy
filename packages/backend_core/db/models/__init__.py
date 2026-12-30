@@ -7,7 +7,6 @@ from .conversation import Conversation
 from .customer import Customer
 from .customer_property import CustomerProperty
 from .feedback import Feedback
-from .guest_ticket_access import GuestTicketAccess
 from .input_request import InputRequest
 from .job import Job
 from .job_attempt import JobAttempt
@@ -38,7 +37,6 @@ __all__ = [
     "Customer",
     "CustomerProperty",
     "Feedback",
-    "GuestTicketAccess",
     "InputRequest",
     "Job",
     "JobAttempt",
