@@ -11,6 +11,8 @@ from .workflow import Contract, Key
 
 
 BookingRevision = Annotated[int, Field(ge=0)]
+ChangeOperation = Literal["set", "clear"]
+ChangeScope = Literal["draft", "booking", "bathroom"]
 
 
 class BookingDraftChange(Contract):
@@ -18,8 +20,8 @@ class BookingDraftChange(Contract):
 
     model_config = ConfigDict(allow_inf_nan=False)
 
-    operation: Literal["set", "clear"]
-    scope: Literal["draft", "booking", "bathroom"]
+    operation: ChangeOperation
+    scope: ChangeScope
     key: Key | MISSING = MISSING
     bathroom_index: BathroomIndex | MISSING = MISSING
     value: RuleValue | BathroomAssessment | MISSING = MISSING

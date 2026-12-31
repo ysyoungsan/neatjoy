@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 from uuid import uuid4
 
 import pytest
@@ -335,7 +335,8 @@ def test_guest_can_retry_generation_and_replay_the_saved_pair(client, turn, capl
     assert retry.status_code == replay.status_code == 200
     assert retry.json == replay.json == turn.model_dump(mode="json")
     assert retry.json["assistant_message"]["content_json"]["action"] == "request_sign_in"
-    assert agent.reply.await_args_list == [call(pending, is_guest=True)] * 2
+    assert agent.reply.await_args_list == [call(pending, is_guest=True, booking=ANY)] * 2
+    assert agent.reply.await_args_list[0].kwargs["booking"] is not agent.reply.await_args_list[1].kwargs["booking"]
     chats.save_assistant_reply.assert_called_once()
 
 

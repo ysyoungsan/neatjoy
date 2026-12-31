@@ -21,7 +21,9 @@ class JoyClient:
         ) as client:
             run_config = RunConfig(
                 model=OpenAIResponsesModel(model=config.model, openai_client=client),
-                model_settings=ModelSettings(max_tokens=config.max_output_tokens, store=config.store),
+                model_settings=ModelSettings(
+                    max_tokens=config.max_output_tokens, store=config.store, parallel_tool_calls=False,
+                ),
                 tracing_disabled=config.tracing_disabled,
                 trace_include_sensitive_data=config.trace_include_sensitive_data,
             )

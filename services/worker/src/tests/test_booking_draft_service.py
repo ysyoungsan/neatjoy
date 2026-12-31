@@ -38,6 +38,36 @@ def _edit(revision, key, value):
     return BookingDraftUpdate(booking_revision=revision, changes=[_set_field(key, value)])
 
 
+def test_booking_tools_use_the_current_owners_location_and_reject_a_stale_estimate(sessions, booking_configuration):
+    customer_id = _customer(sessions)
+    service = ConversationService(sessions)
+    chat = service.create_conversation(customer_id=customer_id)
+    with sessions() as session, session.begin():
+        published = _publish(session, booking_configuration)
+        first = _saved_property(session, customer_id).id
+        second = _saved_property(session, customer_id, "2 Test St", postcode="2001").id
+    with pytest.raises(PermissionError):
+        service.get_booking_context(chat.id, booking_revision=0, customer_id=_customer(sessions))
+    assert service.get_booking_context(chat.id, customer_id=customer_id, booking_revision=0).location is None
+    service.select_property(chat.id, customer_id=customer_id, customer_property_id=first, booking_revision=0)
+    request = dict(customer_id=customer_id, text="How much?", client_message_key="price")
+    pending = service.start_turn(chat.id, **request)
+    context = service.get_booking_context(chat.id, customer_id=customer_id, booking_revision=pending.booking_revision)
+    assert context.configuration == published and context.location == ("AU", "2000")
+
+    service.select_property(chat.id, customer_id=customer_id, customer_property_id=second, booking_revision=1)
+    with pytest.raises(BookingRevisionConflict):
+        service.get_booking_context(chat.id, customer_id=customer_id, booking_revision=1)
+    with pytest.raises(BookingRevisionConflict):
+        service.save_assistant_reply(
+            chat.id, pending.customer_message.id, customer_id=customer_id, expected_booking_revision=1,
+            reply=JoyReply(text="Estimate for previous address", action="none"),
+        )
+    retry = service.start_turn(chat.id, **request)
+    assert retry.history == [pending.customer_message] and retry.booking_revision == 2
+    assert service.get_booking_context(chat.id, customer_id=customer_id, booking_revision=2).location == ("AU", "2001")
+
+
 def test_turn_saves_one_batch_and_replays_without_restoring_discarded_data(sessions, booking_configuration, owner):
     with sessions() as session, session.begin():
         _publish(session, booking_configuration)

@@ -5,7 +5,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, ConversationRepository
+from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, BookingRevisionConflict, ConversationRepository
 from backend_core.repositories.customer import CustomerRepository
 from backend_core.repositories.message import MessageRepository
 from backend_core.schemas.booking_draft import BookingDraftUpdate
@@ -21,7 +21,7 @@ from backend_core.schemas.conversation import (
     PropertySelection,
 )
 from backend_core.schemas.property import PropertyRegistration
-from backend_core.services.booking_draft_service import BookingDraftService
+from backend_core.services.booking_draft_service import BookingContext, BookingDraftService
 
 
 class ConversationService:
@@ -116,9 +116,18 @@ class ConversationService:
                 selected_customer_property_id=turn.conversation.selected_customer_property_id,
             )
 
+    def get_booking_context(
+        self, conversation_id: UUID, *, booking_revision: int,
+        customer_id: UUID | None = None, guest_session_id: UUID | None = None,
+    ) -> BookingContext:
+        """Read once on the first booking tool call. Release the session before Joy continues."""
+        with self._session_factory() as session, session.begin():
+            drafts = BookingDraftService(session, customer_id=customer_id, guest_session_id=guest_session_id)
+            return drafts.get_context(conversation_id, expected_revision=booking_revision)
+
     def save_assistant_reply(
         self, conversation_id: UUID, customer_message_id: UUID, *, reply: JoyReply,
-        booking_update: BookingDraftUpdate | None = None,
+        booking_update: BookingDraftUpdate | None = None, expected_booking_revision: int | None = None,
         customer_id: UUID | None = None, guest_session_id: UUID | None = None,
     ) -> ConversationTurn:
         """Commit the first reply and its staged changes together. Replays are read-only."""
@@ -130,9 +139,13 @@ class ConversationService:
             turn = messages.save_assistant_reply(
                 conversation_id, customer_message_id, content_json=content,
             )
-            if not turn.replayed and booking_update is not None:
-                drafts = BookingDraftService(session, customer_id=customer_id, guest_session_id=guest_session_id)
-                drafts.update(conversation_id, booking_update)
+            if not turn.replayed:
+                revision = turn.conversation.booking_revision
+                if expected_booking_revision is not None and revision != expected_booking_revision:
+                    raise BookingRevisionConflict("Booking revision mismatch")
+                if booking_update is not None:
+                    drafts = BookingDraftService(session, customer_id=customer_id, guest_session_id=guest_session_id)
+                    drafts.update(conversation_id, booking_update)
             return ConversationTurn(customer_message=turn.customer, assistant_message=turn.reply)
 
     def get_history(

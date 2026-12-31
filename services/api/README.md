@@ -48,7 +48,7 @@ docker compose -f infra/local/docker-compose.yml up --build --detach api
 
 Joy is optional. For local Compose, set both `OPENAI_API_KEY` and `JOY_MODEL` in the existing `infra/local/.env`. See the [local template](../../infra/local/.env.example) and [setup guide](../../infra/local/README.md#local-settings). Run `docker compose up -d api` from `infra/local` after changes. For a host-run API, set the same variables in the server process environment. Keep the key out of browser code and Git.
 
-Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) and [JoyAgent](src/agents/joy.py) as `joy_client` and `joy_agent` in `app.extensions` without making a model request.
+Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports function calling and structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) and [JoyAgent](src/agents/joy.py) as `joy_client` and `joy_agent` in `app.extensions` without making a model request.
 
 Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply(turn, is_guest=...)` method takes a saved pending turn and the caller’s verified guest status. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py). Only guests can receive the `request_sign_in` action.
 
@@ -59,13 +59,26 @@ With Joy and the database configured, Flask registers [JoyService](src/services/
 | `JOY_HISTORY_LIMIT` | 20 | Maximum number of recent messages sent to Joy, including the current message. |
 | `JOY_TIMEOUT_SECONDS` | 30 | Time limit for the whole run in seconds. |
 | `JOY_MAX_OUTPUT_TOKENS` | 1024 | Output token limit per model call. |
-| `JOY_MAX_TURNS` | 1 | Maximum model calls within one agent run. |
+| `JOY_MAX_TURNS` | 5 | Maximum model calls per run. Minimum 2 so Joy can read a tool result and reply. |
 | `JOY_MAX_RETRIES` | 0 | Automatic HTTP retries per OpenAI request. Zero disables retries. |
 | `JOY_TRACING_DISABLED` | `true` | Set to `false` to enable SDK tracing. |
 | `JOY_TRACE_INCLUDE_SENSITIVE_DATA` | `false` | Allow model and tool inputs and outputs in enabled traces. |
 | `JOY_STORE` | `false` | Request OpenAI response storage for later retrieval. |
 
 When Joy is enabled, Flask [validates these settings](src/config.py) at startup. Use a non-negative integer for retries, positive integers for the other limits and `true` or `false` for the switches. Keep sensitive tracing and response storage off for private conversations. Conversation retries use the original `client_message_key`.
+
+### Joy booking tools
+
+[JoyService](src/services/joy_service.py) binds [four tools](src/agents/tools/booking.py) to the verified visitor and conversation for one run. They share a snapshot of the published service, assessment and pricing rules, loaded on first use. Until all three are published, the tools return `unavailable`. General chat needs no booking configuration.
+
+| Tool | Behaviour |
+| --- | --- |
+| `list_services` | Returns the published service descriptions, scope and offered frequencies. |
+| `get_booking_progress` | Returns current selections, missing details and applicable unanswered questions. |
+| `update_booking_draft` | Validates and stages explicit changes. The edits and reply save together. |
+| `estimate_price` | Returns an indicative amount and currency for a complete, eligible draft that needs no owner review. |
+
+Guests and customers can request estimates. A selected property supplies the postcode. Otherwise Joy uses a postcode the visitor supplied in recent messages. It is used for the estimate only. Property selection, registration and formal confirmation remain separate customer actions. The tools cannot create a Ticket or issue a Quote.
 
 ## Response format
 
@@ -213,7 +226,7 @@ On success, the response is a [ConversationTurn](../../packages/backend_core/sch
 
 After a timeout or `503`, retry the same conversation, key, text and reply target. An unanswered message resumes with the latest booking draft. A completed turn returns the saved pair without calling Joy again, even after closure. Simultaneous retries can both invoke Joy. Only the first successful reply and its booking edits are saved, in one transaction.
 
-The server manages the draft and revision. If the booking changes while Joy prepares an edit, the API returns `409` and leaves the question unanswered. Refresh the conversation before retrying the original submission.
+The server manages the draft and revision. If the booking changes while Joy prepares an edit, progress report or estimate, the API returns `409` and leaves the question unanswered. Refresh the conversation before retrying the original submission.
 
 | Status | Meaning |
 | --- | --- |

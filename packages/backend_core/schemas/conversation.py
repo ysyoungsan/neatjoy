@@ -1,14 +1,17 @@
 """Conversation data safe to return after the database session closes."""
 
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator
 
 from .booking import BookingDraft
-from .booking_draft import BookingDraftChange, BookingDraftUpdate, BookingRevision
+from .booking_draft import BookingDraftChange, BookingDraftUpdate, BookingProgress, BookingRevision
 from .workflow import Contract
+
+if TYPE_CHECKING:
+    from backend_core.services.booking_draft_service import BookingContext
 
 
 class ConversationSummary(Contract):
@@ -57,6 +60,22 @@ class MessageResult(Contract):
     reply_to_message_id: UUID | None
     created_at: datetime
 
+    @property
+    def text(self) -> str:
+        blocks = self.content_json.get("blocks")
+        if not isinstance(blocks, list) or not blocks:
+            raise ValueError("Message has no content blocks")
+        parts = []
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(text)
+        if not parts:
+            raise ValueError("Message has no readable text")
+        return "\n".join(parts)
+
 
 class ConversationHistory(Contract):
     conversation: ConversationSummary
@@ -92,10 +111,19 @@ class PendingTurn(Contract):
     def customer_message(self) -> MessageResult:
         return self.history[-1]
 
-    def stage_booking_changes(self, changes: list[BookingDraftChange]) -> None:
-        """Collect trusted tool edits against the revision read when this run started."""
+    def stage_booking_changes(
+        self, changes: list[BookingDraftChange], *, context: "BookingContext | None" = None,
+    ) -> BookingProgress | None:
+        """Preview the combined batch before replacing previously accepted edits."""
+        if not changes:
+            raise ValueError("A booking change is required")
         staged = self._booking_update.changes if self._booking_update else []
-        self._booking_update = BookingDraftUpdate(booking_revision=self.booking_revision, changes=staged + changes)
+        update = BookingDraftUpdate(booking_revision=self.booking_revision, changes=staged + changes)
+        progress = None
+        if context is not None:
+            progress = context.evaluate(self.booking_draft or BookingDraft(), self.booking_revision, update.changes)
+        self._booking_update = update
+        return progress
 
     @property
     def booking_update(self) -> BookingDraftUpdate | None:

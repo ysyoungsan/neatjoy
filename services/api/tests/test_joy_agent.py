@@ -98,7 +98,7 @@ def test_service_and_pricing_claims_stay_in_chat_history(client, turn, is_guest)
     assert [message["content"] for message in messages] == [previous, question]
     assert previous not in agent.instructions and question not in agent.instructions
     assert "Never suggest or confirm unverified options" in agent.instructions
-    assert "Never imply they affect the price" in agent.instructions
+    assert "Never calculate a price" in agent.instructions
 
 
 def test_visitor_status_is_per_turn_and_signed_in_customers_cannot_be_asked_to_sign_in(client, turn):

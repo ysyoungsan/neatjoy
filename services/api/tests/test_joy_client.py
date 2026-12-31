@@ -63,6 +63,7 @@ def test_partial_configuration_fails_at_startup(configured, monkeypatch, missing
     ("JOY_TIMEOUT_SECONDS", "-1"),
     ("JOY_MAX_OUTPUT_TOKENS", "many"),
     ("JOY_MAX_TURNS", "1.5"),
+    ("JOY_MAX_TURNS", "1"),
     ("JOY_MAX_RETRIES", "-1"),
     ("JOY_MAX_RETRIES", "1.5"),
     ("JOY_TRACING_DISABLED", "maybe"),
@@ -93,7 +94,7 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
     assert client.config.history_limit == 20
     assert client.config.timeout_seconds == 30
     assert client.config.max_output_tokens == 1024
-    assert client.config.max_turns == 1
+    assert client.config.max_turns == 5
     assert client.config.max_retries == 0
     assert client.config.tracing_disabled is True
     assert client.config.trace_include_sensitive_data is False
@@ -138,6 +139,7 @@ def test_run_uses_configured_sdk_without_tracing_or_response_storage(configured,
     assert run.await_args.kwargs["max_turns"] == 2
     settings = run.await_args.kwargs["run_config"]
     assert settings.tracing_disabled and not settings.trace_include_sensitive_data
+    assert settings.model_settings.parallel_tool_calls is False
     api.responses.create.assert_awaited_once()
     request = api.responses.create.await_args.kwargs
     assert request["text"]["format"]["type"] == "json_schema"

@@ -1,5 +1,6 @@
 """Prepare booking changes in memory and save a validated batch in the caller's transaction."""
 
+from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -11,7 +12,7 @@ from backend_core.repositories.customer import CustomerRepository
 from backend_core.schemas.assessment import BookingAssessment
 from backend_core.schemas.booking import BookingDraft
 from backend_core.schemas.booking_draft import BookingDraftChange, BookingDraftUpdate, BookingProgress
-from backend_core.schemas.booking_rules import BookingRules
+from backend_core.schemas.booking_rules import BookingConfiguration, BookingRules
 from backend_core.schemas.conversation import PropertyRegistrationResult, PropertySelection
 from backend_core.schemas.property import PropertyRegistration
 from backend_core.schemas.rules import MISSING
@@ -146,6 +147,21 @@ class BookingDraftEditor:
         return outcome != "unsupported_service"
 
 
+@dataclass(frozen=True)
+class BookingContext:
+    """One detached rules snapshot and the verified property's country and postcode, if selected."""
+
+    configuration: BookingConfiguration
+    location: tuple[str, str] | None
+
+    def evaluate(
+        self, draft: BookingDraft, revision: int, changes: list[BookingDraftChange] | None = None,
+    ) -> BookingProgress:
+        return BookingDraftEditor(self.configuration.rules).evaluate(
+            draft, booking_revision=revision, changes=changes, location=self.location,
+        )
+
+
 class BookingDraftService:
     def __init__(
         self, session: Session, *, customer_id: UUID | None = None, guest_session_id: UUID | None = None,
@@ -155,6 +171,10 @@ class BookingDraftService:
 
     def get_progress(self, conversation_id: UUID) -> BookingProgress:
         return self._evaluate(self._conversations.get_booking(conversation_id))
+
+    def get_context(self, conversation_id: UUID, *, expected_revision: int) -> BookingContext:
+        conversation = self._conversations.get_booking(conversation_id, expected_revision=expected_revision)
+        return self._context(conversation)
 
     def _customer_booking(self, conversation_id: UUID, expected_revision: int) -> Conversation:
         if expected_revision is None:
@@ -216,13 +236,15 @@ class BookingDraftService:
 
     def _evaluate(self, conversation: Conversation, update: BookingDraftUpdate | None = None) -> BookingProgress:
         draft = BookingDraft.model_validate(conversation.booking_draft or {})
-        editor = BookingDraftEditor(ContextItemRepository(self._session).get_booking_rules().rules)
+        return self._context(conversation).evaluate(
+            draft, conversation.booking_revision, update.changes if update else None,
+        )
+
+    def _context(self, conversation: Conversation) -> BookingContext:
+        configuration = ContextItemRepository(self._session).get_booking_rules()
         location = None
         if conversation.selected_customer_property_id is not None:
             location = CustomerRepository(self._session).property_location(
                 conversation.customer_id, conversation.selected_customer_property_id,
             )
-        return editor.evaluate(
-            draft, booking_revision=conversation.booking_revision, location=location,
-            changes=update.changes if update else None,
-        )
+        return BookingContext(configuration, location)

@@ -2,7 +2,8 @@ from pathlib import Path
 
 from agents import Agent, TResponseInputItem
 
-from backend_core.schemas.conversation import JoyReply, MessageResult, PendingTurn
+from backend_core.schemas.conversation import JoyReply, PendingTurn
+from src.agents.tools.booking import BookingTools
 from src.clients.joy_client import JoyClient
 
 
@@ -19,7 +20,7 @@ class JoyAgent:
     def history_limit(self) -> int:
         return self._client.config.history_limit
 
-    async def reply(self, turn: PendingTurn, *, is_guest: bool) -> JoyReply:
+    async def reply(self, turn: PendingTurn, *, is_guest: bool, booking: BookingTools | None = None) -> JoyReply:
         """The caller supplies the verified visitor status separately from the conversation."""
         if type(is_guest) is not bool:
             raise TypeError("Visitor status must be a boolean")
@@ -28,6 +29,7 @@ class JoyAgent:
             name="Joy",
             instructions=self._instructions.replace("{visitor}", visitor),
             output_type=JoyReply,
+            tools=booking.tools() if booking is not None else [],
         )
         result = await self._client.run(agent, self._messages(turn))
         reply = JoyReply.model_validate(result.final_output)
@@ -47,24 +49,7 @@ class JoyAgent:
                 raise ValueError("Joy requires ordered messages from one conversation")
             messages.append({
                 "role": "user" if message.role == "customer" else "assistant",
-                "content": self._text(message),
+                "content": message.text,
             })
             last_sequence = message.sequence_no
         return messages
-
-    @staticmethod
-    def _text(message: MessageResult) -> str:
-        blocks = message.content_json.get("blocks")
-        if not isinstance(blocks, list) or not blocks:
-            raise ValueError("Message has no content blocks")
-
-        parts = []
-        for block in blocks:
-            if not isinstance(block, dict) or block.get("type") != "text":
-                continue
-            text = block.get("text")
-            if isinstance(text, str) and text.strip():
-                parts.append(text)
-        if not parts:
-            raise ValueError("Message has no readable text")
-        return "\n".join(parts)

@@ -34,7 +34,7 @@ class JoyConfig(BaseModel):
     history_limit: PositiveInt
     timeout_seconds: PositiveInt
     max_output_tokens: PositiveInt
-    max_turns: PositiveInt
+    max_turns: int = Field(ge=2)
     max_retries: int = Field(ge=0)
     tracing_disabled: bool
     trace_include_sensitive_data: bool
@@ -55,7 +55,7 @@ class JoyConfig(BaseModel):
             "history_limit": os.getenv("JOY_HISTORY_LIMIT", "20"),
             "timeout_seconds": os.getenv("JOY_TIMEOUT_SECONDS", "30"),
             "max_output_tokens": os.getenv("JOY_MAX_OUTPUT_TOKENS", "1024"),
-            "max_turns": os.getenv("JOY_MAX_TURNS", "1"),
+            "max_turns": os.getenv("JOY_MAX_TURNS", "5"),
             "max_retries": os.getenv("JOY_MAX_RETRIES", "0"),
             "tracing_disabled": os.getenv("JOY_TRACING_DISABLED", "true"),
             "trace_include_sensitive_data": os.getenv("JOY_TRACE_INCLUDE_SENSITIVE_DATA", "false"),

@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 from uuid import uuid4
 
 import pytest
@@ -61,9 +61,11 @@ def test_submit_returns_the_persisted_turn_and_replays_without_generation(conver
     conversations.start_turn.assert_called_once_with(CHAT_ID, **SUBMISSION, **owner, history_limit=7)
     conversations.start_turn.return_value = saved
     assert service.submit_message(CHAT_ID, **SUBMISSION, **owner) is saved
-    agent.reply.assert_awaited_once_with(pending, is_guest=guest)
+    agent.reply.assert_awaited_once_with(pending, is_guest=guest, booking=ANY)
+    conversations.get_booking_context.assert_not_called()
     conversations.save_assistant_reply.assert_called_once_with(
-        CHAT_ID, pending.customer_message.id, reply=agent.reply.return_value, booking_update=None, **owner,
+        CHAT_ID, pending.customer_message.id, reply=agent.reply.return_value, booking_update=None,
+        expected_booking_revision=None, **owner,
     )
 
 
@@ -76,7 +78,7 @@ def test_retry_saves_only_edits_from_the_successful_generation(conversations, ag
     conversations.start_turn.side_effect = [initial, retry]
     change = BookingDraftChange(operation="set", scope="draft", key="bathroom_count", value=2)
 
-    async def generate(turn, *, is_guest):
+    async def generate(turn, *, is_guest, booking):
         if turn is initial:
             turn.stage_booking_changes([BookingDraftChange(operation="clear", scope="draft", key="frequency")])
             raise TimeoutError
@@ -91,6 +93,7 @@ def test_retry_saves_only_edits_from_the_successful_generation(conversations, ag
     conversations.save_assistant_reply.assert_called_once_with(
         CHAT_ID, retry.customer_message.id, reply=agent.reply.return_value,
         booking_update=BookingDraftUpdate(booking_revision=3, changes=[change]),
+        expected_booking_revision=None,
         customer_id=request["customer_id"], guest_session_id=None,
     )
 
