@@ -16,6 +16,9 @@ from .workflow import Contract, Key
 
 
 DisplayText = Annotated[str, Field(pattern=r"\S")]
+PositiveCount = Annotated[int, Field(ge=1)]
+MAX_AMOUNT_MINOR = 2_147_483_647  # PostgreSQL integer in quotes.total_minor
+PositiveAmount = Annotated[int, Field(gt=0, le=MAX_AMOUNT_MINOR)]
 RuleScope = Literal["booking", "bathroom"]
 FactorType = Literal["boolean", "integer", "decimal", "choice", "multi_choice", "text"]
 RuleOperator = Literal["equals", "not_equals", "in", "contains", "gt", "gte", "lt", "lte"]

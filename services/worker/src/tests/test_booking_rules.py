@@ -14,6 +14,7 @@ from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.assessment_rules import AssessmentRules
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
+from backend_core.schemas.pricing_rules import PricingRules as PricingRulesV2
 from backend_core.schemas.service_rules import ServiceRules as ServiceRulesV2
 from backend_core.schemas.state import StepProgress
 from backend_core.schemas.workflow import WorkflowDefinition
@@ -27,6 +28,7 @@ from .test_booking_request import booking_request
 from .test_input_registration import _context, _link_property, readers
 from .test_job_attempt_integration import _claim, _new_claim_case, _seed_unclaimed_job, _snapshot, _validation_result
 from .test_job_resumption import _custom_case, _discover, _finish, _start
+from .test_pricing_rules import pricing_data
 from .test_service_rules import catalogue
 
 
@@ -226,32 +228,47 @@ def test_seed_rejects_a_conflicting_version_without_partial_writes(db_session):
         )) == {"other": True}
 
 
-def test_assessment_uses_the_pinned_questions_after_publication(db_session, readers, assessment_data):
+def _resolve_after_publication(db_session, readers, key, initial, revised):
     with db_session.begin():
-        original = ContextItem(key="assessment_rules", kind="rule", version=1, is_active=True,
-                               content_json=assessment_data)
+        original = ContextItem(key=key, kind="rule", version=1, is_active=True, content_json=initial)
         db_session.add(original)
-        case = _custom_case(db_session, {"inputs": [{"source": "context", "key": "assessment_rules"}]})
+        case = _custom_case(db_session, {"inputs": [{"source": "context", "key": key}]})
         claim = _claim(db_session, case)
         context = _context(case, _start(db_session, case, claim.state_version))
     with db_session.begin():
         original.is_active = False
         db_session.flush()
-        factors = assessment_data["factors"].copy()
-        factors[2] = factors[2] | {"review_on": ["unsure"]}
-        db_session.add(ContextItem(
-            key="assessment_rules", kind="rule", version=2, is_active=True,
-            content_json=assessment_data | {"factors": factors},
-        ))
-    value = InputResolverFactory(readers).build()["context"]("assessment_rules", context)
+        db_session.add(ContextItem(key=key, kind="rule", version=2, is_active=True, content_json=revised))
+    return InputResolverFactory(readers).build()["context"](key, context)
+
+
+def test_assessment_uses_the_pinned_questions_after_publication(db_session, readers, assessment_data):
+    factors = assessment_data["factors"].copy()
+    factors[2] = factors[2] | {"review_on": ["unsure"]}
+    value = _resolve_after_publication(
+        db_session, readers, "assessment_rules", assessment_data, assessment_data | {"factors": factors},
+    )
     rules = AssessmentRules.model_validate(value)
     assert rules.model_dump(mode="json") == assessment_data
     result = rules.assess_scope("short_assessment", booking={}, bathroom={"screen": True, "buildup": "heavy"})
     assert result.review_factors == ["buildup"]
 
 
+def test_pricing_uses_the_pinned_plan_after_a_rate_change(db_session, readers, pricing_data):
+    plans = pricing_data["plans"].copy()
+    plans[0] = plans[0] | {"bathroom_pricing": {"hourly_rate_minor": 8800}}
+    value = _resolve_after_publication(
+        db_session, readers, "pricing_rules", pricing_data, pricing_data | {"plans": plans},
+    )
+    rules = PricingRulesV2.model_validate(value)
+    assert rules.model_dump(mode="json") == pricing_data
+    assert rules.get_plan("bathroom_pricing").bathroom_pricing.hourly_rate_minor == 7200
+    assert rules.get_plan("flat").rate_for(2).total_minor == 15000
+
+
 @pytest.mark.parametrize("key, schema", [
     ("service_rules", ServiceRules), ("assessment_rules", AssessmentRules), ("pricing_rules", PricingRules),
+    ("pricing_rules", PricingRulesV2),
 ])
 def test_resolver_leaves_booking_rule_validation_to_the_caller(db_session, readers, key, schema):
     content = {"unexpected": True}

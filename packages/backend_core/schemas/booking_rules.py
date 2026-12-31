@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from .booking import BookingFrequency, BookingRequest
+from .rules import PositiveAmount
 from .service_rules import ServiceArea, ServiceOutcome
 from .workflow import Contract, Key
 
@@ -53,11 +54,13 @@ class ServiceRules(Contract):
 class PricingRate(Contract):
     service: Key
     bathroom_count: int = Field(ge=1)
-    total_minor: int = Field(gt=0, le=2_147_483_647)  # PostgreSQL integer in quotes.total_minor
+    total_minor: PositiveAmount
     estimated_duration_minutes: int | None = Field(default=None, gt=0)
 
 
 class PricingRules(Contract):
+    """Original unversioned prices for the one-off booking Workflow."""
+
     currency: Literal["AUD"]
     rates: list[PricingRate] = Field(min_length=1)
 
