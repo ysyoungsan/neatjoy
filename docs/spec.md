@@ -81,13 +81,13 @@ The later v1.2 PDF itself was not accessible for direct inspection in this chann
 
 ### 3.1 Initial services
 
-- Regular bathroom cleaning; deep bathroom cleaning; shower-only service where appropriate.
+- The [current local trial](../infra/local/README.md#trial-booking-rules) tests one comprehensive bathroom clean. Each bathroom follows the same checklist. Size, condition and features affect the estimated workload. The launch catalogue, service area and prices remain open decisions.
 - Pricing must be based on a published and versioned service policy, not invented by an AI agent.
 - Illustrative earlier trial prices: regular bathroom $89, two bathrooms $149, three bathrooms $209; deep bathroom $139, two $249, three $349. All AUD. These are examples, not final launch prices. Validate timing, tax treatment and costs before publishing.
 - The system must distinguish heavy buildup, unusually large bathrooms, fragile surfaces, hazardous conditions and work outside the advertised scope. Request more information or owner review rather than automatically promising the service or charging extra.
 - Agree any additional charge before performing chargeable additional work. Store exact accepted scope and price.
 
-The [local booking drafts](../infra/local/README.md#load-booking-rule-drafts) store these trial rules in two inactive ContextItems. For one-off requests, `service_rules` v1 limits automatic quotes to regular or deep cleaning of one to three bathrooms in a listed Australian postcode with no condition flags. The list is empty pending confirmation. Shower-only requests, larger jobs and flagged conditions need review. `pricing_rules` v1 uses exact service and bathroom-count matches in AUD cents. Only the two-bathroom regular example includes an estimated duration (120 minutes).
+The [legacy booking drafts](../infra/local/booking-rules.sql) store the earlier package examples in two inactive ContextItems. For one-off requests, `service_rules` v1 limits automatic quotes to regular or deep cleaning of one to three bathrooms in a listed Australian postcode with no condition flags. The list is empty pending confirmation. Shower-only requests, larger jobs and flagged conditions need review. `pricing_rules` v1 uses exact service and bathroom-count matches in AUD cents. Only the two-bathroom regular example includes an estimated duration (120 minutes).
 
 Previously stored Workflows use [LegacyBookingRequest](../packages/backend_core/schemas/booking.py). It requires `schema_version`, `frequency`, `service`, `bathroom_count` and `condition_flags`. An empty flag list confirms no special conditions. Omit unspecified `preferred_date`, `preferred_time` and `access_notes`. The [validation handler](../services/worker/README.md#booking-request-validation) checks coverage using the Property linked through the Ticket's CustomerProperty. An empty postcode list requires review. A postcode outside confirmed coverage is unsupported.
 

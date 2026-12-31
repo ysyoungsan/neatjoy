@@ -74,17 +74,37 @@ From `infra/local`, run `docker compose run --build --rm alembic upgrade head`. 
 
 In another environment, provision `neatjoy_app` before applying the migrations, and grant the Alembic login `CREATE` on the target database so it can create the application schema. Keep the `neatjoy` schema outside the Data API's exposed schemas.
 
-## Load booking rule drafts
+## Trial booking rules
 
-After applying the migrations, run this optional PowerShell command from `infra/local` to add the two [booking ContextItems](booking-rules.sql).
+The [quote Workflow](prepare-quote.json) uses three editable JSON files. These are local examples. Service scope, coverage, times and prices still need owner approval before customer use.
+
+| File | What to edit |
+| --- | --- |
+| [service_rules.json](booking-rules/service_rules.json) | Service checklist, exclusions, frequencies, postcodes, automatic quote limit and links to the assessment profile and pricing plan. |
+| [assessment_rules.json](booking-rules/assessment_rules.json) | Questions, answer options, conditional follow-ups and owner review triggers. |
+| [pricing_rules.json](booking-rules/pricing_rules.json) | Base minutes per bathroom, adjustments by answer, hourly rate, setup time, booking adjustments, rounding and minimum price. Monetary values use AUD cents. |
+
+The trial offers one comprehensive, one-off bathroom clean in postcodes `2154` and `2155`. Ask about concerns once per booking. Record `concerns: []` only when the customer confirms there are none. Assess size, buildup and shower presence separately for each bathroom. A glass screen question applies only when a shower is present.
+
+Heavy buildup, unusually large rooms, fragile surfaces, hazards, requests outside the checklist or more than three bathrooms require owner review before quoting. A postcode outside the trial area is unsupported.
+
+### Example calculation
+
+A standard bathroom with light buildup and a glass-screen shower takes 60 cleaning minutes. A compact bathroom with moderate buildup and no shower takes 65. At AUD 80 per hour, the combined cleaning cost is AUD 166.67. A single AUD 10 reduction for multiple bathrooms and rounding to the nearest dollar give **AUD 157**. Ten setup minutes bring the scheduled workload to **135 minutes**. Setup time adds no charge. The minimum per booking is AUD 89.
+
+### Publication and verification
+
+Each filename without `.json` is its ContextItem key. The file contains only `content_json`. Keep the JSON `schema_version` separate from the database revision. Use a new ContextItem revision when changing published content. [Publish the three rules together](../../docs/spec.md#publishing-booking-rules) and link the booking TicketType to the Workflow. Editing files or starting the Worker does not publish anything.
+
+The [trial tests](../../services/worker/src/tests/test_trial_booking_rules.py) read these files directly. With the [Worker test environment](../../services/worker/README.md#run-the-full-worker-test-suite) and PostgreSQL server tools on PATH, run from the repository root.
 
 ```powershell
-Get-Content -Raw .\booking-rules.sql | docker compose exec -T supabase-db psql -X -U postgres -d postgres -v ON_ERROR_STOP=1
+$env:PYTHONPATH = (Resolve-Path packages).Path + ';' + (Resolve-Path services/worker/src).Path
+$env:NEATJOY_RUN_CONCURRENCY_TESTS = "1"
+python -m pytest -q services/worker/src/tests/test_trial_booking_rules.py
 ```
 
-The script inserts `service_rules` v1 and `pricing_rules` v1 as inactive drafts. Reruns preserve existing IDs, activation settings and later versions. Conflicting v1 content rolls back both inserts.
-
-These two drafts support the legacy Workflow. The updated [prepare_quote definition](prepare-quote.json) needs [three published rule revisions](../../docs/spec.md#booking-drafts-and-confirmation) and a TicketType referencing the updated Workflow. Neither the seed nor Worker startup publishes them. The [trial prices](../../docs/spec.md#31-initial-services) and service area still need confirmation.
+The older [booking-rules.sql](booking-rules.sql) supplies two inactive drafts for legacy Workflow tests. Skip it when setting up the current trial.
 
 ## Stop the project
 
