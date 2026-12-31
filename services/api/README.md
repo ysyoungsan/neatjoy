@@ -313,7 +313,7 @@ Repeated submissions with the current revision reuse a matching address and role
 
 ### Booking review and confirmation
 
-Both endpoints require the customer's bearer token and work independently of Joy. Flask uses `BOOKING_TICKET_TYPE_KEY` (default `booking`) to select the active Ticket type. Publish the [three booking rules](../../docs/spec.md#booking-drafts-and-confirmation) and configure that Ticket type with the [quote Workflow](../../infra/local/prepare-quote.json) before accepting requests.
+Both endpoints require the customer's bearer token and work independently of Joy. Flask uses `BOOKING_TICKET_TYPE_KEY` (default `booking`) to select the active Ticket type. Publish the [three booking rules](../../docs/spec.md#booking-drafts-and-confirmation) and configure that Ticket type with the [quote Workflow](../../infra/local/workflows/prepare_quote.json) before accepting requests.
 
 When a customer chooses `review_booking`, call `GET /conversations/{id}/booking/review` without a body or query. The [review](../../packages/backend_core/schemas/conversation.py) contains the booking revision, an opaque review key, the selected property, service and frequency names, bathroom count, assessment answers, their display labels and any preferences or access notes. Show the customer these details. If `owner_review_required` is true, explain that the owner will assess the request. Review creates no Ticket, Quote or appointment.
 

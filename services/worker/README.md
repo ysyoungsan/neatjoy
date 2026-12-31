@@ -44,7 +44,7 @@ Use [BookingService.confirm_booking](../../packages/backend_core/services/bookin
 | `unsupported_service` | The policy excludes the service or location. |
 | `owner_review_required` | Coverage is unconfirmed or the request meets a review condition. |
 
-The [draft prepare_quote Workflow](../../infra/local/prepare-quote.json) routes all three outcomes. Only `valid` goes directly to quoting. Malformed requests or rules reaching the handler produce a failed Step without a business outcome. The integration tests load the draft into disposable PostgreSQL. Worker startup leaves stored Workflows unchanged.
+The [draft prepare_quote Workflow](../../infra/local/workflows/prepare_quote.json) routes all three outcomes. Only `valid` goes directly to quoting. Malformed requests or rules reaching the handler produce a failed Step without a business outcome. The integration tests load the draft into disposable PostgreSQL. Worker startup leaves stored Workflows unchanged.
 
 ### Owner review
 
@@ -94,7 +94,7 @@ On the first claim, the Worker [saves one version per context key](../../package
 
 To publish a rule change, insert a new version and deactivate the old one in the same transaction. The [database permissions](../../migrations/database/versions/c3be42f6a910_protect_pinned_job_context.py) let the app change `is_active` while protecting version contents and saved links. Retries and resumptions keep the original versions, even if they are now inactive. Optional keys absent at first claim stay absent for that Job.
 
-For [prepare_quote](../../infra/local/prepare-quote.json), declare `service_rules`, `assessment_rules` and `pricing_rules` as required `context` inputs on both validation and pricing. The resolver copies the pinned JSON. The handlers validate it using the [combined booking contract](../../packages/backend_core/schemas/booking_rules.py). Older stored Workflows still use their original request and two rule formats. Let unclaimed legacy bookings pin their original rules before switching the active catalogue. The [integration tests](src/tests/test_booking_workflow.py) exercise publication before claim and during owner review.
+For [prepare_quote](../../infra/local/workflows/prepare_quote.json), declare `service_rules`, `assessment_rules` and `pricing_rules` as required `context` inputs on both validation and pricing. The resolver copies the pinned JSON. The handlers validate it using the [combined booking contract](../../packages/backend_core/schemas/booking_rules.py). Older stored Workflows still use their original request and two rule formats. Let unclaimed legacy bookings pin their original rules before switching the active catalogue. The [integration tests](src/tests/test_booking_workflow.py) exercise publication before claim and during owner review.
 
 ## Reconciliation Tickets
 

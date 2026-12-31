@@ -76,7 +76,7 @@ In another environment, provision `neatjoy_app` before applying the migrations, 
 
 ## Trial booking rules
 
-The [quote Workflow](prepare-quote.json) uses three editable JSON files. These are local examples. Service scope, coverage, times and prices still need owner approval before customer use.
+The [quote Workflow](workflows/prepare_quote.json) uses three editable JSON files. These are local examples. Service scope, coverage, times and prices still need owner approval before customer use.
 
 | File | What to edit |
 | --- | --- |
@@ -97,22 +97,27 @@ A standard bathroom with light buildup and a glass-screen shower takes 60 cleani
 After [applying the migrations](#apply-application-migrations), review the trial files and run this one-off command from `infra/local` to publish them to local Supabase.
 
 ```powershell
-docker compose run --build --rm booking-setup
+docker compose run --build --rm setup-config
 ```
 
-The [setup command](../../services/worker/src/setup_booking.py) validates the three files and [prepare-quote.json](prepare-quote.json). It publishes the [rules](../../docs/spec.md#publishing-booking-rules), the `prepare_quote` Workflow and the booking TicketType in one transaction. It prints the active revisions on success. A failure rolls back the whole publication. Normal startup never runs this command.
+The [setup command](../../services/worker/src/setup_config.py) discovers `*.json` files in the three directories below. It checks the complete configuration before writing and publishes everything in one transaction. A failure rolls back all changes. On success it prints the active revisions by key. Normal startup never runs this command.
 
-- The TicketType uses the same `BOOKING_TICKET_TYPE_KEY` as Flask (default `booking`). Its single Job points to the published Workflow ID.
-- Each rule filename without `.json` is its ContextItem key. The file contains only `content_json`. Keep `schema_version` separate from the database revision.
-- Rerunning unchanged files keeps their IDs. Changed rules get new revisions independently. A changed Workflow gets a new ID and TicketType revision. Confirmed bookings retain their original references.
-- Use `docker compose run --rm booking-setup --help` for options. With the Worker environment and `DATABASE_URL` configured, the equivalent host command from `services/worker` is `python -m src.setup_booking`. Use `--directory` for another directory containing `booking-rules/` and `prepare-quote.json`.
+- [booking-rules/](booking-rules/) contains the three [booking rules](../../docs/spec.md#publishing-booking-rules). Each filename without `.json` is its ContextItem key. Each file contains only the rule content.
+- [workflows/](workflows/) contains one Workflow per file with `key`, `name` and `definition`. See [prepare_quote.json](workflows/prepare_quote.json). The Worker checks the graph, registered handlers, inputs and recovery policies.
+- [ticket-types/](ticket-types/) contains one TicketType per file with `key`, `name` and `job_plan.jobs`. Each Job has a `name` and `workflow_key`. The publisher preserves Job order and resolves each key to the published Workflow ID. See [booking.json](ticket-types/booking.json).
+
+Workflow and TicketType keys are independent of their filenames and must be unique within each directory. Include every referenced Workflow in the same publication. The booking TicketType key must match Flask’s `BOOKING_TICKET_TYPE_KEY` (default `booking`). Keep the quote handlers together in one of its Jobs. The internal `reconciliation` key remains reserved.
+
+Rerunning unchanged files keeps their IDs. A changed Workflow creates a new revision for every included TicketType that uses it. Existing Tickets keep their original plans and rule references. Omitting a file does not retire a published record.
+
+Use `docker compose run --rm setup-config --help` for options. With the Worker environment and `DATABASE_URL` configured, the equivalent host command from `services/worker` is `python -m src.setup_config`. Use `--directory` to supply another directory with the same three subdirectories.
 
 The [trial tests](../../services/worker/src/tests/test_trial_booking_rules.py) read these files directly. With the [Worker test environment](../../services/worker/README.md#run-the-full-worker-test-suite) and PostgreSQL server tools on PATH, run from the repository root.
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path packages).Path + ';' + (Resolve-Path services/worker/src).Path
 $env:NEATJOY_RUN_CONCURRENCY_TESTS = "1"
-python -m pytest -q services/worker/src/tests/test_trial_booking_rules.py services/worker/src/tests/test_booking_setup.py
+python -m pytest -q services/worker/src/tests/test_trial_booking_rules.py services/worker/src/tests/test_setup_config.py
 ```
 
 The older [booking-rules.sql](booking-rules.sql) supplies two inactive drafts for legacy Workflow tests. Skip it when setting up the current trial.

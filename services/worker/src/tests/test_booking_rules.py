@@ -17,8 +17,8 @@ from backend_core.schemas.booking import BookingDraft, BookingRequest, LegacyBoo
 from backend_core.schemas.booking_rules import BookingRules, PricingRules, ServiceRules
 from backend_core.schemas.pricing_rules import PricingRules as PricingPlans
 from backend_core.schemas.service_rules import ServiceRules as ServiceCatalogue
+from backend_core.schemas.setup import WorkflowConfig
 from backend_core.schemas.state import StepProgress
-from backend_core.schemas.workflow import WorkflowDefinition
 from backend_core.services.pricing_service import PricingService
 from executors.step_executor import StepExecutor
 from handlers.registration import HandlerRegistryFactory
@@ -80,7 +80,8 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
 
 
 def _prepare_quote():
-    return WorkflowDefinition.model_validate_json(SEED.with_name("prepare-quote.json").read_text(encoding="utf-8"))
+    file = SEED.parent / "workflows/prepare_quote.json"
+    return WorkflowConfig.model_validate_json(file.read_bytes()).definition
 
 
 def _booking_case(session, request, postcode="2000", *, approval=False):

@@ -105,11 +105,11 @@ Pricing questions must be required when applicable. Workload tables use bathroom
 
 #### Publishing booking rules
 
-The [one-off booking setup command](../infra/local/README.md#publication-and-verification) publishes the three rule files, quote Workflow and booking TicketType atomically. It assigns revisions only to changed records and preserves existing references. Run it separately from migrations and Worker startup.
+The [setup-config command](../infra/local/README.md#publication-and-verification) reads booking rules, [Workflows](../infra/local/workflows/) and [TicketTypes](../infra/local/ticket-types/) from JSON. It resolves each ordered Job’s `workflow_key` to a specific Workflow ID and publishes all revisions in one transaction. Unchanged records keep their IDs. Run it separately from migrations and Worker startup.
 
 Use [ContextItemRepository](../packages/backend_core/repositories/context_item.py) from a trusted backend transaction. `create_draft` accepts an explicit revision number and returns an inactive ContextItem ID. Repeating the same key, revision, kind and content preserves its ID and activation status. Conflicting content needs a new revision.
 
-For the first publication, pass all three draft IDs keyed by `service_rules`, `assessment_rules` and `pricing_rules` to `publish_booking_rules`. Later publications can supply just the changed keys. The repository serializes publishers, checks the proposed combination against the remaining active revisions and rejects stale replacements. The caller commits all changes together. Before switching the active rules, allow any unclaimed legacy bookings to pin the original revisions. Publish the [updated Workflow](../infra/local/prepare-quote.json) and a corresponding TicketType as new revisions for new bookings.
+For the first publication, pass all three draft IDs keyed by `service_rules`, `assessment_rules` and `pricing_rules` to `publish_booking_rules`. Later publications can supply just the changed keys. The repository serializes publishers, checks the proposed combination against the remaining active revisions and rejects stale replacements. The caller commits all changes together. Before switching the active rules, allow any unclaimed legacy bookings to pin the original revisions. Publish the [updated Workflow](../infra/local/workflows/prepare_quote.json) and a corresponding TicketType as new revisions for new bookings.
 
 `get_booking_rules()` returns the validated active rules and their exact IDs. Use `get_booking_rules(item_ids)` with a complete trusted selection to read earlier revisions without falling back to current prices. The [publication tests](../services/worker/src/tests/test_context_item.py) exercise atomic changes, retries and rollback.
 
@@ -474,7 +474,7 @@ Execution `status` is different from routing `outcome`. When a customer declines
 
 These definitions carry forward the existing v0.7 booking example. They are application configuration, not native CrewAI definitions. Input resolver details and the full-payment/hold policy are illustrative.
 
-The older WF1 example below predates the [three validation outcomes](../services/worker/README.md#booking-request-validation). The [current draft](../infra/local/prepare-quote.json) includes [owner review](../services/worker/README.md#owner-review) before pricing. An owner decision applies to the booking request. Customer acceptance applies to a specific Quote.
+The older WF1 example below predates the [three validation outcomes](../services/worker/README.md#booking-request-validation). The [current draft](../infra/local/workflows/prepare_quote.json) includes [owner review](../services/worker/README.md#owner-review) before pricing. An owner decision applies to the booking request. Customer acceptance applies to a specific Quote.
 
 **WF1 — Prepare quote (version 1)**
 

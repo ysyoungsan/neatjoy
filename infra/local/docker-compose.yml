@@ -68,19 +68,20 @@ services:
       WORKER_RECONCILIATION_MAX_ATTEMPTS:
       WORKER_RECONCILIATION_DELAY_SECONDS:
 
-  booking-setup:
+  setup-config:
     profiles: [tools]
     build: *worker-build
     depends_on:
       supabase-db-roles:
         condition: service_completed_successfully
-    entrypoint: [python, -m, src.setup_booking]
+    entrypoint: [python, -m, src.setup_config]
     environment:
       DATABASE_URL: *app-database-url
       BOOKING_TICKET_TYPE_KEY:
     volumes:
       - ./booking-rules:/app/infra/local/booking-rules:ro
-      - ./prepare-quote.json:/app/infra/local/prepare-quote.json:ro
+      - ./workflows:/app/infra/local/workflows:ro
+      - ./ticket-types:/app/infra/local/ticket-types:ro
 
   alembic:
     profiles: [tools]
