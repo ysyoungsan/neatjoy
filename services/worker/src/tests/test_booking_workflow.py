@@ -12,6 +12,7 @@ from backend_core.db.models import Approval, Job, JobContext, Quote, Ticket
 from backend_core.repositories.context_item import ContextItemRepository
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.booking import BookingDraft, BookingRequest
+from backend_core.services.approval_service import ApprovalService
 from backend_core.services.booking_service import BookingService
 from flows.job_flow import JobFlow
 from handlers.registration import HandlerRegistryFactory
@@ -111,6 +112,26 @@ def test_confirmation_pins_all_rules_before_first_claim_and_replays_after_public
         }
     response = _decide(db_session, readers, case, "approved")
     _resume_decision(db_session, readers, case, waiting.state_version, response, "approved")
+
+
+def test_pending_quotes_page_through_distinct_bookings(db_session, readers, booking_configuration, draft_data):
+    draft_data["assessment"]["bathrooms"][0]["answers"]["buildup"] = "light"
+    with db_session.begin():
+        case, args, _ = _prepare(db_session, booking_configuration, draft_data)
+        service = BookingService(db_session)
+        first = service.confirm_booking(**args)
+        second = service.confirm_booking(**(args | {"request_key": args["request_key"] + ":later"}))
+        cases = [_initialise(db_session, replace(_next(case), ticket_id=ticket.id)) for ticket in (first, second)]
+    for booking in cases:
+        assert _run(db_session, readers, booking).status == "waiting"
+
+    approvals = ApprovalService(readers)
+    page = approvals.pending_quotes(customer_id=args["customer_id"], limit=1, offset=0)
+    assert page.next_offset == 1 and page.quotes[0].ticket_id == cases[0].ticket_id
+    last = approvals.pending_quotes(customer_id=args["customer_id"], limit=1, offset=page.next_offset)
+    assert last.next_offset is None and last.quotes[0].ticket_id == cases[1].ticket_id
+    both = approvals.pending_quotes(customer_id=args["customer_id"], limit=2, offset=0)
+    assert both.quotes == page.quotes + last.quotes
 
 
 @pytest.mark.parametrize("buildup, decision, status", [

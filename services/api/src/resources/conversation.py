@@ -16,9 +16,10 @@ from flask import Blueprint, Response, abort, current_app, g, request
 from pydantic import BaseModel, ValidationError
 
 from src.access import Access
+from src.requests import ApiRequest
 from src.responses import ApiResponse
 from src.schemas import (
-    ConversationList, ConversationQuery, HistoryQuery, MessageSubmission, PageQuery,
+    ConversationList, HistoryQuery, MessageSubmission, OffsetQuery,
     PropertyRegistrationRequest, PropertySelectionRequest,
 )
 
@@ -59,16 +60,6 @@ class ConversationResource:
             abort(HTTPStatus.BAD_REQUEST)
 
     @staticmethod
-    def _page(query: type[PageQuery]) -> dict[str, int]:
-        for _, values in request.args.lists():
-            if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
-                abort(HTTPStatus.BAD_REQUEST)
-        try:
-            return query.model_validate(request.args).model_dump()
-        except ValidationError:
-            abort(HTTPStatus.BAD_REQUEST)
-
-    @staticmethod
     @blp.post("")
     @Access.guest_or_customer_required
     def create_conversation(**owner: UUID) -> Response:
@@ -80,7 +71,7 @@ class ConversationResource:
     @blp.get("")
     @Access.guest_or_customer_required
     def list_conversations(**owner: UUID) -> Response:
-        page = ConversationResource._page(ConversationQuery)
+        page = ApiRequest.page(OffsetQuery)
         conversations = g.conversations.list_conversations(**owner, **page)
         return ApiResponse.json(ConversationList(conversations=conversations))
 
@@ -88,7 +79,7 @@ class ConversationResource:
     @blp.get("/<uuid:conversation_id>/properties")
     @Access.customer_required
     def list_properties(conversation_id: UUID, *, customer_id: UUID) -> Response:
-        page = ConversationResource._page(ConversationQuery)
+        page = ApiRequest.page(OffsetQuery)
         options = g.conversations.list_properties(conversation_id, customer_id=customer_id, **page)
         return ApiResponse.json(PropertyOptions.model_validate(options))
 
@@ -154,7 +145,7 @@ class ConversationResource:
     @blp.get("/<uuid:conversation_id>/messages")
     @Access.guest_or_customer_required
     def get_history(conversation_id: UUID, **owner: UUID) -> Response:
-        page = ConversationResource._page(HistoryQuery)
+        page = ApiRequest.page(HistoryQuery)
         history = g.conversations.get_history(conversation_id, **owner, **page)
         return ApiResponse.json(history)
 

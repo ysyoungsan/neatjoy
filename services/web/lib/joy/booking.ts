@@ -37,3 +37,47 @@ export const bookingReview = z.strictObject({
 }).refine((review) => review.bathroom_count === review.assessment.bathrooms.length);
 
 export const bookingReceipt = z.strictObject({ ticket_id: z.uuid() });
+
+const timestamp = z.iso.datetime({ offset: true });
+const pendingApproval = {
+  ...bookingReceipt.shape,
+  approval_id: z.uuid(),
+  requested_at: timestamp,
+  approval_expires_at: timestamp.nullable(),
+  property: bookingReview.shape.property,
+};
+const nextOffset = z.int().nonnegative().nullable();
+const details = z.record(z.string(), z.json());
+
+export const pendingQuotes = z.strictObject({
+  quotes: z.array(z.strictObject({
+    ...pendingApproval,
+    quote_id: z.uuid(),
+    revision: z.int().positive(),
+    scope: details,
+    terms: details,
+    total_minor: z.int().min(0).max(2_147_483_647),
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    expires_at: timestamp.nullable(),
+  })),
+  next_offset: nextOffset,
+});
+
+const ownerReview = z.strictObject({
+  ...pendingApproval,
+  service: key,
+  frequency: key,
+  bathroom_count: bookingReview.shape.bathroom_count,
+  assessment: bookingReview.shape.assessment.optional(),
+  condition_flags: z.array(key).optional(),
+  preferred_date: bookingReview.shape.preferred_date,
+  preferred_time: bookingReview.shape.preferred_time,
+  access_notes: bookingReview.shape.access_notes,
+}).refine((item) => item.assessment
+  ? item.condition_flags === undefined && item.bathroom_count === item.assessment.bathrooms.length
+  : item.condition_flags !== undefined);
+
+export const pendingOwnerReviews = z.strictObject({
+  reviews: z.array(ownerReview),
+  next_offset: nextOffset,
+});

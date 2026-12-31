@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
+from backend_core.db.models import Approval, BusinessOwner, JobOutput, Quote, Ticket
 from backend_core.repositories.approval import ApprovalConflict, ApprovalNotFound
 from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
@@ -96,18 +96,48 @@ def test_owner_must_still_be_active_when_recording_or_replaying(fresh_postgres_e
     sessions = partial(Session, fresh_postgres_engine)
     with sessions() as session:
         _, record, args = _pending(session, sessions, booking_request, "owner")
+    pending = partial(ApprovalService(sessions).pending_owner_reviews, owner_id=args["owner_id"], limit=5, offset=0)
     args["verify_owner"] = BusinessOwnerRepository.can_review_ticket
+    assert pending().reviews == []
     with pytest.raises(PermissionError):
         record(**args, decision="approved")
 
     with owner_admin.begin():
         owner = BusinessOwner(id=args["owner_id"], auth_user_id=uuid4(), is_active=True)
         owner_admin.add(owner)
+    review, = pending().reviews
+    assert review.approval_id == args["approval_id"] and review.condition_flags == ["unsure"]
+    assert "assessment" not in review.model_dump()
+    with owner_admin.begin():
+        owner.is_active = False
+    assert pending().reviews == []
+    with owner_admin.begin():
+        owner.is_active = True
     assert record(**args, decision="approved") == ApprovalResult(args["approval_id"], "approved")
+    assert pending().reviews == []
     with owner_admin.begin():
         owner.is_active = False
     with pytest.raises(PermissionError):
         record(**args, decision="approved")
+
+
+def test_pending_quote_is_private_current_and_read_only(db_session, readers, booking_request):
+    case, record, args = _pending(db_session, readers, booking_request, "customer")
+    before = _snapshot(db_session, case)
+    pending = partial(ApprovalService(readers).pending_quotes, customer_id=args["customer_id"], limit=1, offset=0)
+    assert pending(customer_id=uuid4(), ticket_id=case.ticket_id).quotes == []
+    assert pending(ticket_id=uuid4()).quotes == []
+    assert pending(offset=1).quotes == []
+    page = pending()
+    assert page == pending(ticket_id=case.ticket_id) and page.next_offset is None
+    offer, = page.quotes
+    assert (offer.ticket_id, offer.approval_id, offer.quote_id) == (case.ticket_id, args["approval_id"], args["quote_id"])
+    with db_session.begin():
+        quote = db_session.get(Quote, args["quote_id"])
+        assert (offer.scope, offer.terms, offer.total_minor) == (quote.scope_json, quote.terms_json, quote.total_minor)
+    assert _snapshot(db_session, case) == before
+    record(**args, decision="approved")
+    assert pending().quotes == []
 
 
 def test_business_owner_cannot_accept_a_customers_offer(db_session, readers, booking_request):
@@ -125,7 +155,7 @@ def test_business_owner_cannot_accept_a_customers_offer(db_session, readers, boo
 @pytest.mark.parametrize("role, change", [
     ("owner", "request"), ("owner", "link"), ("owner", "expired"),
     ("customer", "expired"), ("customer", "quote_expired"), ("customer", "superseded"),
-    ("customer", "new_revision"), ("customer", "blocked"),
+    ("customer", "new_revision"), ("customer", "blocked"), ("customer", "future"), ("customer", "wrong_output"),
 ])
 def test_stale_approval_cannot_be_decided(db_session, readers, booking_request, role, change):
     case, record, args = _pending(db_session, readers, booking_request, role)
@@ -137,6 +167,14 @@ def test_stale_approval_cannot_be_decided(db_session, readers, booking_request, 
             ticket.customer_property_id = None
         elif change == "blocked":
             ticket.execution_block = {"reason": "hold"}
+        elif change == "future":
+            approval = db_session.get(Approval, args["approval_id"])
+            approval.requested_at = db_session.scalar(select(func.clock_timestamp())) + timedelta(hours=1)
+        elif change == "wrong_output":
+            output = db_session.scalars(select(JobOutput).where(
+                JobOutput.job_id == case.job_id, JobOutput.key == "approval",
+            )).one()
+            output.value_json = {"entity": "Approval", "id": str(uuid4())}
         elif change == "expired":
             approval = db_session.get(Approval, args["approval_id"])
             now = db_session.scalar(select(func.clock_timestamp()))
@@ -148,6 +186,9 @@ def test_stale_approval_cannot_be_decided(db_session, readers, booking_request, 
             db_session.get(Quote, args["quote_id"]).status = "superseded"
         else:
             _quote(db_session, case, revision=2)
+    if role == "customer":
+        page = ApprovalService(readers).pending_quotes(customer_id=args["customer_id"], limit=10, offset=0)
+        assert page.quotes == []
     with pytest.raises(ApprovalConflict):
         record(**args, decision="approved")
     with db_session.begin():

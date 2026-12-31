@@ -2,10 +2,10 @@
 
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from backend_core.db.models import Approval, Customer, Property, Quote
-from backend_core.schemas.booking import BookingRequest, LegacyBookingRequest, OWNER_APPROVAL_OUTPUT
+from backend_core.schemas.booking import BOOKING_REQUEST, BookingRequest, OWNER_APPROVAL_OUTPUT
 from backend_core.schemas.booking_rules import (
     BOOKING_RULE_KEYS, PRICING_RULES_KEY, BookingConfiguration, BookingRules, PricingRules, ServiceRules,
 )
@@ -13,9 +13,6 @@ from backend_core.schemas.workflow import StepResult
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
 from backend_core.services.quote_service import QuoteService
 from schemas import StepIdentity
-
-
-BOOKING_REQUEST = TypeAdapter(BookingRequest | LegacyBookingRequest)
 
 
 class _BookingHandler:

@@ -3,7 +3,7 @@
 from datetime import date
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import Field, SerializeAsAny, field_validator, model_validator
+from pydantic import Field, SerializeAsAny, TypeAdapter, field_validator, model_validator
 
 from backend_core.services.assessment_service import AssessmentService
 
@@ -155,3 +155,6 @@ class BookingRequest(BookingPreferences):
         if result is None or result.assessment != self.assessment:
             raise ValueError("Confirmed assessment contains inapplicable answers")
         return result
+
+
+BOOKING_REQUEST = TypeAdapter(BookingRequest | LegacyBookingRequest)

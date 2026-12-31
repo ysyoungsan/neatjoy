@@ -25,16 +25,18 @@ class PropertyRegistrationConflict(ValueError):
 
 
 class CustomerRepository:
+    PROPERTY_COLUMNS = (
+        CustomerProperty.id.label("customer_property_id"), Property.street_address,
+        Property.suburb, Property.region, Property.postcode, Property.country_code,
+    )
+
     def __init__(self, session: Session):
         self._session = session
 
     @staticmethod
     def _properties(customer_id: UUID):
         return (
-            select(
-                CustomerProperty.id.label("customer_property_id"), Property.street_address,
-                Property.suburb, Property.region, Property.postcode, Property.country_code,
-            )
+            select(*CustomerRepository.PROPERTY_COLUMNS)
             .join_from(CustomerProperty, Property, CustomerProperty.property_id == Property.id)
             .where(CustomerProperty.customer_id == customer_id)
         )

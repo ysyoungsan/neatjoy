@@ -318,6 +318,25 @@ The response contains `ticket_id` (UUID). Show the request as submitted. The Wor
 
 An inaccessible conversation returns `404`. A closed conversation, incomplete or unsupported request, stale review or changed rules returns `409` for a new submission. Refresh the details and get fresh consent. Unavailable booking rules or an inactive Ticket type return `503`. Failed submissions leave the draft intact.
 
+## Pending quotes and owner reviews
+
+Send the signed-in user's Supabase bearer token. Both lists are read-only and return `200` with `Cache-Control: no-store`.
+
+| Request | Response |
+| --- | --- |
+| `GET /quotes/pending` | `quotes` contains the signed-in customer's current offered Quotes. Each includes `quote_id`, `revision`, `scope`, `terms`, `total_minor`, `currency` and `expires_at`. Show the exact offer before asking for a decision. |
+| `GET /owner-reviews/pending` | `reviews` contains booking requests awaiting review by an active business owner signed in with password and MFA. Each includes `service`, `frequency`, `bathroom_count`, `assessment` (or legacy `condition_flags`) and any supplied scheduling preferences or access notes. |
+
+Each item includes `ticket_id`, `approval_id`, the linked `property`, `requested_at` and `approval_expires_at`. Times are ISO 8601 timestamps with a timezone. A null expiry means no deadline was set. Use the returned IDs for the [decision endpoints](#booking-decisions). See the [Pydantic](../../packages/backend_core/schemas/approval.py) and [Zod](../web/lib/joy/booking.ts) contracts.
+
+After confirmation, use `GET /quotes/pending?ticket_id={ticket_id}` to check one receipt. Both endpoints accept an optional `ticket_id` UUID, `limit` (1–100, default 50) and `offset` (default 0). Send each parameter at most once and omit the body. Unrecognised parameters and invalid values return `400`. Guests receive `401` and the wrong role receives `403`.
+
+Results are ordered by request time, oldest first, then Approval ID. Continue with `offset=next_offset` until `next_offset` is null. A page can be short if a stale request was filtered out. Refresh from the first page after a decision. Expired, superseded, blocked and answered requests are excluded. An inaccessible or unknown Ticket returns the same empty list as one with no pending request.
+
+```json
+{"quotes":[],"next_offset":null}
+```
+
 ## Booking decisions
 
 The [approval endpoints](src/resources/approval.py) record a decision on an existing Approval created by the Worker. Send the appropriate Supabase bearer token and use the UUIDs from the booking or quote under review.

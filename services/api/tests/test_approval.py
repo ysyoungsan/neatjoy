@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend_core.repositories.approval import ApprovalConflict, ApprovalNotFound
 from backend_core.repositories.business_owner import BusinessOwnerRepository
+from backend_core.schemas.approval import PendingOwnerReviews, PendingQuotes
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
 from backend_core.services.authentication_service import AuthenticationService
 from src.app import create_app
@@ -16,6 +17,8 @@ from src.clients.supabase_auth_client import InvalidAccessToken
 TICKET_ID, APPROVAL_ID, QUOTE_ID = uuid4(), uuid4(), uuid4()
 OWNER = f"/tickets/{TICKET_ID}/owner-reviews/{APPROVAL_ID}/decision"
 CUSTOMER = f"/tickets/{TICKET_ID}/quotes/{QUOTE_ID}/approvals/{APPROVAL_ID}/decision"
+REVIEWS = "/owner-reviews/pending"
+QUOTES = "/quotes/pending"
 AUTH = {"Authorization": "Bearer verified-token"}
 BODY = {"decision": "approved"}
 
@@ -42,6 +45,64 @@ def test_factory_registers_approval_service_with_the_database(client, monkeypatc
     app = create_app()
     assert isinstance(app.extensions["approval_service"], ApprovalService)
     app.extensions["database_engine"].dispose()
+
+
+@pytest.mark.parametrize("path", [REVIEWS, QUOTES])
+def test_pending_list_uses_verified_identity_and_ticket_filter(client, path):
+    auth = client.application.extensions["authentication_service"]
+    approvals = client.application.extensions["approval_service"]
+    page = dict(ticket_id=TICKET_ID, limit=5, offset=2)
+    if path == REVIEWS:
+        expected = PendingOwnerReviews(reviews=[], next_offset=None)
+        approvals.pending_owner_reviews.return_value = expected
+        verify = call.require_business_owner("verified-token")
+        read = call.pending_owner_reviews(owner_id=auth.require_business_owner.return_value, **page)
+    else:
+        expected = PendingQuotes(quotes=[], next_offset=None)
+        approvals.pending_quotes.return_value = expected
+        verify = call.require_customer("verified-token")
+        read = call.pending_quotes(customer_id=auth.require_customer.return_value, **page)
+    response = client.get(path, headers={**AUTH, "X-Customer-ID": str(uuid4())}, query_string=page)
+    assert response.status_code == 200 and response.json == expected.model_dump(mode="json")
+    assert response.headers["Cache-Control"] == "no-store" and "Set-Cookie" not in response.headers
+    assert auth.mock_calls == [verify] and approvals.mock_calls == [read]
+
+
+@pytest.mark.parametrize("path", [REVIEWS, QUOTES])
+def test_pending_list_rejects_guest_wrong_role_and_cross_site_access(client, path):
+    auth = client.application.extensions["authentication_service"]
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={**AUTH, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert not auth.mock_calls
+    verify = auth.require_business_owner if path == REVIEWS else auth.require_customer
+    verify.side_effect = [InvalidAccessToken(), PermissionError()]
+    assert client.get(path, headers=AUTH).status_code == 401
+    assert client.get(path, headers=AUTH).status_code == 403
+    assert not client.application.extensions["approval_service"].mock_calls
+
+
+@pytest.mark.parametrize("path", [REVIEWS, QUOTES])
+def test_pending_lists_reject_untrusted_filters_and_bodies(client, path):
+    for query in (
+        "ticket_id=bad", f"ticket_id={TICKET_ID}&ticket_id={TICKET_ID}", "offset=-1", "limit=0", "limit=101",
+        "limit=1&limit=2", "offset=1.0", f"owner_id={uuid4()}", f"customer_id={uuid4()}", "decision=approved",
+    ):
+        response = client.get(f"{path}?{query}", headers=AUTH)
+        assert response.status_code == 400 and response.json["code"] == "bad_request"
+    assert client.get(path, json={}, headers=AUTH).status_code == 400
+    assert not client.application.extensions["approval_service"].mock_calls
+
+
+@pytest.mark.parametrize("path", [REVIEWS, QUOTES])
+def test_pending_list_dependency_errors_are_safe(client, path, caplog):
+    approvals = client.application.extensions["approval_service"]
+    read = approvals.pending_owner_reviews if path == REVIEWS else approvals.pending_quotes
+    read.side_effect = SQLAlchemyError("private approval details")
+    response = client.get(path, headers=AUTH)
+    assert response.status_code == 503 and response.json["code"] == "service_unavailable"
+    assert "private approval details" not in response.text + caplog.text
+    del client.application.extensions["approval_service"]
+    assert client.get(path, headers=AUTH).status_code == 503
 
 
 @pytest.mark.parametrize("path", [OWNER, CUSTOMER])

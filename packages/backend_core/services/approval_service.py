@@ -12,7 +12,11 @@ from backend_core.db.models import Approval, Quote, Ticket
 from backend_core.repositories.approval import ApprovalConflict, ApprovalRepository
 from backend_core.repositories.quote import QuoteRepository
 from backend_core.repositories.step_input import StepInputRepository
-from backend_core.schemas.booking import BookingRequest, LegacyBookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT
+from backend_core.schemas.approval import PendingOwnerReview, PendingOwnerReviews, PendingQuote, PendingQuotes
+from backend_core.schemas.booking import (
+    BOOKING_REQUEST, BookingPreferences, BookingRequest, LegacyBookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT,
+)
+from backend_core.schemas.conversation import PropertyOption
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ApprovalDecision, ApprovalStatus
 
@@ -26,6 +30,54 @@ class ApprovalResult:
 class ApprovalService:
     def __init__(self, session_factory: Callable[[], Session]):
         self._session_factory = session_factory
+
+    @staticmethod
+    def _approval_details(row) -> dict:
+        approval = row.Approval
+        return dict(
+            ticket_id=approval.ticket_id, approval_id=approval.id, requested_at=approval.requested_at,
+            approval_expires_at=approval.expires_at, property=PropertyOption.model_validate(row),
+        )
+
+    def pending_quotes(
+        self, *, customer_id: UUID, limit: int, offset: int, ticket_id: UUID | None = None,
+    ) -> PendingQuotes:
+        """Return the issued scope and price, without recalculating under today's rules."""
+        with self._session_factory() as session:
+            rows, next_offset = ApprovalRepository(session).pending_quotes(
+                customer_id, ticket_id=ticket_id, limit=limit, offset=offset,
+            )
+            quotes = [
+                PendingQuote(
+                    **self._approval_details(row), quote_id=row.Quote.id, revision=row.Quote.revision,
+                    scope=row.Quote.scope_json, terms=row.Quote.terms_json, total_minor=row.Quote.total_minor,
+                    currency=row.Quote.currency, expires_at=row.Quote.expires_at,
+                )
+                for row in rows
+            ]
+            return PendingQuotes(quotes=quotes, next_offset=next_offset)
+
+    def pending_owner_reviews(
+        self, *, owner_id: UUID, limit: int, offset: int, ticket_id: UUID | None = None,
+    ) -> PendingOwnerReviews:
+        """Show the original booking answers without internal configuration or execution data."""
+        with self._session_factory() as session:
+            rows, next_offset = ApprovalRepository(session).pending_owner_reviews(
+                owner_id, ticket_id=ticket_id, limit=limit, offset=offset,
+            )
+            reviews = []
+            for row in rows:
+                booking = BOOKING_REQUEST.validate_python(row.Ticket.request_json)
+                details = booking.model_dump(mode="json", include=set(BookingPreferences.model_fields))
+                if isinstance(booking, BookingRequest):
+                    details["assessment"] = booking.assessment
+                else:
+                    details["condition_flags"] = booking.condition_flags
+                reviews.append(PendingOwnerReview(
+                    **self._approval_details(row), service=booking.service, frequency=booking.frequency,
+                    bathroom_count=booking.bathroom_count, **details,
+                ))
+            return PendingOwnerReviews(reviews=reviews, next_offset=next_offset)
 
     def request_owner_approval(
         self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,

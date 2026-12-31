@@ -83,22 +83,42 @@ class BookingJourney:
         confirmation = {key: review[key] for key in ("booking_revision", "review_key")}
         receipt = self._request(f"{path}/booking/confirm", actor="customer", body=confirmation)
         assert self._request(f"{path}/booking/confirm", actor="customer", body=confirmation) == receipt
+        assert self._request("/quotes/pending", method="GET", actor="customer")["quotes"] == []
         cleared = self._request(f"{path}/properties", actor="customer", method="GET")
         assert cleared["selected_customer_property_id"] is None
         assert cleared["booking_revision"] == review["booking_revision"] + 1
         return {"conversation_id": chat, "ticket_id": receipt["ticket_id"], "confirmation": confirmation}
 
-    def decide(self, path, actor, decision, booking):
+    def decide(self, actor, decision, booking, previous=None):
+        customer = actor == "customer"
+        listing, key = ("/quotes/pending", "quotes") if customer else ("/owner-reviews/pending", "reviews")
+        ticket_id = booking["ticket_id"]
+        page = self._request(listing, method="GET", actor=actor)
+        empty = {key: [], "next_offset": None}
+        if previous is None:
+            item, = page[key]
+            assert page == self._request(f"{listing}?ticket_id={ticket_id}", method="GET", actor=actor)
+            assert item["ticket_id"] == ticket_id and item["property"]["postcode"] == "2000"
+            assert "configuration" not in item and "request_json" not in item
+            if not customer:
+                assert item["assessment"]["bathrooms"][0]["answers"]["buildup"] == "heavy"
+                assert self._request("/quotes/pending", method="GET", actor="customer")["quotes"] == []
+        else:
+            assert page == empty
+            item = previous
+        target = f"quotes/{item['quote_id']}/approvals" if customer else "owner-reviews"
+        path = f"/tickets/{ticket_id}/{target}/{item['approval_id']}/decision"
         body = {"decision": decision}
         result = self._request(path, actor=actor, body=body)
-        assert result["decision"] == decision
+        assert result == {"approval_id": item["approval_id"], "decision": decision}
+        assert self._request(listing, method="GET", actor=actor) == empty
         assert self._request(path, actor=actor, body=body) == result
         opposite = "declined" if decision == "approved" else "approved"
         self._request(path, actor=actor, body={"decision": opposite}, status=409)
         confirm = f"/conversations/{booking['conversation_id']}/booking/confirm"
         receipt = self._request(confirm, actor="customer", body=booking["confirmation"])
         assert receipt == {"ticket_id": booking["ticket_id"]}
-        return result
+        return item
 
 
 if __name__ == "__main__":

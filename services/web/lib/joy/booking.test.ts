@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 
-import { bookingConfirmation, bookingReceipt, bookingReview } from "./booking";
+import { bookingConfirmation, bookingReceipt, bookingReview, pendingOwnerReviews, pendingQuotes } from "./booking";
 
 const confirmation = { booking_revision: 4, review_key: "c".repeat(64) };
 const review = {
@@ -30,4 +30,41 @@ test.each([
   { configuration: {} }, { owner_review_required: 1 },
 ])("reject inconsistent or unrecognised review data", (change) => {
   expect(bookingReview.safeParse({ ...review, ...change }).success).toBe(false);
+});
+
+const approval = {
+  ticket_id: "6df3f0e4-2238-4933-b683-70ef91b0f91a",
+  approval_id: "c93859d4-c793-4633-93f0-5e6b8b52c707",
+  requested_at: "2026-12-21T13:14:00Z",
+  approval_expires_at: null,
+  property: review.property,
+};
+
+test("a pending quote identifies the exact offer, amount and approval", () => {
+  const quote = {
+    ...approval,
+    quote_id: "7df3f0e4-2238-4933-b683-70ef91b0f911",
+    revision: 2, total_minor: 10400, currency: "AUD", expires_at: "2026-12-26T10:00:00+11:00",
+    scope: { inclusions: ["Shower"] }, terms: { payment: "after_service" },
+  };
+  const page = { quotes: [quote], next_offset: 1 };
+  expect(pendingQuotes.parse(page)).toEqual(page);
+  for (const change of [
+    { approval_id: null }, { revision: 0 }, { total_minor: "10400" }, { currency: "aud" },
+    { terms: [] }, { expires_at: "yesterday" }, { request_json: {} },
+  ]) {
+    expect(pendingQuotes.safeParse({ ...page, quotes: [{ ...quote, ...change }] }).success).toBe(false);
+  }
+});
+
+test("owner reviews carry assessment answers or legacy flags without internal rules", () => {
+  const booking = { ...approval, service: "wash", frequency: "monthly", bathroom_count: 1 };
+  for (const details of [{ assessment: review.assessment }, { condition_flags: ["unsure"] }]) {
+    const page = { reviews: [{ ...booking, ...details }], next_offset: null };
+    expect(pendingOwnerReviews.parse(page)).toEqual(page);
+  }
+  for (const change of [{ configuration: {} }, { condition_flags: [] }, { bathroom_count: 2 }]) {
+    const item = { ...booking, assessment: review.assessment, ...change };
+    expect(pendingOwnerReviews.safeParse({ reviews: [item], next_offset: null }).success).toBe(false);
+  }
 });

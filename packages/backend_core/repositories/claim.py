@@ -7,7 +7,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from backend_core.db.models.appointment import Appointment
 from backend_core.db.models.approval import Approval
@@ -515,11 +515,7 @@ class ClaimRepository:
                     responses[approval.ticket_id] = approval.id
 
         if quote_tickets:
-            latest = aliased(Quote)
-            current_quote = (
-                select(latest.id).where(latest.ticket_id == Approval.ticket_id)
-                .order_by(latest.revision.desc()).limit(1).correlate(Approval).scalar_subquery()
-            )
+            current_quote = ApprovalRepository.current_quote_id()
             query = self._approval_query(Quote, lock_response_id).join_from(Approval, Quote, Quote.id == current_quote).where(
                 Approval.ticket_id.in_(quote_tickets), Approval.target_type == "Quote", Approval.target_id == Quote.id,
             )

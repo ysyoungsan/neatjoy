@@ -9,14 +9,15 @@ from flask import Blueprint, Response, abort, current_app, request
 from pydantic import ValidationError
 
 from src.access import Access
+from src.requests import ApiRequest
 from src.responses import ApiResponse
-from src.schemas import ApprovalDecisionRequest, ApprovalDecisionResult
+from src.schemas import ApprovalDecisionRequest, ApprovalDecisionResult, ApprovalQuery
 
-blp = Blueprint("approvals", __name__, url_prefix="/tickets/<uuid:ticket_id>")
+blp = Blueprint("approvals", __name__)
 
 
 class ApprovalResource:
-    """Record the decision. The Worker applies it when the waiting Step resumes."""
+    """Show actionable requests and record decisions for the Worker to apply."""
 
     @staticmethod
     def _service() -> ApprovalService:
@@ -42,7 +43,32 @@ class ApprovalResource:
         return ApiResponse.json(ApprovalDecisionResult(approval_id=result.id, decision=result.decision))
 
     @staticmethod
-    @blp.post("/owner-reviews/<uuid:approval_id>/decision")
+    def _page() -> dict:
+        request.max_content_length = current_app.config["APPROVAL_MAX_REQUEST_BYTES"]
+        if request.get_data():
+            abort(HTTPStatus.BAD_REQUEST)
+        return ApiRequest.page(ApprovalQuery)
+
+    @staticmethod
+    @blp.get("/owner-reviews/pending")
+    @Access.business_owner_required
+    def pending_owner_reviews(*, business_owner_id: UUID) -> Response:
+        pending = ApprovalResource._service().pending_owner_reviews(
+            owner_id=business_owner_id, **ApprovalResource._page(),
+        )
+        return ApiResponse.json(pending)
+
+    @staticmethod
+    @blp.get("/quotes/pending")
+    @Access.customer_required
+    def pending_quotes(*, customer_id: UUID) -> Response:
+        pending = ApprovalResource._service().pending_quotes(
+            customer_id=customer_id, **ApprovalResource._page(),
+        )
+        return ApiResponse.json(pending)
+
+    @staticmethod
+    @blp.post("/tickets/<uuid:ticket_id>/owner-reviews/<uuid:approval_id>/decision")
     @Access.business_owner_required
     def owner_review(ticket_id: UUID, approval_id: UUID, *, business_owner_id: UUID) -> Response:
         result = ApprovalResource._service().record_owner_decision(
@@ -52,7 +78,7 @@ class ApprovalResource:
         return ApprovalResource._result(result)
 
     @staticmethod
-    @blp.post("/quotes/<uuid:quote_id>/approvals/<uuid:approval_id>/decision")
+    @blp.post("/tickets/<uuid:ticket_id>/quotes/<uuid:quote_id>/approvals/<uuid:approval_id>/decision")
     @Access.customer_required
     def quote_approval(ticket_id: UUID, quote_id: UUID, approval_id: UUID, *, customer_id: UUID) -> Response:
         result = ApprovalResource._service().record_quote_decision(

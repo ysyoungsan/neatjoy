@@ -97,8 +97,12 @@ class PageQuery(BaseModel):
     limit: int = Field(default=DEFAULT_PAGE_SIZE, ge=1, le=100)
 
 
-class ConversationQuery(PageQuery):
+class OffsetQuery(PageQuery):
     offset: int = Field(default=0, ge=0, le=2**31 - 1)
+
+
+class ApprovalQuery(OffsetQuery):
+    ticket_id: UUID | None = None
 
 
 class HistoryQuery(PageQuery):

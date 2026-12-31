@@ -150,12 +150,8 @@ class BookingApi:
         assert process.returncode == 0, process.stderr
         return json.loads(process.stdout)
 
-    def decide(self, booking, approval_id, *, quote_id=None, decision="approved"):
-        actor = "customer" if quote_id else "owner"
-        target = f"quotes/{quote_id}/approvals" if quote_id else "owner-reviews"
-        path = f"/tickets/{booking['ticket_id']}/{target}/{approval_id}/decision"
-        result = self.run(approval=dict(path=path, actor=actor, booking=booking, decision=decision))
-        assert result == {"approval_id": str(approval_id), "decision": decision}
+    def decide(self, booking, actor, decision, *, previous=None):
+        return self.run(approval=dict(actor=actor, booking=booking, decision=decision, previous=previous))
 
 
 @pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")
@@ -178,15 +174,18 @@ def test_joy_to_ticket_closure(
     assert build().poll_once()
     if buildup == "heavy":
         _, review_id = _pending_review(postgres_engine, owner_admin, case, api.owner)
-        api.decide(booking, review_id)
+        review = api.decide(booking, "owner", "approved")
+        assert review["approval_id"] == str(review_id)
         assert build().poll_once()
 
     waiting, offer = _waiting_offer(postgres_engine, build, case, price)
-    record_decision = partial(api.decide, booking, offer.Approval.id, quote_id=offer.Quote.id, decision=decision)
-    record_decision()
+    item = api.decide(booking, "customer", decision)
+    assert item["approval_id"] == str(offer.Approval.id) and item["quote_id"] == str(offer.Quote.id)
+    assert (item["total_minor"], item["currency"], item["revision"]) == (price, "AUD", offer.Quote.revision)
+    assert (item["scope"], item["terms"]) == (offer.Quote.scope_json, offer.Quote.terms_json)
     assert _rows(postgres_engine, case) == waiting
     assert build().poll_once()
-    record_decision()  # A lost response can be retried after closure.
+    api.decide(booking, "customer", decision, previous=item)  # Retry the original offer after closure.
     _assert_closed_once(postgres_engine, build, case, reason)
     _assert_final_offer(postgres_engine, case, offer, quote_status, decision)
 
