@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models.customer import Customer
 from backend_core.db.models.customer_property import CustomerProperty
+from backend_core.db.models.property import Property
 from backend_core.schemas.authentication import VerifiedIdentity
 
 
@@ -20,6 +21,16 @@ class CustomerNameRequired(ValueError):
 class CustomerRepository:
     def __init__(self, session: Session):
         self._session = session
+
+    def property_location(self, customer_id: UUID, customer_property_id: UUID) -> tuple[str, str]:
+        row = self._session.execute(
+            select(Property.country_code, Property.postcode)
+            .join(CustomerProperty, CustomerProperty.property_id == Property.id)
+            .where(CustomerProperty.id == customer_property_id, CustomerProperty.customer_id == customer_id)
+        ).one_or_none()
+        if row is None:
+            raise PermissionError("Customer property access required")
+        return row.country_code, row.postcode
 
     def lock_customer_property(self, customer_id: UUID, customer_property_id: UUID) -> None:
         """Keep the authorised property link stable while accepting a booking."""

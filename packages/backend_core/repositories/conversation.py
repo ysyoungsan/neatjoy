@@ -12,6 +12,10 @@ from backend_core.repositories.guest_session import GuestSessionRepository
 DEFAULT_PAGE_SIZE = 50
 
 
+class BookingRevisionConflict(ValueError):
+    """The caller must refresh the booking before applying another edit."""
+
+
 class ConversationRepository:
     """Supply the ID returned by require_customer() or require_guest()."""
 
@@ -74,13 +78,36 @@ class ConversationRepository:
             .offset(offset).limit(limit).execution_options(populate_existing=True)
         ))
 
+    def get_booking(self, conversation_id: UUID, *, expected_revision: int | None = None) -> Conversation:
+        """Lock edits before checking the revision held by the caller."""
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+            raise ValueError("Invalid booking revision")
+        conversation = self.get(conversation_id, for_update=expected_revision is not None)
+        if conversation.status != "open":
+            raise ValueError("Conversation is closed")
+        if expected_revision is not None and conversation.booking_revision != expected_revision:
+            raise BookingRevisionConflict("Booking revision mismatch")
+        return conversation
+
+    @staticmethod
+    def _clear_booking(conversation: Conversation) -> None:
+        if conversation.booking_draft is not None or conversation.selected_customer_property_id is not None:
+            conversation.booking_draft = None
+            conversation.selected_customer_property_id = None
+            conversation.booking_revision += 1
+
+    def discard_booking(self, conversation_id: UUID, *, expected_revision: int) -> int:
+        if expected_revision is None:
+            raise ValueError("Booking revision is required")
+        conversation = self.get_booking(conversation_id, expected_revision=expected_revision)
+        self._clear_booking(conversation)
+        self._session.flush()
+        return conversation.booking_revision
+
     def close(self, conversation_id: UUID) -> Conversation:
         conversation = self.get(conversation_id, for_update=True)
         if conversation.status == "open":
-            if conversation.booking_draft is not None or conversation.selected_customer_property_id is not None:
-                conversation.booking_draft = None
-                conversation.selected_customer_property_id = None
-                conversation.booking_revision += 1
+            self._clear_booking(conversation)
             conversation.status = "closed"
             self._session.flush()
         return conversation
