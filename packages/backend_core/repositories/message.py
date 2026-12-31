@@ -1,5 +1,6 @@
 """Ordered messages scoped to a verified conversation owner."""
 
+from dataclasses import dataclass
 from typing import Literal, get_args
 from uuid import UUID
 
@@ -15,6 +16,16 @@ MessageRole = Literal["customer", "assistant", "system"]
 
 class MessageConflict(ValueError):
     """The message conflicts with the current conversation or an earlier submission."""
+
+
+@dataclass(frozen=True)
+class MessageTurn:
+    """Rows under the conversation lock, valid only in the caller's transaction."""
+
+    conversation: Conversation
+    customer: Message
+    reply: Message | None = None
+    replayed: bool = False
 
 
 class MessageRepository:
@@ -71,7 +82,7 @@ class MessageRepository:
     def start_turn(
         self, conversation_id: UUID, *, content_json: dict, client_message_key: str,
         reply_to_message_id: UUID | None = None,
-    ) -> tuple[Message, Message | None]:
+    ) -> MessageTurn:
         """Return the original pair on retry. Only the latest question can be pending."""
         self._validate_submission(client_message_key, content_json, reply_to_message_id)
         conversation = self._conversations.get(conversation_id, for_update=True)
@@ -79,22 +90,22 @@ class MessageRepository:
         if existing is not None:
             reply = self.get_assistant_reply(conversation_id, existing.id)
             if reply is not None:
-                return existing, reply
+                return MessageTurn(conversation, existing, reply, replayed=True)
 
         self._require_open(conversation)
         latest = self._latest_visible(conversation_id)
         if existing is not None:
             if latest is None or latest.id != existing.id:
                 raise MessageConflict("A newer message has superseded this turn")
-            return existing, None
+            return MessageTurn(conversation, existing)
         if latest is not None and latest.role == "customer":
             raise MessageConflict("Retry the unanswered message before starting another turn")
         message = self._insert(conversation_id, "customer", content_json, client_message_key, reply_to_message_id)
-        return message, None
+        return MessageTurn(conversation, message)
 
     def save_assistant_reply(
         self, conversation_id: UUID, customer_message_id: UUID, *, content_json: dict,
-    ) -> tuple[Message, Message]:
+    ) -> MessageTurn:
         """Recheck ownership after generation. The first committed reply wins."""
         if not isinstance(content_json, dict):
             raise ValueError("Invalid message content")
@@ -103,14 +114,14 @@ class MessageRepository:
         if latest is not None and latest.id == customer_message_id and latest.role == "customer":
             self._require_open(conversation)
             reply = self._insert(conversation_id, "assistant", content_json, None, customer_message_id)
-            return latest, reply
+            return MessageTurn(conversation, latest, reply)
 
         # Another request may already have answered this question, even in an earlier turn.
         existing = self.get_assistant_reply(conversation_id, customer_message_id)
         if existing is not None:
             customer = self.get(conversation_id, customer_message_id)
             if customer is not None and customer.role == "customer":
-                return customer, existing
+                return MessageTurn(conversation, customer, existing, replayed=True)
         raise MessageConflict("Reply target must be the latest unanswered customer message")
 
     def _latest_visible(self, conversation_id: UUID) -> Message | None:
@@ -146,8 +157,7 @@ class MessageRepository:
                 raise ValueError("Invalid customer message key")
             self._validate_submission(client_message_key, content_json, reply_to_message_id)
         if role == "assistant" and reply_to_message_id is not None:
-            _, reply = self.save_assistant_reply(conversation_id, reply_to_message_id, content_json=content_json)
-            return reply
+            return self.save_assistant_reply(conversation_id, reply_to_message_id, content_json=content_json).reply
 
         conversation = self._conversations.get(conversation_id, for_update=True)
         if client_message_key is not None:

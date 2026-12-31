@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, ConversationRepository
 from backend_core.repositories.message import MessageRepository
+from backend_core.schemas.booking_draft import BookingDraftUpdate
 from backend_core.schemas.conversation import (
     ConversationHistory,
     ConversationSummary,
@@ -15,6 +16,7 @@ from backend_core.schemas.conversation import (
     MessageResult,
     PendingTurn,
 )
+from backend_core.services.booking_draft_service import BookingDraftService
 
 
 class ConversationService:
@@ -69,28 +71,36 @@ class ConversationService:
         """Commit the message before Joy runs, or return both saved messages on retry."""
         with self._session_factory() as session, session.begin():
             messages = MessageRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
-            customer, reply = messages.start_turn(
+            turn = messages.start_turn(
                 conversation_id, content_json=self._text_content(text),
                 client_message_key=client_message_key, reply_to_message_id=reply_to_message_id,
             )
-            if reply is not None:
-                return ConversationTurn(customer_message=customer, assistant_message=reply)
-            return PendingTurn(history=messages.list_recent_messages(conversation_id, limit=history_limit))
+            if turn.reply is not None:
+                return ConversationTurn(customer_message=turn.customer, assistant_message=turn.reply)
+            return PendingTurn(
+                history=messages.list_recent_messages(conversation_id, limit=history_limit),
+                booking_draft=turn.conversation.booking_draft,
+                booking_revision=turn.conversation.booking_revision,
+            )
 
     def save_assistant_reply(
         self, conversation_id: UUID, customer_message_id: UUID, *, reply: JoyReply,
+        booking_update: BookingDraftUpdate | None = None,
         customer_id: UUID | None = None, guest_session_id: UUID | None = None,
     ) -> ConversationTurn:
-        """Only trusted backend code supplies the reply and its target."""
+        """Commit the first reply and its staged changes together. Replays are read-only."""
         reply = JoyReply.model_validate(reply)
         content = self._text_content(reply.text)
         content["action"] = reply.action
         with self._session_factory() as session, session.begin():
             messages = MessageRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
-            customer, saved = messages.save_assistant_reply(
+            turn = messages.save_assistant_reply(
                 conversation_id, customer_message_id, content_json=content,
             )
-            return ConversationTurn(customer_message=customer, assistant_message=saved)
+            if not turn.replayed and booking_update is not None:
+                drafts = BookingDraftService(session, customer_id=customer_id, guest_session_id=guest_session_id)
+                drafts.update(conversation_id, booking_update)
+            return ConversationTurn(customer_message=turn.customer, assistant_message=turn.reply)
 
     def get_history(
         self, conversation_id: UUID, *, customer_id: UUID | None = None, guest_session_id: UUID | None = None,

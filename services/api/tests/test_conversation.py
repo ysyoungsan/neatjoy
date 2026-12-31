@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend_core.repositories.conversation import BookingRevisionConflict
 from backend_core.repositories.message import MessageConflict
 from backend_core.schemas.conversation import (
     ConversationHistory, ConversationSummary, ConversationTurn, JoyReply, MessageResult, PendingTurn,
@@ -206,9 +207,10 @@ def test_guest_can_retry_generation_and_replay_the_saved_pair(client, turn, capl
     chats.save_assistant_reply.assert_called_once()
 
 
-def test_message_conflict_is_safe(client, caplog):
+@pytest.mark.parametrize("failure", [MessageConflict, BookingRevisionConflict])
+def test_message_conflict_is_safe(client, caplog, failure):
     joy = client.application.extensions["joy_service"]
-    joy.submit_message.side_effect = MessageConflict("private details")
+    joy.submit_message.side_effect = failure("private details")
     conflict = client.post(MESSAGES, json={**BODY, "text": "Different message"})
     assert conflict.status_code == 409 and conflict.json == {"code": "conflict", "error": "Conflict"}
     assert "private details" not in conflict.text + caplog.text
@@ -250,6 +252,7 @@ def test_incomplete_turn_is_never_a_successful_response(client, turn, caplog):
     {"client_message_key": ""}, {"client_message_key": "x" * 151}, {"client_message_key": None},
     {"role": "assistant"}, {"customer_id": str(uuid4())}, {"guest_session_id": str(uuid4())},
     {"reply_to_message_id": "not-a-uuid"}, {"content_json": {}}, {"action": "request_sign_in"}, {"is_guest": True},
+    {"booking_draft": {}}, {"booking_update": {}}, {"booking_revision": 0},
 ])
 def test_bad_messages_and_caller_supplied_identity_are_rejected(client, changes):
     response = client.post(MESSAGES, json={**BODY, **changes})

@@ -208,14 +208,16 @@ The API chooses the owner and message role. Unknown fields and repeated query pa
 
 On success, the response is a [ConversationTurn](../../packages/backend_core/schemas/conversation.py) with two message objects, `customer_message` and `assistant_message`. Each has the same format as a history entry. The assistant’s `reply_to_message_id` matches the customer message’s `id`. Display the text in `assistant_message.content_json.blocks`. The `assistant_message.content_json.action` value is `none` or `request_sign_in`. The latter invites a guest to sign in and grants no permissions.
 
-After a timeout or `503`, retry the same conversation, key, text and reply target. If generation failed, the saved customer message remains in history and the retry resumes it. A completed turn returns the saved pair without calling Joy again, even after closure. Simultaneous retries can both invoke Joy, but only the first committed reply is saved.
+After a timeout or `503`, retry the same conversation, key, text and reply target. An unanswered message resumes with the latest booking draft. A completed turn returns the saved pair without calling Joy again, even after closure. Simultaneous retries can both invoke Joy. Only the first successful reply and its booking edits are saved, in one transaction.
+
+The server manages the draft and revision. If the booking changes while Joy prepares an edit, the API returns `409` and leaves the question unanswered. Refresh the conversation before retrying the original submission.
 
 | Status | Meaning |
 | --- | --- |
 | 400 / 413 / 415 | Invalid request, body over 64 KiB, or unsupported media type. |
 | 401 / 403 | Missing or invalid credentials, or access denied for a non-customer identity or cross-site browser request. |
 | 404 | The conversation is missing or belongs to someone else. |
-| 409 | The conversation is closed, an earlier message still needs a reply, the key conflicts with an earlier submission, or the reply target is unavailable. |
+| 409 | The booking revision changed, the conversation is closed, an earlier message still needs a reply, the key conflicts with an earlier submission, or the reply target is unavailable. |
 | 503 | A required service is unavailable or Joy could not produce a valid reply. |
 
 ## Booking decisions

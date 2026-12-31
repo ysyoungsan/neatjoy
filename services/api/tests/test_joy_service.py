@@ -7,7 +7,9 @@ from agents.exceptions import ModelBehaviorError
 from openai import OpenAIError
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend_core.repositories.conversation import BookingRevisionConflict
 from backend_core.repositories.message import MessageConflict
+from backend_core.schemas.booking_draft import BookingDraftChange, BookingDraftUpdate
 from backend_core.schemas.conversation import ConversationTurn, JoyReply, MessageResult, PendingTurn
 from backend_core.services.conversation_service import ConversationService
 from src.agents.joy import JoyAgent
@@ -61,8 +63,52 @@ def test_submit_returns_the_persisted_turn_and_replays_without_generation(conver
     assert service.submit_message(CHAT_ID, **SUBMISSION, **owner) is saved
     agent.reply.assert_awaited_once_with(pending, is_guest=guest)
     conversations.save_assistant_reply.assert_called_once_with(
-        CHAT_ID, pending.customer_message.id, reply=agent.reply.return_value, **owner,
+        CHAT_ID, pending.customer_message.id, reply=agent.reply.return_value, booking_update=None, **owner,
     )
+
+
+def test_retry_saves_only_edits_from_the_successful_generation(conversations, agent):
+    service = JoyService(conversations, agent)
+    request = dict(SUBMISSION, customer_id=uuid4())
+    history = conversations.start_turn.return_value.history
+    initial = PendingTurn(history=history, booking_revision=2)
+    retry = PendingTurn(history=history, booking_revision=3)
+    conversations.start_turn.side_effect = [initial, retry]
+    change = BookingDraftChange(operation="set", scope="draft", key="bathroom_count", value=2)
+
+    async def generate(turn, *, is_guest):
+        if turn is initial:
+            turn.stage_booking_changes([BookingDraftChange(operation="clear", scope="draft", key="frequency")])
+            raise TimeoutError
+        turn.stage_booking_changes([change])
+        return agent.reply.return_value
+
+    agent.reply.side_effect = generate
+    with pytest.raises(JoyUnavailable):
+        service.submit_message(CHAT_ID, **request)
+    conversations.save_assistant_reply.assert_not_called()
+    service.submit_message(CHAT_ID, **request)
+    conversations.save_assistant_reply.assert_called_once_with(
+        CHAT_ID, retry.customer_message.id, reply=agent.reply.return_value,
+        booking_update=BookingDraftUpdate(booking_revision=3, changes=[change]),
+        customer_id=request["customer_id"], guest_session_id=None,
+    )
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (LookupError, JoyUnavailable), (ValueError, JoyUnavailable),
+    (BookingRevisionConflict, BookingRevisionConflict), (MessageConflict, MessageConflict),
+])
+def test_failed_booking_edits_preserve_conflicts_and_do_not_auto_retry(conversations, agent, failure, expected):
+    pending = conversations.start_turn.return_value
+    pending.stage_booking_changes([BookingDraftChange(operation="clear", scope="draft", key="frequency")])
+    conversations.save_assistant_reply.side_effect = failure("private details")
+    with pytest.raises(expected) as error:
+        JoyService(conversations, agent).submit_message(CHAT_ID, **SUBMISSION, guest_session_id=uuid4())
+    if expected is JoyUnavailable:
+        assert "private details" not in str(error.value)
+    agent.reply.assert_awaited_once()
+    conversations.save_assistant_reply.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, OpenAIError, ModelBehaviorError, ValueError])

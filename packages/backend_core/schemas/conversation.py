@@ -4,8 +4,10 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, JsonValue, field_validator
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator
 
+from .booking import BookingDraft
+from .booking_draft import BookingDraftChange, BookingDraftUpdate, BookingRevision
 from .workflow import Contract
 
 
@@ -52,13 +54,25 @@ class JoyReply(Contract):
 
 
 class PendingTurn(Contract):
-    """Recent visible messages in order, including the unanswered message once."""
+    """Detached input for one run. Booking data stays outside the message history."""
 
     history: list[MessageResult] = Field(min_length=1)
+    booking_draft: BookingDraft | None = Field(default=None, exclude=True, repr=False)
+    booking_revision: BookingRevision = Field(default=0, exclude=True, frozen=True)
+    _booking_update: BookingDraftUpdate | None = PrivateAttr(default=None)
 
     @property
     def customer_message(self) -> MessageResult:
         return self.history[-1]
+
+    def stage_booking_changes(self, changes: list[BookingDraftChange]) -> None:
+        """Collect trusted tool edits against the revision read when this run started."""
+        staged = self._booking_update.changes if self._booking_update else []
+        self._booking_update = BookingDraftUpdate(booking_revision=self.booking_revision, changes=staged + changes)
+
+    @property
+    def booking_update(self) -> BookingDraftUpdate | None:
+        return self._booking_update
 
 
 class ConversationTurn(Contract):

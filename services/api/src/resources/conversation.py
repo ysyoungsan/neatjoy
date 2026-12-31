@@ -1,6 +1,7 @@
 from http import HTTPStatus
 from uuid import UUID
 
+from backend_core.repositories.conversation import BookingRevisionConflict
 from backend_core.repositories.message import MessageConflict
 from backend_core.schemas.conversation import ConversationTurn
 from backend_core.services.conversation_service import ConversationService
@@ -83,7 +84,7 @@ class ConversationResource:
 
         try:
             turn = joy.submit_message(conversation_id, **owner, **submission.model_dump())
-        except MessageConflict:
+        except (MessageConflict, BookingRevisionConflict):
             abort(HTTPStatus.CONFLICT)
         except JoyUnavailable:
             abort(HTTPStatus.SERVICE_UNAVAILABLE)

@@ -4,6 +4,8 @@ from uuid import UUID
 from agents.exceptions import AgentsException
 from openai import OpenAIError
 
+from backend_core.repositories.conversation import BookingRevisionConflict
+from backend_core.repositories.message import MessageConflict
 from backend_core.schemas.conversation import ConversationTurn
 from backend_core.services.conversation_service import ConversationService
 from src.agents.joy import JoyAgent
@@ -39,7 +41,14 @@ class JoyService:
         except (TimeoutError, OpenAIError, AgentsException, ValueError):
             raise JoyUnavailable("Joy could not generate a reply") from None
 
-        return self._conversations.save_assistant_reply(
-            conversation_id, turn.customer_message.id, reply=reply,
-            customer_id=customer_id, guest_session_id=guest_session_id,
-        )
+        try:
+            return self._conversations.save_assistant_reply(
+                conversation_id, turn.customer_message.id, reply=reply, booking_update=turn.booking_update,
+                customer_id=customer_id, guest_session_id=guest_session_id,
+            )
+        except (BookingRevisionConflict, MessageConflict):
+            raise
+        except (LookupError, ValueError):
+            if turn.booking_update is None:
+                raise
+            raise JoyUnavailable("Joy could not save the booking changes") from None

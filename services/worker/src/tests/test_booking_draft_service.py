@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Barrier
 from uuid import uuid4
 
@@ -11,7 +12,9 @@ from sqlalchemy.orm import Session
 from backend_core.db.models import Conversation
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationRepository
 from backend_core.schemas.booking_draft import BookingDraftUpdate
+from backend_core.schemas.conversation import JoyReply
 from backend_core.services.booking_draft_service import BookingDraftService
+from backend_core.services.conversation_service import ConversationService
 
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
@@ -31,6 +34,105 @@ def _edit(revision, key, value):
     return BookingDraftUpdate(booking_revision=revision, changes=[
         {"operation": "set", "scope": "draft", "key": key, "value": value},
     ])
+
+
+def test_turn_saves_one_batch_and_replays_without_restoring_discarded_data(sessions, booking_configuration, owner):
+    with sessions() as session, session.begin():
+        _publish(session, booking_configuration)
+    service = ConversationService(sessions)
+    chat = service.create_conversation(**owner)
+    request = dict(text="Two bathrooms", client_message_key="first", **owner)
+    interrupted = service.start_turn(chat.id, **request)
+    interrupted.stage_booking_changes(_edit(0, "bathroom_count", 1).changes)
+
+    # A timeout after a tool call leaves only the original customer message.
+    pending = service.start_turn(chat.id, **request)
+    assert pending.history == [interrupted.customer_message]
+    assert pending.booking_draft is pending.booking_update is None
+    assert pending.booking_revision == 0
+    pending.stage_booking_changes(_edit(0, "bathroom_count", 2).changes)
+    pending.stage_booking_changes(_edit(0, "access_notes", "Private note").changes)
+    reply = JoyReply(text="Two bathrooms recorded", action="none")
+    saved = service.save_assistant_reply(
+        chat.id, pending.customer_message.id, reply=reply, booking_update=pending.booking_update, **owner,
+    )
+    assert service.start_turn(chat.id, **request) == saved
+    follow_up = dict(text="Thanks", client_message_key="second", history_limit=1, **owner)
+    current = service.start_turn(chat.id, **follow_up)
+    assert current.booking_revision == 1
+    assert current.booking_draft.model_dump() == {"bathroom_count": 2, "access_notes": "Private note"}
+    assert set(current.model_dump()) == {"history"}
+    assert "Private note" not in service.get_history(chat.id, **owner).model_dump_json()
+
+    with sessions() as session, session.begin():
+        ConversationRepository(session, **owner).discard_booking(chat.id, expected_revision=1)
+    assert service.save_assistant_reply(
+        chat.id, pending.customer_message.id, reply=reply, booking_update=interrupted.booking_update, **owner,
+    ) == saved
+    retry = service.start_turn(chat.id, **follow_up)
+    assert retry.booking_revision == 2 and retry.booking_draft is None
+
+
+def test_failed_or_stale_draft_rolls_back_reply_and_retry_reloads_latest(sessions, booking_configuration, owner):
+    service = ConversationService(sessions)
+    chat = service.create_conversation(**owner)
+    request = dict(text="Morning please", client_message_key="first", **owner)
+    pending = service.start_turn(chat.id, **request)
+    question = pending.customer_message
+    reply = JoyReply(text="Morning recorded", action="none")
+    change = _edit(0, "preferred_time", "morning")
+    with pytest.raises(LookupError):
+        service.save_assistant_reply(chat.id, question.id, reply=reply, booking_update=change, **owner)
+    with sessions() as session, session.begin():
+        _publish(session, booking_configuration)
+    with pytest.raises(ValueError, match="Unsupported service"):
+        service.save_assistant_reply(
+            chat.id, question.id, reply=reply, booking_update=_edit(0, "service", "unknown"), **owner,
+        )
+    assert service.start_turn(chat.id, **request) == pending
+
+    with sessions() as session, session.begin():
+        BookingDraftService(session, **owner).update(chat.id, _edit(0, "bathroom_count", 2))
+    with pytest.raises(BookingRevisionConflict):
+        service.save_assistant_reply(chat.id, question.id, reply=reply, booking_update=change, **owner)
+    retry = service.start_turn(chat.id, **request)
+    assert retry.history == [question]
+    assert retry.booking_revision == 1 and retry.booking_draft.bathroom_count == 2
+    retry.stage_booking_changes(change.changes)
+    service.save_assistant_reply(chat.id, question.id, reply=reply, booking_update=retry.booking_update, **owner)
+    with sessions() as session:
+        row = session.get(Conversation, chat.id)
+        assert row.booking_revision == 2
+        assert row.booking_draft == {"bathroom_count": 2, "preferred_time": "morning"}
+
+
+def test_concurrent_message_retries_save_only_the_winning_replies_edits(fresh_postgres_engine, booking_configuration):
+    sessions = partial(Session, fresh_postgres_engine)
+    with sessions() as session, session.begin():
+        _publish(session, booking_configuration)
+    service = ConversationService(sessions)
+    owner = {"customer_id": _customer(sessions)}
+    chat = service.create_conversation(**owner)
+    ready = Barrier(2, timeout=10)
+
+    def retry(count):
+        pending = service.start_turn(chat.id, text="Bathrooms", client_message_key="first", **owner)
+        pending.stage_booking_changes(_edit(0, "bathroom_count", count).changes)
+        ready.wait()
+        return service.save_assistant_reply(
+            chat.id, pending.customer_message.id, reply=JoyReply(text=str(count), action="none"),
+            booking_update=pending.booking_update, **owner,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(retry, [1, 2])
+    assert first == second
+    assert service.get_history(chat.id, **owner).messages == [first.customer_message, first.assistant_message]
+    count = int(first.assistant_message.content_json["blocks"][0]["text"])
+    with sessions() as session:
+        row = session.get(Conversation, chat.id)
+        assert row.booking_revision == 1
+        assert row.booking_draft == {"bathroom_count": count}
 
 
 def test_partial_edits_are_atomic_and_revision_checked(db_session, booking_configuration, owner):
