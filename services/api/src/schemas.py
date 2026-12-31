@@ -101,7 +101,7 @@ class OffsetQuery(PageQuery):
     offset: int = Field(default=0, ge=0, le=2**31 - 1)
 
 
-class ApprovalQuery(OffsetQuery):
+class TicketFilterQuery(OffsetQuery):
     ticket_id: UUID | None = None
 
 

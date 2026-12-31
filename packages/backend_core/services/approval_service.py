@@ -48,11 +48,7 @@ class ApprovalService:
                 customer_id, ticket_id=ticket_id, limit=limit, offset=offset,
             )
             quotes = [
-                PendingQuote(
-                    **self._approval_details(row), quote_id=row.Quote.id, revision=row.Quote.revision,
-                    scope=row.Quote.scope_json, terms=row.Quote.terms_json, total_minor=row.Quote.total_minor,
-                    currency=row.Quote.currency, expires_at=row.Quote.expires_at,
-                )
+                PendingQuote.from_quote(row.Quote, **self._approval_details(row))
                 for row in rows
             ]
             return PendingQuotes(quotes=quotes, next_offset=next_offset)

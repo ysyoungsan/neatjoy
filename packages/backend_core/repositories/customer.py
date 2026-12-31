@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.customer import Customer
 from backend_core.db.models.customer_property import CustomerProperty
 from backend_core.db.models.property import Property
+from backend_core.db.models.ticket import Ticket
 from backend_core.schemas.authentication import VerifiedIdentity
 from backend_core.schemas.conversation import PropertyOption
 from backend_core.schemas.property import PropertyRegistration
@@ -39,6 +40,13 @@ class CustomerRepository:
             select(*CustomerRepository.PROPERTY_COLUMNS)
             .join_from(CustomerProperty, Property, CustomerProperty.property_id == Property.id)
             .where(CustomerProperty.customer_id == customer_id)
+        )
+
+    @classmethod
+    def ticket_properties(cls, customer_id: UUID):
+        """Scope Tickets to the exact customer link, even at a shared address."""
+        return cls._properties(customer_id).join_from(
+            CustomerProperty, Ticket, Ticket.customer_property_id == CustomerProperty.id,
         )
 
     def get_property(self, customer_id: UUID, customer_property_id: UUID, *, for_update: bool = False) -> PropertyOption:

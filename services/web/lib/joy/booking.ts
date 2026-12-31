@@ -39,27 +39,53 @@ export const bookingReview = z.strictObject({
 export const bookingReceipt = z.strictObject({ ticket_id: z.uuid() });
 
 const timestamp = z.iso.datetime({ offset: true });
-const pendingApproval = {
+const ticket = {
   ...bookingReceipt.shape,
+  property: bookingReview.shape.property,
+};
+
+export const ticketStatus = z.strictObject({
+  ...ticket,
+  submitted_at: timestamp,
+  updated_at: timestamp,
+  status: z.enum(["submitted", "open", "in_progress", "closed"]),
+  closure_reason: z.enum(["completed", "declined", "cancelled", "unable_to_complete"]).nullable(),
+}).refine((item) => (item.status === "closed") === (item.closure_reason !== null));
+
+const pendingApproval = {
+  ...ticket,
   approval_id: z.uuid(),
   requested_at: timestamp,
   approval_expires_at: timestamp.nullable(),
-  property: bookingReview.shape.property,
 };
 const nextOffset = z.int().nonnegative().nullable();
 const details = z.record(z.string(), z.json());
+const quoteDetails = {
+  quote_id: z.uuid(),
+  revision: z.int().positive(),
+  scope: details,
+  terms: details,
+  total_minor: z.int().min(0).max(2_147_483_647),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  expires_at: timestamp.nullable(),
+};
 
 export const pendingQuotes = z.strictObject({
-  quotes: z.array(z.strictObject({
-    ...pendingApproval,
-    quote_id: z.uuid(),
-    revision: z.int().positive(),
-    scope: details,
-    terms: details,
-    total_minor: z.int().min(0).max(2_147_483_647),
-    currency: z.string().regex(/^[A-Z]{3}$/),
-    expires_at: timestamp.nullable(),
-  })),
+  quotes: z.array(z.strictObject({ ...pendingApproval, ...quoteDetails })),
+  next_offset: nextOffset,
+});
+
+const historyItem = z.strictObject({
+  ...ticket,
+  ...quoteDetails,
+  created_at: timestamp,
+  status: z.enum(["offered", "accepted", "declined", "expired", "superseded"]),
+  decision: z.enum(["approved", "declined"]).nullable(),
+  decided_at: timestamp.nullable(),
+}).refine((item) => (item.decision === null) === (item.decided_at === null));
+
+export const quoteHistory = z.strictObject({
+  quotes: z.array(historyItem),
   next_offset: nextOffset,
 });
 

@@ -1,5 +1,6 @@
 """Ticket-scoped persistence for booking Quotes and their approval."""
 
+from typing import get_args
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
@@ -8,12 +9,14 @@ from sqlalchemy.orm import Session
 from backend_core.db.models import (
     Approval, ContextItem, CustomerProperty, Job, JobAttempt, JobContextItem, JobOutput, Quote, StepRun, Ticket,
 )
+from backend_core.schemas.approval import IssuedQuoteStatus
 from backend_core.schemas.booking import OWNER_APPROVAL_OUTPUT, QUOTE_APPROVAL_HANDLER
 from backend_core.schemas.booking_rules import BookingConfiguration, PRICING_RULES_KEY, PricingRules
 from backend_core.schemas.state import JobProgress, StateData
 
 from .approval import ApprovalRepository
 from .claim import ClaimRepository
+from .customer import CustomerRepository
 from .state import StateRepository
 
 
@@ -23,6 +26,36 @@ class QuoteRepository:
     def __init__(self, session: Session):
         self._session = session
         self._claims = ClaimRepository(session)
+
+    def customer_history(
+        self, *, customer_id: UUID, limit: int, offset: int, ticket_id: UUID | None = None,
+    ):
+        """Read issued revisions independently of whether they still permit a decision."""
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ValueError("Invalid history page")
+
+        # The decision can commit before the Worker changes the Quote status.
+        decision_id = (
+            select(Approval.id).where(
+                Approval.ticket_id == Quote.ticket_id, Approval.target_type == "Quote",
+                Approval.target_id == Quote.id, Approval.decision_maker == "customer",
+                Approval.decided_at.is_not(None),
+            )
+            .order_by(Approval.decided_at, Approval.id).limit(1).correlate(Quote).scalar_subquery()
+        )
+        query = (
+            CustomerRepository.ticket_properties(customer_id)
+            .add_columns(Quote, Approval.decision, Approval.decided_at)
+            .join_from(Ticket, Quote, Quote.ticket_id == Ticket.id)
+            .join_from(Quote, Approval, Approval.id == decision_id, isouter=True)
+            .where(Quote.status.in_(get_args(IssuedQuoteStatus)))
+            .order_by(Quote.created_at.desc(), Quote.ticket_id, Quote.revision.desc())
+            .offset(offset).limit(limit + 1)
+        )
+        if ticket_id is not None:
+            query = query.where(Ticket.id == ticket_id)
+        rows = self._session.execute(query).all()
+        return rows[:limit], offset + limit if len(rows) > limit else None
 
     def lock_booking_step(
         self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,

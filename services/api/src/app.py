@@ -3,6 +3,7 @@ import os
 from backend_core.database import Database
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.authentication_service import AuthenticationService
+from backend_core.services.booking_history_service import BookingHistoryService
 from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionService
 from flask import Flask
@@ -11,6 +12,7 @@ from src.clients.supabase_auth_client import SupabaseAuthClient
 from src.config import Config, GuestSessionConfig, JoyConfig, SupabaseAuthConfig
 from src.resources.approval import blp as ApprovalBlueprint
 from src.resources.authentication import blp as AuthenticationBlueprint
+from src.resources.booking_history import blp as BookingHistoryBlueprint
 from src.resources.conversation import blp as ConversationBlueprint
 from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
@@ -32,6 +34,7 @@ def create_app() -> Flask:
     if database is not None:
         app.extensions["database_engine"] = database.engine
         app.extensions["approval_service"] = ApprovalService(database.session)
+        app.extensions["booking_history_service"] = BookingHistoryService(database.session)
         app.extensions["conversation_service"] = ConversationService(database.session)
         app.extensions["guest_session_service"] = GuestSessionService(
             database.session, idle_timeout_seconds=guest_config.idle_timeout_seconds,
@@ -59,6 +62,7 @@ def create_app() -> Flask:
 
     app.register_blueprint(ApprovalBlueprint)
     app.register_blueprint(AuthenticationBlueprint)
+    app.register_blueprint(BookingHistoryBlueprint)
     app.register_blueprint(ConversationBlueprint)
     app.register_blueprint(GuestSessionBlueprint)
     app.register_blueprint(HealthBlueprint)

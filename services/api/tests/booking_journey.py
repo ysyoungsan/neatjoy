@@ -41,6 +41,26 @@ class BookingJourney:
             assert api.responses.create.await_count == len(responses)
         return turn["assistant_message"]["content_json"]
 
+    def _check_history(self, ticket_id, status, *, offer=None, decision=None):
+        ticket = self._request(f"/tickets/{ticket_id}/status", method="GET", actor="customer")
+        assert ticket["ticket_id"] == ticket_id and ticket["status"] == status
+        assert set(ticket) == {"ticket_id", "status", "closure_reason", "submitted_at", "updated_at", "property"}
+        expected_reason = "completed" if decision == "approved" else "declined"
+        assert ticket["closure_reason"] == (expected_reason if status == "closed" else None)
+
+        history = self._request(f"/quotes/history?ticket_id={ticket_id}", method="GET", actor="customer")
+        assert history == self._request("/quotes/history", method="GET", actor="customer")
+        if offer is None:
+            assert history == {"quotes": [], "next_offset": None}
+            return
+        quote, = history["quotes"]
+        for key in ("ticket_id", "quote_id", "property", "revision", "scope", "terms", "total_minor", "currency", "expires_at"):
+            assert quote[key] == offer[key]
+        assert quote["property"] == ticket["property"]
+        assert quote["decision"] == decision and (quote["decided_at"] is None) == (decision is None)
+        final = "accepted" if decision == "approved" else "declined"
+        assert quote["status"] == (final if status == "closed" else "offered")
+
     def submit(self, buildup):
         self._request("/guest-session", status=204)
         chat = self._request("/conversations", status=201)["id"]
@@ -84,6 +104,7 @@ class BookingJourney:
         receipt = self._request(f"{path}/booking/confirm", actor="customer", body=confirmation)
         assert self._request(f"{path}/booking/confirm", actor="customer", body=confirmation) == receipt
         assert self._request("/quotes/pending", method="GET", actor="customer")["quotes"] == []
+        self._check_history(receipt["ticket_id"], "submitted")
         cleared = self._request(f"{path}/properties", actor="customer", method="GET")
         assert cleared["selected_customer_property_id"] is None
         assert cleared["booking_revision"] == review["booking_revision"] + 1
@@ -106,12 +127,18 @@ class BookingJourney:
         else:
             assert page == empty
             item = previous
+        if previous is None:
+            self._check_history(ticket_id, "in_progress", offer=item if customer else None)
+        else:
+            self._check_history(ticket_id, "closed", offer=item, decision=decision)
         target = f"quotes/{item['quote_id']}/approvals" if customer else "owner-reviews"
         path = f"/tickets/{ticket_id}/{target}/{item['approval_id']}/decision"
         body = {"decision": decision}
         result = self._request(path, actor=actor, body=body)
         assert result == {"approval_id": item["approval_id"], "decision": decision}
         assert self._request(listing, method="GET", actor=actor) == empty
+        if previous is None and customer:
+            self._check_history(ticket_id, "in_progress", offer=item, decision=decision)
         assert self._request(path, actor=actor, body=body) == result
         opposite = "declined" if decision == "approved" else "approved"
         self._request(path, actor=actor, body={"decision": opposite}, status=409)

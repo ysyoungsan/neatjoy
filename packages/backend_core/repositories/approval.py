@@ -102,10 +102,7 @@ class ApprovalRepository:
 
     @classmethod
     def _pending_requests(cls, *, owner: bool):
-        latest = (
-            select(State.id).where(State.ticket_id == Ticket.id)
-            .order_by(State.version.desc()).limit(1).correlate(Ticket).scalar_subquery()
-        )
+        latest = StateRepository.latest_id_for_ticket()
         other = aliased(Approval)
         duplicate = select(other.id).where(
             other.ticket_id == Approval.ticket_id, other.decision_maker == Approval.decision_maker,

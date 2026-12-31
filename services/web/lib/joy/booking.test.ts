@@ -1,6 +1,8 @@
 import { expect, test } from "vitest";
 
-import { bookingConfirmation, bookingReceipt, bookingReview, pendingOwnerReviews, pendingQuotes } from "./booking";
+import {
+  bookingConfirmation, bookingReceipt, bookingReview, pendingOwnerReviews, pendingQuotes, quoteHistory, ticketStatus,
+} from "./booking";
 
 const confirmation = { booking_revision: 4, review_key: "c".repeat(64) };
 const review = {
@@ -40,13 +42,14 @@ const approval = {
   property: review.property,
 };
 
+const offer = {
+  quote_id: "7df3f0e4-2238-4933-b683-70ef91b0f911",
+  revision: 2, total_minor: 10400, currency: "AUD", expires_at: "2026-12-26T10:00:00+11:00",
+  scope: { inclusions: ["Shower"] }, terms: { payment: "after_service" },
+};
+
 test("a pending quote identifies the exact offer, amount and approval", () => {
-  const quote = {
-    ...approval,
-    quote_id: "7df3f0e4-2238-4933-b683-70ef91b0f911",
-    revision: 2, total_minor: 10400, currency: "AUD", expires_at: "2026-12-26T10:00:00+11:00",
-    scope: { inclusions: ["Shower"] }, terms: { payment: "after_service" },
-  };
+  const quote = { ...approval, ...offer };
   const page = { quotes: [quote], next_offset: 1 };
   expect(pendingQuotes.parse(page)).toEqual(page);
   for (const change of [
@@ -54,6 +57,33 @@ test("a pending quote identifies the exact offer, amount and approval", () => {
     { terms: [] }, { expires_at: "yesterday" }, { request_json: {} },
   ]) {
     expect(pendingQuotes.safeParse({ ...page, quotes: [{ ...quote, ...change }] }).success).toBe(false);
+  }
+});
+
+test("only closed tickets carry a closure reason", () => {
+  const ticket = {
+    ticket_id: approval.ticket_id, property: review.property, submitted_at: approval.requested_at,
+    updated_at: approval.requested_at, closure_reason: null,
+  };
+  for (const status of ["submitted", "open", "in_progress"]) {
+    expect(ticketStatus.safeParse({ ...ticket, status }).success).toBe(true);
+    expect(ticketStatus.safeParse({ ...ticket, status, closure_reason: "declined" }).success).toBe(false);
+  }
+  expect(ticketStatus.safeParse({ ...ticket, status: "closed" }).success).toBe(false);
+  expect(ticketStatus.safeParse({ ...ticket, status: "closed", closure_reason: "completed" }).success).toBe(true);
+  expect(ticketStatus.safeParse({ ...ticket, status: "open", execution_block: {} }).success).toBe(false);
+});
+
+test("history separates the customer decision from the Worker's quote status", () => {
+  const item = {
+    ...offer, ticket_id: approval.ticket_id, property: review.property, created_at: approval.requested_at,
+    decision: "approved", decided_at: approval.requested_at, status: "accepted",
+  };
+  const page = { quotes: [item, { ...item, status: "declined", decision: "declined" },
+    { ...item, status: "offered" }], next_offset: null };
+  expect(quoteHistory.parse(page)).toEqual(page);
+  for (const change of [{ status: "draft" }, { decision: null }, { decided_at: null }, { request_json: {} }]) {
+    expect(quoteHistory.safeParse({ ...page, quotes: [{ ...item, ...change }] }).success).toBe(false);
   }
 });
 

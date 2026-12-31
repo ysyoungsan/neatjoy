@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.state import State
+from backend_core.db.models.ticket import Ticket
 from backend_core.schemas.state import StateData
 
 
@@ -18,6 +19,14 @@ class StateRepository:
 
     def __init__(self, session: Session):
         self._session = session
+
+    @staticmethod
+    def latest_id_for_ticket():
+        """Join only the most recent snapshot in a Ticket query."""
+        return (
+            select(State.id).where(State.ticket_id == Ticket.id)
+            .order_by(State.version.desc()).limit(1).correlate(Ticket).scalar_subquery()
+        )
 
     def latest(self, ticket_id: UUID) -> State | None:
         return self._session.scalar(

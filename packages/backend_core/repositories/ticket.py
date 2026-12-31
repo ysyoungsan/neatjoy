@@ -17,6 +17,7 @@ from backend_core.schemas.statuses import TicketClosureReason
 from backend_core.schemas.ticket import JobPlan, TicketRequest
 
 from .claim import ClaimRepository, ClaimRules, VerifyReconciliation
+from .customer import CustomerRepository
 from .state import StateRepository
 
 
@@ -50,6 +51,22 @@ class TicketRepository:
     def _require_transaction(self) -> None:
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
+
+    def customer_status(self, ticket_id: UUID, *, customer_id: UUID):
+        """A confirmed Ticket is visible even before the Worker initialises it."""
+        row = self._session.execute(
+            CustomerRepository.ticket_properties(customer_id)
+            .add_columns(
+                Ticket.created_at.label("submitted_at"), TicketType.key.label("type_key"),
+                State.created_at.label("state_at"), State.data["ticket"].label("progress"),
+            )
+            .join_from(Ticket, TicketType, TicketType.id == Ticket.ticket_type_id)
+            .join_from(Ticket, State, State.id == StateRepository.latest_id_for_ticket(), isouter=True)
+            .where(Ticket.id == ticket_id)
+        ).one_or_none()
+        if row is None:
+            raise PermissionError("Ticket access required")
+        return row
 
     def request_data(self, request_key: str, *, customer_property_id: UUID | None = None) -> dict | None:
         """Read the original request before rebuilding a replay with server-selected values."""

@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from src.access import Access
 from src.requests import ApiRequest
 from src.responses import ApiResponse
-from src.schemas import ApprovalDecisionRequest, ApprovalDecisionResult, ApprovalQuery
+from src.schemas import ApprovalDecisionRequest, ApprovalDecisionResult
 
 blp = Blueprint("approvals", __name__)
 
@@ -43,18 +43,11 @@ class ApprovalResource:
         return ApiResponse.json(ApprovalDecisionResult(approval_id=result.id, decision=result.decision))
 
     @staticmethod
-    def _page() -> dict:
-        request.max_content_length = current_app.config["APPROVAL_MAX_REQUEST_BYTES"]
-        if request.get_data():
-            abort(HTTPStatus.BAD_REQUEST)
-        return ApiRequest.page(ApprovalQuery)
-
-    @staticmethod
     @blp.get("/owner-reviews/pending")
     @Access.business_owner_required
     def pending_owner_reviews(*, business_owner_id: UUID) -> Response:
         pending = ApprovalResource._service().pending_owner_reviews(
-            owner_id=business_owner_id, **ApprovalResource._page(),
+            owner_id=business_owner_id, **ApiRequest.ticket_page(),
         )
         return ApiResponse.json(pending)
 
@@ -63,7 +56,7 @@ class ApprovalResource:
     @Access.customer_required
     def pending_quotes(*, customer_id: UUID) -> Response:
         pending = ApprovalResource._service().pending_quotes(
-            customer_id=customer_id, **ApprovalResource._page(),
+            customer_id=customer_id, **ApiRequest.ticket_page(),
         )
         return ApiResponse.json(pending)
 

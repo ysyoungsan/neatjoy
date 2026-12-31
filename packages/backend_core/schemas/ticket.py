@@ -1,12 +1,33 @@
-"""Internal contracts for accepted Ticket requests and versioned Job plans."""
+"""Ticket requests, customer-facing status and versioned Job plans."""
 
 import json
+from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
+from .conversation import PropertyOption
 from .state import RecordId
+from .statuses import TicketClosureReason, TicketStatus
 from .workflow import Contract, Key
+
+
+class CustomerTicketStatus(Contract):
+    """Submitted is a receipt awaiting the Worker's first State."""
+
+    ticket_id: UUID
+    property: PropertyOption
+    submitted_at: datetime
+    updated_at: datetime
+    status: TicketStatus | Literal["submitted"]
+    closure_reason: TicketClosureReason | None
+
+    @model_validator(mode="after")
+    def validate_closure(self):
+        if (self.status == "closed") != (self.closure_reason is not None):
+            raise ValueError("Only a closed Ticket has a closure reason")
+        return self
 
 
 class TicketRequest(Contract):

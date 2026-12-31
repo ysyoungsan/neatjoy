@@ -2,13 +2,24 @@
 
 from http import HTTPStatus
 
-from flask import abort, request
+from flask import abort, current_app, request
 from pydantic import ValidationError
 
-from src.schemas import PageQuery
+from src.schemas import PageQuery, TicketFilterQuery
 
 
 class ApiRequest:
+    @staticmethod
+    def require_no_body() -> None:
+        request.max_content_length = current_app.config["APPROVAL_MAX_REQUEST_BYTES"]
+        if request.get_data():
+            abort(HTTPStatus.BAD_REQUEST)
+
+    @staticmethod
+    def ticket_page() -> dict:
+        ApiRequest.require_no_body()
+        return ApiRequest.page(TicketFilterQuery)
+
     @staticmethod
     def page(query: type[PageQuery]) -> dict:
         for name, values in request.args.lists():

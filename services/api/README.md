@@ -318,6 +318,31 @@ The response contains `ticket_id` (UUID). Show the request as submitted. The Wor
 
 An inaccessible conversation returns `404`. A closed conversation, incomplete or unsupported request, stale review or changed rules returns `409` for a new submission. Refresh the details and get fresh consent. Unavailable booking rules or an inactive Ticket type return `503`. Failed submissions leave the draft intact.
 
+## Ticket status and Quote history
+
+Both read-only endpoints require a customer bearer token and return `Cache-Control: no-store`. Access follows the exact CustomerProperty link on the Ticket. Sharing a street address does not grant access. Omit the request body. Missing or invalid credentials return `401`, an incorrect role returns `403` and invalid query parameters return `400`.
+
+### Ticket status
+
+Use `GET /tickets/{ticket_id}/status` with the ID from the booking receipt and no query parameters. A missing or inaccessible Ticket returns `404`. The [response](../../packages/backend_core/schemas/ticket.py) includes `ticket_id`, `property`, `submitted_at`, `updated_at`, `status` and `closure_reason`.
+
+| Status | Meaning |
+| --- | --- |
+| `submitted` | Flask committed the request. This API label applies until the Worker writes the first State. |
+| `open` | The Worker initialised the Ticket. |
+| `in_progress` | Execution has started. The Ticket may be waiting for a decision. |
+| `closed` | The Worker committed closure. Read `closure_reason` for the outcome. |
+
+`closure_reason` is null until closure, then `completed`, `declined`, `cancelled` or `unable_to_complete`. The latest State supplies the status and update time. Before initialisation both timestamps equal the submission time. Completing the current quote Workflow does not confirm an appointment.
+
+### Quote history
+
+`GET /quotes/history` lists issued revisions across the customer's properties, newest first. Use `GET /quotes/history?ticket_id={ticket_id}` to restrict results to one Ticket. The optional `limit` (1–100, default 50) and `offset` (default 0) follow the [pending lists](#pending-quotes-and-owner-reviews). An unknown or inaccessible Ticket returns an empty page.
+
+The [history response](../../packages/backend_core/schemas/approval.py) contains `quotes` and `next_offset`. Each item includes the Ticket and Quote IDs, property, revision, saved scope, terms, total in minor units, currency, creation and expiry timestamps, and stored `status` (`offered`, `accepted`, `declined`, `expired` or `superseded`). Drafts are private. The [website contract](../web/lib/joy/booking.ts) validates both responses.
+
+`decision` and `decided_at` are null until the customer responds. An `approved` or `declined` decision can appear while the Quote is still `offered`. The Worker applies the decision on its next eligible run. Only use [pending quotes](#pending-quotes-and-owner-reviews) to offer decision actions.
+
 ## Pending quotes and owner reviews
 
 Send the signed-in user's Supabase bearer token. Both lists are read-only and return `200` with `Cache-Control: no-store`.
