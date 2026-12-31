@@ -3,11 +3,11 @@
 from collections.abc import Collection, Mapping
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import ContextItem
+from backend_core.db.models import ContextItem, Job, JobContext, Ticket
 from backend_core.schemas.booking_rules import BOOKING_RULE_KEYS, BookingConfiguration, BookingRules
 
 
@@ -89,10 +89,56 @@ class ContextItemRepository:
         if not changes or not BOOKING_RULE_KEYS.issuperset(changes):
             raise ValueError("Select one or more booking rule revisions")
 
+        active = self._lock_booking_rules()
+        return self._activate(active, changes)
+
+    def publish_booking_content(self, rules: BookingRules) -> dict[str, int]:
+        """Allocate revisions only for changed files, preserving existing drafts and pinned IDs."""
+        self._require_transaction()
+        active = self._lock_booking_rules()
+        versions = {key: item.version for key, item in active.items()}
+        changed = {
+            key: content for key, content in rules.model_dump(mode="json").items()
+            if key not in active or active[key].kind != "rule" or active[key].content_json != content
+        }
+        if not changed:
+            return versions
+
+        previous = active.get("service_rules")
+        if previous is not None and "schema_version" not in previous.content_json:
+            self._check_legacy_bookings()
+
+        latest = self._session.execute(
+            select(ContextItem.key, func.max(ContextItem.version).label("version"))
+            .where(ContextItem.key.in_(changed)).group_by(ContextItem.key)
+        )
+        next_versions = {row.key: row.version + 1 for row in latest}
+        drafts = {}
+        for key, content in changed.items():
+            versions[key] = next_versions.get(key, 1)
+            drafts[key] = self.create_draft(key=key, version=versions[key], content_json=content)
+        self._activate(active, drafts)
+        return versions
+
+    def _check_legacy_bookings(self) -> None:
+        """Legacy bookings select active rules on first claim, not at confirmation."""
+        pending = self._session.scalar(
+            select(Ticket.id)
+            .outerjoin(Job, Job.ticket_id == Ticket.id)
+            .outerjoin(JobContext, JobContext.job_id == Job.id)
+            .where(Ticket.request_json["condition_flags"].is_not(None), JobContext.id.is_(None))
+            .limit(1)
+        )
+        if pending is not None:
+            raise ValueError("Allow legacy booking Jobs to pin their rules before publication")
+
+    def _lock_booking_rules(self) -> dict[str, ContextItem]:
         # The first publication has no active rows to lock. Serialize publishers
         # before reading the remaining active revisions, including on first use.
         self._session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('neatjoy.booking_rules', 0))"))
-        active = self.get_active(BOOKING_RULE_KEYS, for_update=True)
+        return self.get_active(BOOKING_RULE_KEYS, for_update=True)
+
+    def _activate(self, active: dict[str, ContextItem], changes: Mapping[str, UUID]) -> BookingConfiguration:
         proposed = self.get_by_ids(changes)
         for key, item in proposed.items():
             if key in active and item.version < active[key].version:

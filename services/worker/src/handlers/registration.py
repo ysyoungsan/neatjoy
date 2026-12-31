@@ -5,7 +5,9 @@ from typing import NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
-from backend_core.schemas.booking import OWNER_APPROVAL_HANDLER, QUOTE_APPROVAL_HANDLER
+from backend_core.schemas.booking import (
+    GENERATE_QUOTE_HANDLER, OWNER_APPROVAL_HANDLER, QUOTE_APPROVAL_HANDLER, VALIDATE_REQUEST_HANDLER,
+)
 from backend_core.schemas.reconciliation import RECONCILIATION_STEP
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.quote_service import QuoteService
@@ -32,10 +34,10 @@ class HandlerRegistryFactory:
     def registrations(self) -> tuple[HandlerRegistration, ...]:
         approvals = ApprovalService(self.session_factory)
         return (
-            HandlerRegistration(key="validate_request", handler=ValidateRequestHandler(), retry_safe=True),
+            HandlerRegistration(key=VALIDATE_REQUEST_HANDLER, handler=ValidateRequestHandler(), retry_safe=True),
             HandlerRegistration(key=OWNER_APPROVAL_HANDLER, handler=RequestOwnerApprovalHandler(approvals), retry_safe=True),
             HandlerRegistration(
-                key="generate_quote", handler=GenerateQuoteHandler(QuoteService(self.session_factory)), retry_safe=True,
+                key=GENERATE_QUOTE_HANDLER, handler=GenerateQuoteHandler(QuoteService(self.session_factory)), retry_safe=True,
             ),
             HandlerRegistration(key=QUOTE_APPROVAL_HANDLER, handler=RequestQuoteApprovalHandler(approvals), retry_safe=True),
         )

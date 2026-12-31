@@ -45,7 +45,7 @@ services:
       retries: 10
 
   worker:
-    build:
+    build: &worker-build
       context: ../..
       dockerfile: services/worker/Dockerfile
     depends_on:
@@ -67,6 +67,20 @@ services:
       WORKER_CLAIM_RETRY_DELAY_SECONDS:
       WORKER_RECONCILIATION_MAX_ATTEMPTS:
       WORKER_RECONCILIATION_DELAY_SECONDS:
+
+  booking-setup:
+    profiles: [tools]
+    build: *worker-build
+    depends_on:
+      supabase-db-roles:
+        condition: service_completed_successfully
+    entrypoint: [python, -m, src.setup_booking]
+    environment:
+      DATABASE_URL: *app-database-url
+      BOOKING_TICKET_TYPE_KEY:
+    volumes:
+      - ./booking-rules:/app/infra/local/booking-rules:ro
+      - ./prepare-quote.json:/app/infra/local/prepare-quote.json:ro
 
   alembic:
     profiles: [tools]

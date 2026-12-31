@@ -105,6 +105,8 @@ Pricing questions must be required when applicable. Workload tables use bathroom
 
 #### Publishing booking rules
 
+The [one-off booking setup command](../infra/local/README.md#publication-and-verification) publishes the three rule files, quote Workflow and booking TicketType atomically. It assigns revisions only to changed records and preserves existing references. Run it separately from migrations and Worker startup.
+
 Use [ContextItemRepository](../packages/backend_core/repositories/context_item.py) from a trusted backend transaction. `create_draft` accepts an explicit revision number and returns an inactive ContextItem ID. Repeating the same key, revision, kind and content preserves its ID and activation status. Conflicting content needs a new revision.
 
 For the first publication, pass all three draft IDs keyed by `service_rules`, `assessment_rules` and `pricing_rules` to `publish_booking_rules`. Later publications can supply just the changed keys. The repository serializes publishers, checks the proposed combination against the remaining active revisions and rejects stale replacements. The caller commits all changes together. Before switching the active rules, allow any unclaimed legacy bookings to pin the original revisions. Publish the [updated Workflow](../infra/local/prepare-quote.json) and a corresponding TicketType as new revisions for new bookings.

@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from .booking_rules import BookingConfiguration, BookingRules
 
 
+VALIDATE_REQUEST_HANDLER = "validate_request"
+GENERATE_QUOTE_HANDLER = "generate_quote"
 QUOTE_APPROVAL_HANDLER = "request_quote_approval"
 OWNER_APPROVAL_HANDLER = "request_owner_approval"
 OWNER_APPROVAL_OUTPUT = "owner_approval"

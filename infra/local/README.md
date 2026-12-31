@@ -94,14 +94,25 @@ A standard bathroom with light buildup and a glass-screen shower takes 60 cleani
 
 ### Publication and verification
 
-Each filename without `.json` is its ContextItem key. The file contains only `content_json`. Keep the JSON `schema_version` separate from the database revision. Use a new ContextItem revision when changing published content. [Publish the three rules together](../../docs/spec.md#publishing-booking-rules) and link the booking TicketType to the Workflow. Editing files or starting the Worker does not publish anything.
+After [applying the migrations](#apply-application-migrations), review the trial files and run this one-off command from `infra/local` to publish them to local Supabase.
+
+```powershell
+docker compose run --build --rm booking-setup
+```
+
+The [setup command](../../services/worker/src/setup_booking.py) validates the three files and [prepare-quote.json](prepare-quote.json). It publishes the [rules](../../docs/spec.md#publishing-booking-rules), the `prepare_quote` Workflow and the booking TicketType in one transaction. It prints the active revisions on success. A failure rolls back the whole publication. Normal startup never runs this command.
+
+- The TicketType uses the same `BOOKING_TICKET_TYPE_KEY` as Flask (default `booking`). Its single Job points to the published Workflow ID.
+- Each rule filename without `.json` is its ContextItem key. The file contains only `content_json`. Keep `schema_version` separate from the database revision.
+- Rerunning unchanged files keeps their IDs. Changed rules get new revisions independently. A changed Workflow gets a new ID and TicketType revision. Confirmed bookings retain their original references.
+- Use `docker compose run --rm booking-setup --help` for options. With the Worker environment and `DATABASE_URL` configured, the equivalent host command from `services/worker` is `python -m src.setup_booking`. Use `--directory` for another directory containing `booking-rules/` and `prepare-quote.json`.
 
 The [trial tests](../../services/worker/src/tests/test_trial_booking_rules.py) read these files directly. With the [Worker test environment](../../services/worker/README.md#run-the-full-worker-test-suite) and PostgreSQL server tools on PATH, run from the repository root.
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path packages).Path + ';' + (Resolve-Path services/worker/src).Path
 $env:NEATJOY_RUN_CONCURRENCY_TESTS = "1"
-python -m pytest -q services/worker/src/tests/test_trial_booking_rules.py
+python -m pytest -q services/worker/src/tests/test_trial_booking_rules.py services/worker/src/tests/test_booking_setup.py
 ```
 
 The older [booking-rules.sql](booking-rules.sql) supplies two inactive drafts for legacy Workflow tests. Skip it when setting up the current trial.
