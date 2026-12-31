@@ -41,6 +41,7 @@ class JoyConfig(BaseModel):
     api_key: SecretStr = Field(min_length=1, repr=False)
     model: str = Field(pattern=r"^\S+$")
     history_limit: PositiveInt
+    booking_history_page_size: int = Field(ge=1, le=100)
     timeout_seconds: PositiveInt
     max_output_tokens: PositiveInt
     max_turns: int = Field(ge=2)
@@ -62,6 +63,7 @@ class JoyConfig(BaseModel):
             "api_key": key,
             "model": model,
             "history_limit": os.getenv("JOY_HISTORY_LIMIT", "20"),
+            "booking_history_page_size": os.getenv("JOY_BOOKING_HISTORY_PAGE_SIZE", "5"),
             "timeout_seconds": os.getenv("JOY_TIMEOUT_SECONDS", "30"),
             "max_output_tokens": os.getenv("JOY_MAX_OUTPUT_TOKENS", "1024"),
             "max_turns": os.getenv("JOY_MAX_TURNS", "5"),

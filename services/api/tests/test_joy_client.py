@@ -20,7 +20,7 @@ from src.services.joy_service import JoyService
 def environment(monkeypatch):
     for name in (
         "DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_JWT_ISSUER",
-        "OPENAI_API_KEY", "JOY_MODEL", "JOY_HISTORY_LIMIT", "JOY_TIMEOUT_SECONDS",
+        "OPENAI_API_KEY", "JOY_MODEL", "JOY_HISTORY_LIMIT", "JOY_BOOKING_HISTORY_PAGE_SIZE", "JOY_TIMEOUT_SECONDS",
         "JOY_MAX_OUTPUT_TOKENS", "JOY_MAX_TURNS", "JOY_MAX_RETRIES",
         "JOY_TRACING_DISABLED", "JOY_TRACE_INCLUDE_SENSITIVE_DATA", "JOY_STORE",
     ):
@@ -60,6 +60,8 @@ def test_partial_configuration_fails_at_startup(configured, monkeypatch, missing
 @pytest.mark.parametrize("setting, value", [
     ("JOY_MODEL", "invalid model"),
     ("JOY_HISTORY_LIMIT", "0"),
+    ("JOY_BOOKING_HISTORY_PAGE_SIZE", "0"),
+    ("JOY_BOOKING_HISTORY_PAGE_SIZE", "101"),
     ("JOY_TIMEOUT_SECONDS", "-1"),
     ("JOY_MAX_OUTPUT_TOKENS", "many"),
     ("JOY_MAX_TURNS", "1.5"),
@@ -81,6 +83,7 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
     with patch("src.clients.joy_client.AsyncOpenAI") as provider:
         app = create_app()
         monkeypatch.setenv("JOY_MODEL", "another-model")
+        monkeypatch.setenv("JOY_BOOKING_HISTORY_PAGE_SIZE", "3")
         other = create_app()
         provider.assert_not_called()
 
@@ -92,6 +95,8 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
     assert client.config.model == "test-model"
     assert other.extensions["joy_client"].config.model == "another-model"
     assert client.config.history_limit == 20
+    assert client.config.booking_history_page_size == 5
+    assert other.extensions["joy_client"].config.booking_history_page_size == 3
     assert client.config.timeout_seconds == 30
     assert client.config.max_output_tokens == 1024
     assert client.config.max_turns == 5

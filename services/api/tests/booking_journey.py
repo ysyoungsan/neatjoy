@@ -31,7 +31,7 @@ class BookingJourney:
         assert response.status_code == status, (path, response.status_code, response.json)
         return response.json
 
-    def _message(self, path, key, text, responses, *, actor=None):
+    def _message(self, path, key, text, responses, *, actor=None, expected_results=()):
         body = {"text": text, "client_message_key": key}
         with patch("src.clients.joy_client.AsyncOpenAI") as provider:
             api = provider.return_value.__aenter__.return_value
@@ -39,9 +39,38 @@ class BookingJourney:
             turn = self._request(path, body=body, actor=actor)
             assert self._request(path, body=body, actor=actor) == turn
             assert api.responses.create.await_count == len(responses)
+            if expected_results:
+                inputs = api.responses.create.await_args_list[-1].kwargs["input"]
+                results = [item["output"] for item in inputs if item.get("type") == "function_call_output"]
+                for result, facts in zip(results, expected_results, strict=True):
+                    for field, value in facts.items():
+                        assert f"{field!r}: {value!r}" in result, (field, value, result)
+                    assert "1 Test St" not in result and "ticket_id" not in result and "quote_id" not in result
         return turn["assistant_message"]["content_json"]
 
-    def _check_history(self, ticket_id, status, *, offer=None, decision=None):
+    def _ask_joy(self, booking, ticket, quote):
+        status = ticket["status"]
+        decision = quote["decision"] if quote else None
+        booking_facts = dict(
+            status=status, closure_reason=ticket["closure_reason"], suburb=ticket["property"]["suburb"], booking_number=1,
+        )
+        quote_facts = {"quotes": []}
+        if quote:
+            quote_facts = dict(
+                booking_number=1, status=quote["status"], decision=decision, currency=quote["currency"],
+                amount=f"{quote['total_minor'] / 100:.2f}", revision=quote["revision"],
+            )
+        reply = self._message(
+            f"/conversations/{booking['conversation_id']}/messages",
+            f"history-{status}-{bool(quote)}-{decision}", "What is the status of my request and quote here?",
+            [_call("get_booking_status", this_conversation_only=True, offset=0),
+             _call("get_quote_history", booking_number=1, offset=0), _answer("Here is your latest update.")],
+            actor="customer", expected_results=(booking_facts, quote_facts),
+        )
+        assert reply["action"] == "none"
+
+    def _check_history(self, booking, status, *, offer=None, decision=None):
+        ticket_id = booking["ticket_id"]
         ticket = self._request(f"/tickets/{ticket_id}/status", method="GET", actor="customer")
         assert ticket["ticket_id"] == ticket_id and ticket["status"] == status
         assert set(ticket) == {"ticket_id", "status", "closure_reason", "submitted_at", "updated_at", "property"}
@@ -52,6 +81,7 @@ class BookingJourney:
         assert history == self._request("/quotes/history", method="GET", actor="customer")
         if offer is None:
             assert history == {"quotes": [], "next_offset": None}
+            self._ask_joy(booking, ticket, None)
             return
         quote, = history["quotes"]
         for key in ("ticket_id", "quote_id", "property", "revision", "scope", "terms", "total_minor", "currency", "expires_at"):
@@ -60,6 +90,7 @@ class BookingJourney:
         assert quote["decision"] == decision and (quote["decided_at"] is None) == (decision is None)
         final = "accepted" if decision == "approved" else "declined"
         assert quote["status"] == (final if status == "closed" else "offered")
+        self._ask_joy(booking, ticket, quote)
 
     def submit(self, buildup):
         self._request("/guest-session", status=204)
@@ -104,11 +135,12 @@ class BookingJourney:
         receipt = self._request(f"{path}/booking/confirm", actor="customer", body=confirmation)
         assert self._request(f"{path}/booking/confirm", actor="customer", body=confirmation) == receipt
         assert self._request("/quotes/pending", method="GET", actor="customer")["quotes"] == []
-        self._check_history(receipt["ticket_id"], "submitted")
+        booking = {"conversation_id": chat, "ticket_id": receipt["ticket_id"], "confirmation": confirmation}
+        self._check_history(booking, "submitted")
         cleared = self._request(f"{path}/properties", actor="customer", method="GET")
         assert cleared["selected_customer_property_id"] is None
         assert cleared["booking_revision"] == review["booking_revision"] + 1
-        return {"conversation_id": chat, "ticket_id": receipt["ticket_id"], "confirmation": confirmation}
+        return booking
 
     def decide(self, actor, decision, booking, previous=None):
         customer = actor == "customer"
@@ -128,9 +160,9 @@ class BookingJourney:
             assert page == empty
             item = previous
         if previous is None:
-            self._check_history(ticket_id, "in_progress", offer=item if customer else None)
+            self._check_history(booking, "in_progress", offer=item if customer else None)
         else:
-            self._check_history(ticket_id, "closed", offer=item, decision=decision)
+            self._check_history(booking, "closed", offer=item, decision=decision)
         target = f"quotes/{item['quote_id']}/approvals" if customer else "owner-reviews"
         path = f"/tickets/{ticket_id}/{target}/{item['approval_id']}/decision"
         body = {"decision": decision}
@@ -138,7 +170,7 @@ class BookingJourney:
         assert result == {"approval_id": item["approval_id"], "decision": decision}
         assert self._request(listing, method="GET", actor=actor) == empty
         if previous is None and customer:
-            self._check_history(ticket_id, "in_progress", offer=item, decision=decision)
+            self._check_history(booking, "in_progress", offer=item, decision=decision)
         assert self._request(path, actor=actor, body=body) == result
         opposite = "declined" if decision == "approved" else "approved"
         self._request(path, actor=actor, body={"decision": opposite}, status=409)

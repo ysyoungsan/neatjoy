@@ -31,9 +31,6 @@ class QuoteRepository:
         self, *, customer_id: UUID, limit: int, offset: int, ticket_id: UUID | None = None,
     ):
         """Read issued revisions independently of whether they still permit a decision."""
-        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
-            raise ValueError("Invalid history page")
-
         # The decision can commit before the Worker changes the Quote status.
         decision_id = (
             select(Approval.id).where(
@@ -50,12 +47,10 @@ class QuoteRepository:
             .join_from(Quote, Approval, Approval.id == decision_id, isouter=True)
             .where(Quote.status.in_(get_args(IssuedQuoteStatus)))
             .order_by(Quote.created_at.desc(), Quote.ticket_id, Quote.revision.desc())
-            .offset(offset).limit(limit + 1)
         )
         if ticket_id is not None:
             query = query.where(Ticket.id == ticket_id)
-        rows = self._session.execute(query).all()
-        return rows[:limit], offset + limit if len(rows) > limit else None
+        return CustomerRepository(self._session).history_page(query, limit=limit, offset=offset)
 
     def lock_booking_step(
         self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,

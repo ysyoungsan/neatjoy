@@ -57,6 +57,7 @@ With Joy and the database configured, Flask registers [JoyService](src/services/
 | Optional setting | Default | Meaning |
 | --- | ---: | --- |
 | `JOY_HISTORY_LIMIT` | 20 | Maximum number of recent messages sent to Joy, including the current message. |
+| `JOY_BOOKING_HISTORY_PAGE_SIZE` | 5 | Submitted requests or issued quotes per lookup, from 1 to 100. |
 | `JOY_TIMEOUT_SECONDS` | 30 | Time limit for the whole run in seconds. |
 | `JOY_MAX_OUTPUT_TOKENS` | 1024 | Output token limit per model call. |
 | `JOY_MAX_TURNS` | 5 | Maximum model calls per run. Minimum 2 so Joy can read a tool result and reply. |
@@ -69,7 +70,7 @@ When Joy is enabled, Flask [validates these settings](src/config.py) at startup.
 
 ### Joy booking tools
 
-[JoyService](src/services/joy_service.py) binds [four tools](src/agents/tools/booking.py) to the verified visitor and conversation for one run. They share a snapshot of the published service, assessment and pricing rules, loaded on first use. Until all three are published, the tools return `unavailable`. General chat needs no booking configuration.
+[JoyService](src/services/joy_service.py) binds the [booking tools](src/agents/tools/booking.py) to the verified visitor and conversation for one run. The four draft tools below share a snapshot of the published service, assessment and pricing rules, loaded on first use. Until all three are published, these tools return `unavailable`. General chat and history enquiries work independently of the current rules.
 
 | Tool | Behaviour |
 | --- | --- |
@@ -79,6 +80,17 @@ When Joy is enabled, Flask [validates these settings](src/config.py) at startup.
 | `estimate_price` | Returns an indicative amount and currency for a complete, eligible draft that needs no owner review. |
 
 Guests and customers can request estimates. A selected property supplies the postcode. Otherwise Joy uses a postcode the visitor supplied in recent messages. It is used for the estimate only. Property selection, registration and formal confirmation remain separate customer actions. The tools cannot create a Ticket or issue a Quote.
+
+Signed-in customers also get two read-only tools backed by [BookingHistoryService](../../packages/backend_core/services/booking_history_service.py). Guests receive a sign-in invitation for private enquiries.
+
+| Tool | Behaviour |
+| --- | --- |
+| `get_booking_status` | Lists the customer's submitted requests for the configured booking Ticket type. Set `this_conversation_only` to search just this conversation or clear it to search across the account. |
+| `get_quote_history` | Lists issued revisions for one request or the whole account. Returns saved amounts, scope, status and any recorded decision, including decisions awaiting Worker processing. |
+
+Both tools start at offset zero and return the newest records first. Use `next_offset` for older records. Joy can match a request to its quotes by a temporary `booking_number` that lasts for one reply. Passing null searches all issued quotes. An unknown number returns `unknown_booking`. Flask keeps database IDs, street addresses and access notes out of the tool results.
+
+Allow at least three model calls in `JOY_MAX_TURNS` for a request lookup followed by its quote history and a reply. [Ticket status and Quote history](#ticket-status-and-quote-history) describe the same records on the website. Quote acceptance alone does not confirm an appointment.
 
 ## Response format
 

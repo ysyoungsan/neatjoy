@@ -3,9 +3,13 @@
 import re
 from collections.abc import Callable
 from functools import cached_property
+from typing import Annotated
+from uuid import UUID
 
 from agents import FunctionTool, function_tool
+from pydantic import Field
 
+from backend_core.schemas.approval import QuoteHistoryItem
 from backend_core.schemas.assessment import BathroomAssessment, BathroomIndex
 from backend_core.schemas.booking import BookingDraft, BookingRequest
 from backend_core.schemas.booking_draft import (
@@ -16,7 +20,72 @@ from backend_core.schemas.property import Postcode
 from backend_core.schemas.rules import MISSING, RuleValue
 from backend_core.schemas.workflow import Contract, Key
 from backend_core.services.booking_draft_service import BookingContext
+from backend_core.services.booking_history_service import BookingHistoryService
 from backend_core.services.pricing_service import PricingService
+
+
+HistoryOffset = Annotated[int, Field(ge=0, le=2**31 - 1)]
+
+
+class BookingHistoryTools:
+    """Read only the verified customer's records. References last for one Joy run."""
+
+    def __init__(
+        self, customer_id: UUID, conversation_id: UUID, *, service: BookingHistoryService,
+        ticket_type_key: str, page_size: int,
+    ):
+        self._customer_id = customer_id
+        self._conversation_id = conversation_id
+        self._service = service
+        self._ticket_type_key = ticket_type_key
+        self._page_size = page_size
+        self._booking_numbers: dict[UUID, int] = {}
+
+    def _booking_number(self, ticket_id: UUID) -> int:
+        return self._booking_numbers.setdefault(ticket_id, len(self._booking_numbers) + 1)
+
+    def get_booking_status(self, this_conversation_only: bool, offset: HistoryOffset) -> dict:
+        """List submitted requests newest first. Use offset 0 initially, then next_offset for older requests."""
+        records, next_offset = self._service.booking_statuses(
+            customer_id=self._customer_id, ticket_type_key=self._ticket_type_key,
+            conversation_id=self._conversation_id if this_conversation_only else None,
+            limit=self._page_size, offset=offset,
+        )
+        bookings = []
+        for record in records:
+            bookings.append({
+                "booking_number": self._booking_number(record.ticket_id), "suburb": record.property.suburb,
+                "submitted_at": record.submitted_at.isoformat(), "updated_at": record.updated_at.isoformat(),
+                "status": record.status, "closure_reason": record.closure_reason,
+            })
+        return {"bookings": bookings, "next_offset": next_offset}
+
+    def get_quote_history(self, booking_number: int | None, offset: HistoryOffset) -> dict:
+        """Read issued quotes. Use a booking_number from get_booking_status or null for all. Start at offset 0."""
+        ticket_id = None
+        if booking_number is not None:
+            ticket_id = next(
+                (key for key, number in self._booking_numbers.items() if number == booking_number), None,
+            )
+            if ticket_id is None:
+                return {"status": "unknown_booking"}
+        page = self._service.quote_history(
+            customer_id=self._customer_id, ticket_id=ticket_id, limit=self._page_size, offset=offset,
+        )
+        return {"quotes": [self._quote(item) for item in page.quotes], "next_offset": page.next_offset}
+
+    def _quote(self, item: QuoteHistoryItem) -> dict:
+        # Only send public scope fields. Terms, internal IDs and exact addresses stay on the website.
+        details = item.model_dump(mode="json", include={
+            "revision", "created_at", "status", "decision", "decided_at", "currency", "expires_at",
+        })
+        details["booking_number"] = self._booking_number(item.ticket_id)
+        details["amount"] = BookingTools.format_amount(item.total_minor)
+        details["suburb"] = item.property.suburb
+        details["scope"] = {key: item.scope[key] for key in (
+            "service", "frequency", "bathroom_count", "inclusions", "exclusions", "estimated_duration_minutes",
+        ) if key in item.scope}
+        return details
 
 
 class BookingEdit(Contract):
@@ -38,17 +107,20 @@ class BookingEdit(Contract):
 
 
 class BookingTools:
-    def __init__(self, turn: PendingTurn, load_context: Callable[[], BookingContext]):
+    def __init__(
+        self, turn: PendingTurn, load_context: Callable[[], BookingContext], *, history: BookingHistoryTools | None = None,
+    ):
         self._turn = turn
         self._load_context = load_context
+        self._history = history
         self._progress: BookingProgress | None = None
         self._needs_correction = False
 
     def tools(self) -> list[FunctionTool]:
-        return [
-            function_tool(method, failure_error_function=None)
-            for method in (self.list_services, self.get_booking_progress, self.update_booking_draft, self.estimate_price)
-        ]
+        methods = [self.list_services, self.get_booking_progress, self.update_booking_draft, self.estimate_price]
+        if self._history is not None:
+            methods.extend([self._history.get_booking_status, self._history.get_quote_history])
+        return [function_tool(method, failure_error_function=None) for method in methods]
 
     @cached_property
     def _context(self) -> BookingContext | None:
@@ -147,5 +219,9 @@ class BookingTools:
             price = PricingService(configuration).calculate(request)
         except (LookupError, ValueError):
             return {"status": "unavailable"}
-        whole, cents = divmod(price.total_minor, 100)
-        return {"status": "estimate", "currency": price.currency, "amount": f"{whole}.{cents:02d}"}
+        return {"status": "estimate", "currency": price.currency, "amount": self.format_amount(price.total_minor)}
+
+    @staticmethod
+    def format_amount(total_minor: int) -> str:
+        whole, cents = divmod(total_minor, 100)
+        return f"{whole}.{cents:02d}"

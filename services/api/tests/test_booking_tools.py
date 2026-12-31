@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
@@ -10,13 +11,16 @@ from openai.types.responses import Response, ResponseFunctionToolCall, ResponseO
 from pydantic import ValidationError
 
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
+from backend_core.schemas.approval import QuoteHistory, QuoteHistoryItem
 from backend_core.schemas.booking import BookingDraft
 from backend_core.schemas.booking_rules import BookingConfiguration, BookingRules
-from backend_core.schemas.conversation import JoyReply, MessageResult, PendingTurn
+from backend_core.schemas.conversation import JoyReply, MessageResult, PendingTurn, PropertyOption
+from backend_core.schemas.ticket import CustomerTicketStatus
 from backend_core.services.booking_draft_service import BookingContext
+from backend_core.services.booking_history_service import BookingHistoryService
 from backend_core.services.conversation_service import ConversationService
 from src.agents.joy import JoyAgent
-from src.agents.tools.booking import BookingEdit, BookingTools
+from src.agents.tools.booking import BookingEdit, BookingHistoryTools, BookingTools
 from src.clients.joy_client import JoyClient
 from src.config import JoyConfig
 from src.services.joy_service import JoyService, JoyUnavailable
@@ -206,6 +210,16 @@ def agent(monkeypatch):
     return JoyAgent(JoyClient(JoyConfig.from_env()))
 
 
+@pytest.fixture
+def history():
+    return Mock(spec=BookingHistoryService)
+
+
+@pytest.fixture
+def history_tools(history):
+    return partial(BookingHistoryTools, service=history, ticket_type_key="request_clean", page_size=2)
+
+
 @pytest.mark.parametrize("failure", [BookingRevisionConflict, ConversationClosed, PermissionError])
 def test_conflict_or_lost_access_during_tool_call_leaves_the_message_pending(turn, agent, failure):
     chats = Mock(spec=ConversationService)
@@ -222,7 +236,7 @@ def test_conflict_or_lost_access_during_tool_call_leaves_the_message_pending(tur
 
 
 @pytest.mark.parametrize("guest", [True, False])
-def test_real_sdk_runs_booking_tools_with_only_server_bound_identity(turn, context, agent, guest):
+def test_real_sdk_runs_booking_tools_with_only_server_bound_identity(turn, context, agent, guest, history_tools, history):
     chats = Mock(spec=ConversationService)
     chats.start_turn.return_value = turn
     chats.get_booking_context.return_value = context
@@ -235,19 +249,106 @@ def test_real_sdk_runs_booking_tools_with_only_server_bound_identity(turn, conte
             _call("update_booking_draft", changes=[edit.model_dump() for edit in _details()]),
             _call("estimate_price", postcode="2000"), _answer(),
         ])
-        JoyService(chats, agent).submit_message(chat, text="How much?", client_message_key="price", **owner)
+        joy = JoyService(chats, agent, history_tools=history_tools)
+        joy.submit_message(chat, text="How much?", client_message_key="price", **owner)
     chats.get_booking_context.assert_called_once_with(chat, booking_revision=3, **owner)
     saved = chats.save_assistant_reply.call_args.kwargs
     assert saved["expected_booking_revision"] == saved["booking_update"].booking_revision == 3
     assert len(saved["booking_update"].changes) == 3
     calls = api.responses.create.await_args_list
     assert len(calls) == 5 and calls[0].kwargs["parallel_tool_calls"] is False
-    assert {tool["name"] for tool in calls[0].kwargs["tools"]} == {
-        "list_services", "get_booking_progress", "update_booking_draft", "estimate_price",
-    }
+    tools = {tool["name"]: tool["parameters"]["properties"] for tool in calls[0].kwargs["tools"]}
+    expected = {"list_services", "get_booking_progress", "update_booking_draft", "estimate_price"}
+    if not guest:
+        expected.update({"get_booking_status", "get_quote_history"})
+        assert set(tools["get_booking_status"]) == {"this_conversation_only", "offset"}
+        assert set(tools["get_quote_history"]) == {"booking_number", "offset"}
+    assert set(tools) == expected
+    assert not history.mock_calls
     payload = str(calls[-1].kwargs["input"])
     assert "98.76" in payload and "Private gate" not in payload
     assert str(chat) not in payload and str(owner["customer_id"] or owner["guest_session_id"]) not in payload
+
+
+def test_customer_enquiry_uses_saved_quote_and_only_public_details(turn, agent, history_tools, history):
+    chats = Mock(spec=ConversationService)
+    chats.start_turn.return_value = turn
+    customer, chat, ticket = uuid4(), turn.customer_message.conversation_id, uuid4()
+    address = PropertyOption(
+        customer_property_id=uuid4(), street_address="12 Private Lane", suburb="Hills",
+        region="NSW", postcode="2000", country_code="AU",
+    )
+    now = datetime.now(UTC)
+    status = CustomerTicketStatus(
+        ticket_id=ticket, property=address, submitted_at=now, updated_at=now,
+        status="closed", closure_reason="completed",
+    )
+    quote = QuoteHistoryItem(
+        ticket_id=ticket, quote_id=uuid4(), revision=2, property=address, created_at=now,
+        status="accepted", decision="approved", decided_at=now, expires_at=None, total_minor=12005,
+        currency="AUD", terms={"note": "private terms"}, scope={"service": "wash", "access_notes": "gate code"},
+    )
+    history.booking_statuses.return_value = [status], None
+    history.quote_history.return_value = QuoteHistory(quotes=[quote], next_offset=None)
+    with patch("src.clients.joy_client.AsyncOpenAI") as provider:
+        api = provider.return_value.__aenter__.return_value
+        api.responses.create = AsyncMock(side_effect=[
+            _call("get_booking_status", this_conversation_only=True, offset=0),
+            _call("get_quote_history", booking_number=1, offset=0),
+            _answer("Your AUD 120.05 quote was accepted."),
+        ])
+        JoyService(chats, agent, history_tools=history_tools).submit_message(
+            chat, text="Which quote did I accept here?", client_message_key="enquiry", customer_id=customer,
+        )
+    history.booking_statuses.assert_called_once_with(
+        customer_id=customer, ticket_type_key="request_clean", conversation_id=chat, limit=2, offset=0,
+    )
+    history.quote_history.assert_called_once_with(customer_id=customer, ticket_id=ticket, limit=2, offset=0)
+    payload = str(api.responses.create.await_args_list[-1].kwargs["input"])
+    for fact in ("Hills", "closed", "completed", "accepted", "approved", "AUD", "120.05", "wash"):
+        assert fact in payload
+    for private in (customer, chat, ticket, address.customer_property_id, address.street_address, quote.quote_id,
+                    "private terms", "gate code", "Private gate"):
+        assert str(private) not in payload
+    chats.get_booking_context.assert_not_called()
+    saved = chats.save_assistant_reply.call_args.kwargs
+    assert saved["booking_update"] is None and saved["expected_booking_revision"] is None
+
+
+def test_empty_account_history_and_unknown_booking_never_broaden_a_search(history_tools, history):
+    customer = uuid4()
+    tools = history_tools(customer, uuid4())
+    history.booking_statuses.return_value = [], None
+    assert tools.get_booking_status(False, 2) == {"bookings": [], "next_offset": None}
+    history.booking_statuses.assert_called_once_with(
+        customer_id=customer, ticket_type_key="request_clean", conversation_id=None, limit=2, offset=2,
+    )
+    for number in (0, -1, 1):
+        assert tools.get_quote_history(number, 0) == {"status": "unknown_booking"}
+    history.quote_history.assert_not_called()
+    history.quote_history.return_value = QuoteHistory(quotes=[], next_offset=None)
+    assert tools.get_quote_history(None, 0) == {"quotes": [], "next_offset": None}
+    history.quote_history.assert_called_once_with(customer_id=customer, ticket_id=None, limit=2, offset=0)
+
+
+@pytest.mark.parametrize("guest", [True, False])
+def test_unavailable_history_never_saves_an_invented_reply(turn, agent, history_tools, history, guest):
+    chats = Mock(spec=ConversationService)
+    chats.start_turn.return_value = turn
+    history.quote_history.side_effect = ValueError("private record details")
+    owner = {"guest_session_id": uuid4()} if guest else {"customer_id": uuid4()}
+    with patch("src.clients.joy_client.AsyncOpenAI") as provider:
+        api = provider.return_value.__aenter__.return_value
+        api.responses.create = AsyncMock(return_value=_call("get_quote_history", booking_number=None, offset=0))
+        with pytest.raises(JoyUnavailable, match="could not generate"):
+            JoyService(chats, agent, history_tools=history_tools).submit_message(
+                turn.customer_message.conversation_id, text="My quotes?", client_message_key="quotes", **owner,
+            )
+    if guest:
+        history.quote_history.assert_not_called()
+    else:
+        history.quote_history.assert_called_once_with(customer_id=owner["customer_id"], ticket_id=None, limit=2, offset=0)
+    chats.save_assistant_reply.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["select_property", "register_property"])

@@ -1,4 +1,5 @@
 import os
+from functools import partial
 
 from backend_core.database import Database
 from backend_core.services.approval_service import ApprovalService
@@ -42,6 +43,7 @@ def create_app() -> Flask:
 
     if joy_config is not None:
         from src.agents.joy import JoyAgent
+        from src.agents.tools.booking import BookingHistoryTools
         from src.clients.joy_client import JoyClient
         from src.services.joy_service import JoyService
 
@@ -50,7 +52,13 @@ def create_app() -> Flask:
         app.extensions["joy_client"] = joy_client
         app.extensions["joy_agent"] = joy_agent
         if database is not None:
-            app.extensions["joy_service"] = JoyService(app.extensions["conversation_service"], joy_agent)
+            app.extensions["joy_service"] = JoyService(
+                app.extensions["conversation_service"], joy_agent,
+                history_tools=partial(
+                    BookingHistoryTools, service=app.extensions["booking_history_service"],
+                    ticket_type_key=app.config["BOOKING_TICKET_TYPE_KEY"], page_size=joy_config.booking_history_page_size,
+                ),
+            )
 
     if auth_config is not None:
         auth_client = SupabaseAuthClient(auth_config)

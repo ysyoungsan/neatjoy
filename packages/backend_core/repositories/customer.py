@@ -49,6 +49,13 @@ class CustomerRepository:
             CustomerProperty, Ticket, Ticket.customer_property_id == CustomerProperty.id,
         )
 
+    def history_page(self, query, *, limit: int, offset: int):
+        """Fetch one extra row to detect an older page without a separate count."""
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ValueError("Invalid history page")
+        rows = self._session.execute(query.offset(offset).limit(limit + 1)).all()
+        return rows[:limit], offset + limit if len(rows) > limit else None
+
     def get_property(self, customer_id: UUID, customer_property_id: UUID, *, for_update: bool = False) -> PropertyOption:
         query = self._properties(customer_id).where(CustomerProperty.id == customer_property_id)
         if for_update:

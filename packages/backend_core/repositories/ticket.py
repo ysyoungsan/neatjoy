@@ -52,21 +52,34 @@ class TicketRepository:
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
 
-    def customer_status(self, ticket_id: UUID, *, customer_id: UUID):
-        """A confirmed Ticket is visible even before the Worker initialises it."""
-        row = self._session.execute(
+    @staticmethod
+    def _customer_statuses(customer_id: UUID):
+        """Include confirmed requests even before the Worker creates their first State."""
+        return (
             CustomerRepository.ticket_properties(customer_id)
             .add_columns(
-                Ticket.created_at.label("submitted_at"), TicketType.key.label("type_key"),
+                Ticket.id.label("ticket_id"), Ticket.created_at.label("submitted_at"), TicketType.key.label("type_key"),
                 State.created_at.label("state_at"), State.data["ticket"].label("progress"),
             )
             .join_from(Ticket, TicketType, TicketType.id == Ticket.ticket_type_id)
             .join_from(Ticket, State, State.id == StateRepository.latest_id_for_ticket(), isouter=True)
-            .where(Ticket.id == ticket_id)
-        ).one_or_none()
+        )
+
+    def customer_status(self, ticket_id: UUID, *, customer_id: UUID):
+        query = self._customer_statuses(customer_id).where(Ticket.id == ticket_id)
+        row = self._session.execute(query).one_or_none()
         if row is None:
             raise PermissionError("Ticket access required")
         return row
+
+    def booking_statuses(
+        self, *, customer_id: UUID, ticket_type_key: str, conversation_id: UUID | None, limit: int, offset: int,
+    ):
+        query = self._customer_statuses(customer_id).where(TicketType.key == ticket_type_key)
+        if conversation_id is not None:
+            query = query.where(Ticket.origin_conversation_id == conversation_id)
+        query = query.order_by(Ticket.created_at.desc(), Ticket.id.desc())
+        return CustomerRepository(self._session).history_page(query, limit=limit, offset=offset)
 
     def request_data(self, request_key: str, *, customer_property_id: UUID | None = None) -> dict | None:
         """Read the original request before rebuilding a replay with server-selected values."""

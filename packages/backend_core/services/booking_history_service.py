@@ -17,20 +17,34 @@ class BookingHistoryService:
     def __init__(self, session_factory: Callable[[], Session]):
         self._session_factory = session_factory
 
+    @staticmethod
+    def _status(row) -> CustomerTicketStatus:
+        progress = None
+        if row.state_at is not None:
+            progress = TicketProgress.model_validate(row.progress)
+            if progress.id != row.ticket_id or progress.type != row.type_key:
+                raise ValueError("State Ticket mismatch")
+        return CustomerTicketStatus(
+            ticket_id=row.ticket_id, property=PropertyOption.model_validate(row),
+            submitted_at=row.submitted_at, updated_at=row.state_at or row.submitted_at,
+            status=progress.status if progress else "submitted",
+            closure_reason=progress.closure_reason if progress else None,
+        )
+
     def ticket_status(self, ticket_id: UUID, *, customer_id: UUID) -> CustomerTicketStatus:
         with self._session_factory() as session:
-            row = TicketRepository(session).customer_status(ticket_id, customer_id=customer_id)
-            progress = None
-            if row.state_at is not None:
-                progress = TicketProgress.model_validate(row.progress)
-                if progress.id != ticket_id or progress.type != row.type_key:
-                    raise ValueError("State Ticket mismatch")
-            return CustomerTicketStatus(
-                ticket_id=ticket_id, property=PropertyOption.model_validate(row),
-                submitted_at=row.submitted_at, updated_at=row.state_at or row.submitted_at,
-                status=progress.status if progress else "submitted",
-                closure_reason=progress.closure_reason if progress else None,
+            return self._status(TicketRepository(session).customer_status(ticket_id, customer_id=customer_id))
+
+    def booking_statuses(
+        self, *, customer_id: UUID, ticket_type_key: str, conversation_id: UUID | None, limit: int, offset: int,
+    ) -> tuple[list[CustomerTicketStatus], int | None]:
+        """Find the customer's requests without asking them for a Ticket ID."""
+        with self._session_factory() as session:
+            rows, next_offset = TicketRepository(session).booking_statuses(
+                customer_id=customer_id, ticket_type_key=ticket_type_key, conversation_id=conversation_id,
+                limit=limit, offset=offset,
             )
+            return [self._status(row) for row in rows], next_offset
 
     def quote_history(
         self, *, customer_id: UUID, limit: int, offset: int, ticket_id: UUID | None = None,
