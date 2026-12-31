@@ -4,12 +4,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from .rules import MISSING
+from .rules import DisplayText, MISSING
 from .workflow import Contract, Key
 
 
 ServiceOutcome = Literal["valid", "unsupported_service", "owner_review_required"]
-DisplayText = Annotated[str, Field(pattern=r"\S")]
 PositiveCount = Annotated[int, Field(ge=1)]
 
 

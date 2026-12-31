@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 
 from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.step_input import StepInputRepository
+from backend_core.schemas.assessment_rules import AssessmentRules
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
 from backend_core.schemas.service_rules import ServiceRules as ServiceRulesV2
@@ -21,6 +22,7 @@ from handlers.registration import HandlerRegistryFactory
 from services.input_registration import InputResolverFactory
 from services.step_execution import StepExecutionService
 
+from .test_assessment_rules import assessment_data
 from .test_booking_request import booking_request
 from .test_input_registration import _context, _link_property, readers
 from .test_job_attempt_integration import _claim, _new_claim_case, _seed_unclaimed_job, _snapshot, _validation_result
@@ -224,7 +226,33 @@ def test_seed_rejects_a_conflicting_version_without_partial_writes(db_session):
         )) == {"other": True}
 
 
-@pytest.mark.parametrize("key, schema", [("service_rules", ServiceRules), ("pricing_rules", PricingRules)])
+def test_assessment_uses_the_pinned_questions_after_publication(db_session, readers, assessment_data):
+    with db_session.begin():
+        original = ContextItem(key="assessment_rules", kind="rule", version=1, is_active=True,
+                               content_json=assessment_data)
+        db_session.add(original)
+        case = _custom_case(db_session, {"inputs": [{"source": "context", "key": "assessment_rules"}]})
+        claim = _claim(db_session, case)
+        context = _context(case, _start(db_session, case, claim.state_version))
+    with db_session.begin():
+        original.is_active = False
+        db_session.flush()
+        factors = assessment_data["factors"].copy()
+        factors[2] = factors[2] | {"review_on": ["unsure"]}
+        db_session.add(ContextItem(
+            key="assessment_rules", kind="rule", version=2, is_active=True,
+            content_json=assessment_data | {"factors": factors},
+        ))
+    value = InputResolverFactory(readers).build()["context"]("assessment_rules", context)
+    rules = AssessmentRules.model_validate(value)
+    assert rules.model_dump(mode="json") == assessment_data
+    result = rules.assess_scope("short_assessment", booking={}, bathroom={"screen": True, "buildup": "heavy"})
+    assert result.review_factors == ["buildup"]
+
+
+@pytest.mark.parametrize("key, schema", [
+    ("service_rules", ServiceRules), ("assessment_rules", AssessmentRules), ("pricing_rules", PricingRules),
+])
 def test_resolver_leaves_booking_rule_validation_to_the_caller(db_session, readers, key, schema):
     content = {"unexpected": True}
     with db_session.begin():

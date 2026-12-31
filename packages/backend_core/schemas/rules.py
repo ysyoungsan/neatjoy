@@ -3,9 +3,9 @@
 from collections.abc import Mapping
 from math import isfinite
 from operator import ge, gt, le, lt
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 try:
     from pydantic import MISSING
@@ -15,6 +15,7 @@ except ImportError:  # The Worker still uses Pydantic 2.12.
 from .workflow import Contract, Key
 
 
+DisplayText = Annotated[str, Field(pattern=r"\S")]
 RuleScope = Literal["booking", "bathroom"]
 FactorType = Literal["boolean", "integer", "decimal", "choice", "multi_choice", "text"]
 RuleOperator = Literal["equals", "not_equals", "in", "contains", "gt", "gte", "lt", "lte"]
