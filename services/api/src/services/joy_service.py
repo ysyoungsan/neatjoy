@@ -58,12 +58,12 @@ class JoyService:
         try:
             return self._conversations.save_assistant_reply(
                 conversation_id, turn.customer_message.id, reply=reply, booking_update=turn.booking_update,
-                expected_booking_revision=booking.expected_revision,
+                expected_booking_revision=turn.booking_revision if reply.is_booking_action else booking.expected_revision,
                 customer_id=customer_id, guest_session_id=guest_session_id,
             )
         except (BookingRevisionConflict, MessageConflict):
             raise
         except (LookupError, ValueError):
-            if turn.booking_update is None:
+            if turn.booking_update is None and not reply.is_booking_action:
                 raise
             raise JoyUnavailable("Joy could not save the booking changes") from None

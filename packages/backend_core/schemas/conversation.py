@@ -83,12 +83,22 @@ class ConversationHistory(Contract):
 
 
 class JoyReply(Contract):
-    """The only fields Joy can supply for a reply."""
+    """Joy may suggest one website action. Only the server supplies its revision."""
 
     model_config = ConfigDict(hide_input_in_errors=True, frozen=True)
 
     text: str = Field(repr=False)
-    action: Literal["none", "request_sign_in"]
+    action: Literal["none", "request_sign_in", "select_property", "register_property", "review_booking"]
+
+    @property
+    def is_booking_action(self) -> bool:
+        return self.action not in ("none", "request_sign_in")
+
+    def validate_visitor(self, *, is_guest: bool) -> None:
+        if is_guest and self.is_booking_action:
+            raise ValueError("Booking actions require an authenticated customer")
+        if not is_guest and self.action == "request_sign_in":
+            raise ValueError("Joy cannot request sign-in from an authenticated customer")
 
     @field_validator("text")
     @classmethod

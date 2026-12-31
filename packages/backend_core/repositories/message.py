@@ -1,5 +1,6 @@
 """Ordered messages scoped to a verified conversation owner."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, get_args
 from uuid import UUID
@@ -104,15 +105,18 @@ class MessageRepository:
         return MessageTurn(conversation, message)
 
     def save_assistant_reply(
-        self, conversation_id: UUID, customer_message_id: UUID, *, content_json: dict,
+        self, conversation_id: UUID, customer_message_id: UUID, *,
+        content_json: dict | Callable[[Conversation], dict],
     ) -> MessageTurn:
-        """Recheck ownership after generation. The first committed reply wins."""
-        if not isinstance(content_json, dict):
-            raise ValueError("Invalid message content")
+        """Build new content under the conversation lock. A replay never calls the builder."""
         conversation = self._conversations.get(conversation_id, for_update=True)
         latest = self._latest_visible(conversation_id)
         if latest is not None and latest.id == customer_message_id and latest.role == "customer":
             self._require_open(conversation)
+            if callable(content_json):
+                content_json = content_json(conversation)
+            if not isinstance(content_json, dict):
+                raise ValueError("Invalid message content")
             reply = self._insert(conversation_id, "assistant", content_json, None, customer_message_id)
             return MessageTurn(conversation, latest, reply)
 

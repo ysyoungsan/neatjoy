@@ -1,10 +1,12 @@
 """Conversation operations for a customer or guest verified by the caller."""
 
 from collections.abc import Callable
+from functools import partial
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from backend_core.db.models import Conversation
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, BookingRevisionConflict, ConversationRepository
 from backend_core.repositories.customer import CustomerRepository
 from backend_core.repositories.message import MessageRepository
@@ -132,21 +134,39 @@ class ConversationService:
     ) -> ConversationTurn:
         """Commit the first reply and its staged changes together. Replays are read-only."""
         reply = JoyReply.model_validate(reply)
-        content = self._text_content(reply.text)
-        content["action"] = reply.action
         with self._session_factory() as session, session.begin():
             messages = MessageRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
-            turn = messages.save_assistant_reply(
-                conversation_id, customer_message_id, content_json=content,
+            build_content = partial(
+                self._reply_content, reply=reply, update=booking_update, expected_revision=expected_booking_revision,
+                drafts=BookingDraftService(session, customer_id=customer_id, guest_session_id=guest_session_id),
             )
-            if not turn.replayed:
-                revision = turn.conversation.booking_revision
-                if expected_booking_revision is not None and revision != expected_booking_revision:
-                    raise BookingRevisionConflict("Booking revision mismatch")
-                if booking_update is not None:
-                    drafts = BookingDraftService(session, customer_id=customer_id, guest_session_id=guest_session_id)
-                    drafts.update(conversation_id, booking_update)
+            turn = messages.save_assistant_reply(
+                conversation_id, customer_message_id, content_json=build_content,
+            )
             return ConversationTurn(customer_message=turn.customer, assistant_message=turn.reply)
+
+    def _reply_content(
+        self, conversation: Conversation, *, reply: JoyReply, drafts: BookingDraftService,
+        update: BookingDraftUpdate | None, expected_revision: int | None,
+    ) -> dict:
+        """Attach the actual revision after applying any edits in this same turn."""
+        reply.validate_visitor(is_guest=conversation.customer_id is None)
+        if reply.is_booking_action and expected_revision is None:
+            raise ValueError("A booking action requires the original revision")
+        if expected_revision is not None and expected_revision != conversation.booking_revision:
+            raise BookingRevisionConflict("Booking revision mismatch")
+
+        progress = drafts.update(conversation.id, update) if update is not None else None
+        if reply.action == "review_booking":
+            progress = progress or drafts.get_progress(conversation.id)
+            if not progress.ready_for_confirmation:
+                raise BookingRevisionConflict("Booking is not ready for review")
+
+        content = self._text_content(reply.text)
+        content["action"] = reply.action
+        if reply.is_booking_action:
+            content["booking_revision"] = conversation.booking_revision
+        return content
 
     def get_history(
         self, conversation_id: UUID, *, customer_id: UUID | None = None, guest_session_id: UUID | None = None,

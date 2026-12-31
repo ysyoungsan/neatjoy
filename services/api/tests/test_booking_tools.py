@@ -19,7 +19,7 @@ from src.agents.joy import JoyAgent
 from src.agents.tools.booking import BookingEdit, BookingTools
 from src.clients.joy_client import JoyClient
 from src.config import JoyConfig
-from src.services.joy_service import JoyService
+from src.services.joy_service import JoyService, JoyUnavailable
 
 
 @pytest.fixture
@@ -188,8 +188,8 @@ def _call(name, **arguments):
     return Response.model_construct(id=f"resp_{name}", status="completed", output=[tool])
 
 
-def _answer(text="The indicative estimate is AUD 98.76."):
-    reply = JoyReply(text=text, action="none")
+def _answer(text="The indicative estimate is AUD 98.76.", action="none"):
+    reply = JoyReply(text=text, action=action)
     message = ResponseOutputMessage(
         id="msg_test", type="message", role="assistant", status="completed",
         content=[ResponseOutputText(type="output_text", text=reply.model_dump_json(), annotations=[])],
@@ -248,3 +248,50 @@ def test_real_sdk_runs_booking_tools_with_only_server_bound_identity(turn, conte
     payload = str(calls[-1].kwargs["input"])
     assert "98.76" in payload and "Private gate" not in payload
     assert str(chat) not in payload and str(owner["customer_id"] or owner["guest_session_id"]) not in payload
+
+
+@pytest.mark.parametrize("action", ["select_property", "register_property"])
+def test_property_actions_use_server_revision_without_fetching_private_details(turn, agent, action):
+    chats = Mock(spec=ConversationService)
+    chats.start_turn.return_value = turn
+    with patch("src.clients.joy_client.AsyncOpenAI") as provider:
+        api = provider.return_value.__aenter__.return_value
+        api.responses.create = AsyncMock(return_value=_answer("Use the property form.", action))
+        JoyService(chats, agent).submit_message(
+            turn.customer_message.conversation_id, text="Change address", client_message_key="property",
+            customer_id=uuid4(),
+        )
+    chats.get_booking_context.assert_not_called()
+    chats.list_properties.assert_not_called()
+    chats.select_property.assert_not_called()
+    chats.register_property.assert_not_called()
+    saved = chats.save_assistant_reply.call_args.kwargs
+    assert saved["reply"].action == action and saved["expected_booking_revision"] == turn.booking_revision
+    assert saved["booking_update"] is None
+
+
+@pytest.mark.parametrize("postcode", [None, "2000", "2001"])
+def test_review_uses_the_staged_draft_and_verified_property(turn, context, agent, postcode):
+    chats = Mock(spec=ConversationService)
+    chats.start_turn.return_value = turn
+    location = ("AU", postcode) if postcode else None
+    chats.get_booking_context.return_value = BookingContext(context.configuration, location)
+    changes = _details(screen=True) + [_edit("condition", "unsure", 0)]
+    with patch("src.clients.joy_client.AsyncOpenAI") as provider:
+        api = provider.return_value.__aenter__.return_value
+        api.responses.create = AsyncMock(side_effect=[
+            _call("update_booking_draft", changes=[edit.model_dump() for edit in changes]),
+            _answer("Please review the request before submitting.", "review_booking"),
+        ])
+        service = JoyService(chats, agent)
+        request = dict(text="Can I proceed?", client_message_key="review", customer_id=uuid4())
+        if postcode != "2000":
+            with pytest.raises(JoyUnavailable):
+                service.submit_message(turn.customer_message.conversation_id, **request)
+            chats.save_assistant_reply.assert_not_called()
+            return
+        service.submit_message(turn.customer_message.conversation_id, **request)
+    # Owner assessment can follow customer review. No price or approval is implied.
+    saved = chats.save_assistant_reply.call_args.kwargs
+    assert saved["reply"].action == "review_booking" and saved["booking_update"] == turn.booking_update
+    assert saved["expected_booking_revision"] == 3

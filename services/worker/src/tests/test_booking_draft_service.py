@@ -38,6 +38,55 @@ def _edit(revision, key, value):
     return BookingDraftUpdate(booking_revision=revision, changes=[_set_field(key, value)])
 
 
+def _complete_update(revision):
+    return BookingDraftUpdate(booking_revision=revision, changes=[
+        _set_field("frequency", "one_off"),
+        _set_field("service", "bathroom_cleaning"),
+        {"operation": "set", "scope": "booking", "key": "access", "value": True},
+        {"operation": "set", "scope": "bathroom", "bathroom_index": 0, "key": "screen", "value": False},
+    ])
+
+
+def test_review_action_matches_committed_edits_and_replays_after_a_switch(sessions, booking_configuration):
+    customer_id = _customer(sessions)
+    service = ConversationService(sessions)
+    chat = service.create_conversation(customer_id=customer_id)
+    with sessions() as session, session.begin():
+        _publish(session, booking_configuration)
+        first = _saved_property(session, customer_id).id
+        second = _saved_property(session, customer_id, "2 Test St").id
+
+    request = dict(text="Review my request", client_message_key="review", customer_id=customer_id)
+    message = service.start_turn(chat.id, **request).customer_message
+    reply = JoyReply(text="Review the details", action="review_booking")
+    with pytest.raises(BookingRevisionConflict):
+        service.save_assistant_reply(
+            chat.id, message.id, customer_id=customer_id, reply=reply,
+            booking_update=_complete_update(0), expected_booking_revision=0,
+        )
+    # A complete draft without a selection cannot be offered for review. Edits roll back too.
+    retry = service.start_turn(chat.id, **request)
+    assert retry.booking_revision == 0 and retry.booking_draft is None
+    service.select_property(chat.id, customer_id=customer_id, customer_property_id=first, booking_revision=0)
+    with pytest.raises(BookingRevisionConflict):
+        service.save_assistant_reply(
+            chat.id, message.id, customer_id=customer_id, reply=reply, expected_booking_revision=1,
+        )
+
+    save = partial(
+        service.save_assistant_reply, chat.id, message.id, customer_id=customer_id, reply=reply,
+        booking_update=_complete_update(1), expected_booking_revision=1,
+    )
+    saved = save()
+    assert saved.assistant_message.content_json == {
+        "blocks": [{"type": "text", "text": reply.text}], "action": "review_booking", "booking_revision": 2,
+    }
+    service.select_property(chat.id, customer_id=customer_id, customer_property_id=second, booking_revision=2)
+    assert save() == service.start_turn(chat.id, **request) == saved
+    assert service.get_history(chat.id, customer_id=customer_id).messages == [message, saved.assistant_message]
+    assert service.list_properties(chat.id, customer_id=customer_id).booking_revision == 3
+
+
 def test_booking_tools_use_the_current_owners_location_and_reject_a_stale_estimate(sessions, booking_configuration):
     customer_id = _customer(sessions)
     service = ConversationService(sessions)
@@ -152,13 +201,14 @@ def test_concurrent_message_retries_save_only_the_winning_replies_edits(fresh_po
         pending.stage_booking_changes([_set_field("bathroom_count", count)])
         ready.wait()
         return service.save_assistant_reply(
-            chat.id, pending.customer_message.id, reply=JoyReply(text=str(count), action="none"),
-            booking_update=pending.booking_update, **owner,
+            chat.id, pending.customer_message.id, reply=JoyReply(text=str(count), action="select_property"),
+            booking_update=pending.booking_update, expected_booking_revision=pending.booking_revision, **owner,
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.map(retry, [1, 2])
     assert first == second
+    assert first.assistant_message.content_json["booking_revision"] == 1
     assert service.get_history(chat.id, **owner).messages == [first.customer_message, first.assistant_message]
     count = int(first.assistant_message.content_json["blocks"][0]["text"])
     with sessions() as session:
@@ -265,13 +315,7 @@ def test_only_an_eligible_selected_property_enables_confirmation(
         conversations = ConversationRepository(db_session, customer_id=link.customer_id)
         chat = conversations.create()
         service = BookingDraftService(db_session, customer_id=link.customer_id)
-        update = BookingDraftUpdate(booking_revision=0, changes=[
-            {"operation": "set", "scope": "draft", "key": "frequency", "value": "one_off"},
-            {"operation": "set", "scope": "draft", "key": "service", "value": "bathroom_cleaning"},
-            {"operation": "set", "scope": "booking", "key": "access", "value": True},
-            {"operation": "set", "scope": "bathroom", "bathroom_index": 0, "key": "screen", "value": False},
-        ])
-        result = service.update(chat.id, update)
+        result = service.update(chat.id, _complete_update(0))
         assert result.booking_revision == 1 and result.draft_complete
         assert not result.ready_for_confirmation
         selected = service.select_property(chat.id, customer_property_id=link.id, expected_revision=1)

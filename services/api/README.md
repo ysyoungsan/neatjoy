@@ -50,7 +50,7 @@ Joy is optional. For local Compose, set both `OPENAI_API_KEY` and `JOY_MODEL` in
 
 Leave both values blank to run without Joy. Providing only one fails startup. Use a model that supports function calling and structured output through the Responses API. Flask registers the [SDK client](src/clients/joy_client.py) and [JoyAgent](src/agents/joy.py) as `joy_client` and `joy_agent` in `app.extensions` without making a model request.
 
-Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply(turn, is_guest=...)` method takes a saved pending turn and the caller’s verified guest status. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py). Only guests can receive the `request_sign_in` action.
+Joy loads [instructions.md](src/agents/instructions.md) at startup. Its `reply` method receives a pending turn, the caller’s verified guest status and the booking tools. It sends recent text in order, including the current message once, and returns a validated [JoyReply](../../packages/backend_core/schemas/conversation.py) with text and one [website action](#joy-website-actions).
 
 With Joy and the database configured, Flask registers [JoyService](src/services/joy_service.py) as `app.extensions["joy_service"]`. The [message endpoint](src/resources/conversation.py) uses it to commit the customer message, run Joy outside the transaction and save the reply. Without Joy, message submission returns `503` before saving anything. Creating, listing, reading and closing conversations remain available.
 
@@ -222,7 +222,7 @@ Send messages as `application/json`. Both strings must contain non-whitespace ch
 
 The API chooses the owner and message role. Unknown fields and repeated query parameters are rejected.
 
-On success, the response is a [ConversationTurn](../../packages/backend_core/schemas/conversation.py) with two message objects, `customer_message` and `assistant_message`. Each has the same format as a history entry. The assistant’s `reply_to_message_id` matches the customer message’s `id`. Display the text in `assistant_message.content_json.blocks`. The `assistant_message.content_json.action` value is `none` or `request_sign_in`. The latter invites a guest to sign in and grants no permissions.
+On success, the response is a [ConversationTurn](../../packages/backend_core/schemas/conversation.py) with two message objects, `customer_message` and `assistant_message`. Each has the same format as a history entry. The assistant’s `reply_to_message_id` matches the customer message’s `id`. Display the text in `assistant_message.content_json.blocks` and use `assistant_message.content_json.action` for the optional website control.
 
 After a timeout or `503`, retry the same conversation, key, text and reply target. An unanswered message resumes with the latest booking draft. A completed turn returns the saved pair without calling Joy again, even after closure. Simultaneous retries can both invoke Joy. Only the first successful reply and its booking edits are saved, in one transaction.
 
@@ -235,6 +235,30 @@ The server manages the draft and revision. If the booking changes while Joy prep
 | 404 | The conversation is missing or belongs to someone else. |
 | 409 | The booking revision changed, the conversation is closed, an earlier message still needs a reply, the key conflicts with an earlier submission, or the reply target is unavailable. |
 | 503 | A required service is unavailable or Joy could not produce a valid reply. |
+
+### Joy website actions
+
+Joy suggests one action. Flask validates it against the conversation owner. For the three customer actions, Flask supplies the booking revision **after** saving any edits from this reply. The model cannot supply the revision, IDs or navigation URLs.
+
+| `action` | Visitor | Website behaviour |
+| --- | --- | --- |
+| `none` | Either | Display the text alone. |
+| `request_sign_in` | Guest | Invite email verification. The guest can decline and continue chatting. |
+| `select_property` | Customer | Offer the saved property picker. Offer registration if there are no saved properties. |
+| `register_property` | Customer | Offer the address form. An existing selection is preserved. |
+| `review_booking` | Customer | Offer to review a complete draft with an eligible selected property. Owner assessment may still be required. |
+
+Example `assistant_message.content_json` for a customer ready to review
+
+```json
+{
+  "blocks": [{"type": "text", "text": "Please review your request before submitting."}],
+  "action": "review_booking",
+  "booking_revision": 4
+}
+```
+
+The [website action resolver](../web/lib/joy/website-action.ts) checks the latest reply in an open conversation against the current visitor and booking revision. Use the current property list for the revision and whether any saved properties exist. A replay retains the original action and revision. Hide outdated or invalid controls. Receiving an action never submits a form, creates a Ticket or confirms a booking.
 
 ### Booking property selection
 

@@ -33,8 +33,9 @@ class JoyAgent:
         )
         result = await self._client.run(agent, self._messages(turn))
         reply = JoyReply.model_validate(result.final_output)
-        if not is_guest and reply.action == "request_sign_in":
-            raise ValueError("Joy cannot request sign-in from an authenticated customer")
+        reply.validate_visitor(is_guest=is_guest)
+        if reply.action == "review_booking" and (booking is None or not booking.ready_for_review):
+            raise ValueError("Check booking readiness before offering review")
         return reply
 
     def _messages(self, turn: PendingTurn) -> list[TResponseInputItem]:

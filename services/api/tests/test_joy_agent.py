@@ -113,10 +113,27 @@ def test_visitor_status_is_per_turn_and_signed_in_customers_cannot_be_asked_to_s
         asyncio.run(joy.reply(turn, is_guest=False))
 
 
+@pytest.mark.parametrize("action", ["select_property", "register_property", "review_booking"])
+def test_guest_cannot_receive_a_customer_booking_action(client, turn, action):
+    client.run.return_value.final_output = JoyReply(text="Proceed", action=action)
+    with pytest.raises(ValueError, match="authenticated"):
+        asyncio.run(JoyAgent(client).reply(turn, is_guest=True))
+
+
+def test_review_needs_a_current_progress_check(client, turn):
+    client.run.return_value.final_output = JoyReply(text="Review", action="review_booking")
+    with pytest.raises(ValueError, match="readiness"):
+        asyncio.run(JoyAgent(client).reply(turn, is_guest=False))
+
+
 @pytest.mark.parametrize("output", [
     None, "Hello", {"text": " ", "action": "none"},
     {"text": "Booked", "action": "book"}, {"text": "Hello", "action": "none", "role": "system"},
     {"text": "Updated", "action": "none", "booking_update": {"booking_revision": 0, "changes": []}},
+    {"text": "Confirm", "action": "confirm_booking"},
+    {"text": "Review", "action": "review_booking", "booking_revision": 1},
+    {"text": "Choose", "action": "select_property", "customer_property_id": str(uuid4())},
+    {"text": "Add", "action": "register_property", "url": "untrusted"},
 ])
 def test_rejects_invalid_output(client, turn, output):
     client.run.return_value.final_output = output

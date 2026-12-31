@@ -76,6 +76,11 @@ class BookingTools:
         """A reply based on a draft must still match it at commit, even for a read-only estimate."""
         return self._turn.booking_revision if self._progress is not None else None
 
+    @property
+    def ready_for_review(self) -> bool:
+        """Only offer review after checking the latest draft in this turn."""
+        return not self._needs_correction and self._progress is not None and self._progress.ready_for_confirmation
+
     def _current_progress(self, context: BookingContext) -> BookingProgress:
         if self._progress is None:
             self._progress = context.evaluate(self._turn.booking_draft or BookingDraft(), self._turn.booking_revision)

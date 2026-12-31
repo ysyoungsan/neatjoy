@@ -195,7 +195,8 @@ def test_retry_before_and_after_a_reply(service, owner):
     with pytest.raises(MessageConflict, match="different message"):
         service.start_turn(chat.id, text="Changed", client_message_key="quote", **owner)
 
-    reply = JoyReply(text="Please sign in first.", action="request_sign_in")
+    reply = (JoyReply(text="Please sign in first.", action="request_sign_in") if "guest_session_id" in owner
+             else JoyReply(text="How many bathrooms?", action="none"))
     turn = service.save_assistant_reply(chat.id, question.id, reply=reply, **owner)
     assert isinstance(turn, ConversationTurn)
     assert turn.customer_message == question
@@ -203,7 +204,7 @@ def test_retry_before_and_after_a_reply(service, owner):
     assert answer.role == "assistant" and answer.client_message_key is None
     assert answer.reply_to_message_id == question.id
     assert answer.content_json == {
-        "blocks": [{"type": "text", "text": reply.text}], "action": "request_sign_in",
+        "blocks": [{"type": "text", "text": reply.text}], "action": reply.action,
     }
     assert service.start_turn(chat.id, **request, **owner) == turn
     assert service.get_history(chat.id, **owner).messages == [question, answer]
@@ -223,6 +224,29 @@ def test_retry_before_and_after_a_reply(service, owner):
         service.start_turn(chat.id, **follow_up, **owner)
     with pytest.raises(MessageConflict, match="closed"):
         service.save_assistant_reply(chat.id, next_turn.customer_message.id, reply=reply, **owner)
+
+
+def test_actions_match_the_verified_visitor_and_do_not_modify_properties(service, owner):
+    chat = service.create_conversation(**owner)
+    pending = service.start_turn(chat.id, text="Can I add a property?", client_message_key="address", **owner)
+    target = pending.customer_message.id
+    customer = "customer_id" in owner
+    invalid = ["request_sign_in"] if customer else ["select_property", "register_property", "review_booking"]
+    for action in invalid:
+        with pytest.raises(ValueError, match="authenticated"):
+            service.save_assistant_reply(
+                chat.id, target, reply=JoyReply(text="Invalid", action=action), expected_booking_revision=0, **owner,
+            )
+    assert service.get_history(chat.id, **owner).messages == [pending.customer_message]
+    if customer:
+        reply = JoyReply(text="Add an address", action="register_property")
+        with pytest.raises(ValueError, match="revision"):
+            service.save_assistant_reply(chat.id, target, reply=reply, **owner)
+        saved = service.save_assistant_reply(chat.id, target, reply=reply, expected_booking_revision=0, **owner)
+        assert saved.assistant_message.content_json == {
+            "blocks": [{"type": "text", "text": reply.text}], "action": "register_property", "booking_revision": 0,
+        }
+        assert service.list_properties(chat.id, **owner).properties == []
 
 
 def test_recent_turn_history_limits_visible_messages_in_order(service, sessions, owner):
