@@ -18,6 +18,8 @@ class CustomerProperty(UUIDMixin, TimestampMixin, Base):
             "property_id",
             name="uq_customer_properties_customer_property",
         ),
+        # Allow a conversation to reference only its own customer's property link.
+        UniqueConstraint("id", "customer_id", name="uq_customer_properties_id_customer"),
         CheckConstraint(
             "role ~ '[^[:space:]]'",
             name="ck_customer_properties_role_not_blank",

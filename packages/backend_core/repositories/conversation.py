@@ -77,6 +77,10 @@ class ConversationRepository:
     def close(self, conversation_id: UUID) -> Conversation:
         conversation = self.get(conversation_id, for_update=True)
         if conversation.status == "open":
+            if conversation.booking_draft is not None or conversation.selected_customer_property_id is not None:
+                conversation.booking_draft = None
+                conversation.selected_customer_property_id = None
+                conversation.booking_revision += 1
             conversation.status = "closed"
             self._session.flush()
         return conversation

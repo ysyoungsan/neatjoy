@@ -7,10 +7,11 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import JSON, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import Conversation, GuestSession, Message
+from backend_core.db.models import Conversation, CustomerProperty, GuestSession, Message, Property
 from backend_core.repositories.conversation import ConversationRepository
 from backend_core.repositories.message import MessageConflict, MessageRepository
 from backend_core.schemas.authentication import VerifiedIdentity
@@ -59,6 +60,75 @@ def test_creation_checks_owner_and_uses_the_callers_transaction(db_session, sess
     with db_session.begin():
         assert chats.list_conversations() == []
         assert db_session.scalar(select(Message.id).where(Message.conversation_id == chat_id)) is None
+
+
+def test_booking_draft_defaults_and_clear_on_close(db_session, owner):
+    chats = ConversationRepository(db_session, **owner)
+    draft = {"bathroom_count": 2, "assessment": {"bathrooms": [{"answers": {}}]}}
+    with db_session.begin():
+        chat = chats.create()
+        assert chat.booking_draft is None
+        assert chat.selected_customer_property_id is None
+        assert chat.booking_revision == 0
+        chat.booking_draft = draft
+        chat.booking_revision = 1
+        db_session.flush()
+        db_session.refresh(chat)
+        assert chat.booking_draft == draft
+
+        chats.close(chat.id)
+        assert chats.close(chat.id).booking_revision == 2
+        assert db_session.scalar(select(Conversation.booking_draft.is_(None)).where(Conversation.id == chat.id))
+
+
+@pytest.mark.parametrize("value", [[], "invalid", 1, JSON.NULL])
+def test_booking_draft_requires_a_json_object_or_sql_null(db_session, sessions, value):
+    chats = ConversationRepository(db_session, customer_id=_customer(sessions))
+    with pytest.raises(IntegrityError) as error, db_session.begin():
+        chats.create().booking_draft = value
+    assert error.value.orig.diag.constraint_name == "ck_conversations_booking_draft"
+
+
+@pytest.mark.parametrize("revision", [-1, None])
+def test_booking_revision_requires_a_nonnegative_integer(db_session, sessions, revision):
+    chats = ConversationRepository(db_session, customer_id=_customer(sessions))
+    with pytest.raises(IntegrityError) as error, db_session.begin():
+        chats.create().booking_revision = revision
+    if revision is None:
+        assert error.value.orig.sqlstate == "23502"
+        assert error.value.orig.diag.column_name == "booking_revision"
+    else:
+        assert error.value.orig.diag.constraint_name == "ck_conversations_booking_revision"
+
+
+def test_property_selection_requires_the_customers_own_link_even_at_a_shared_address(db_session, sessions):
+    customer_id, other_id = _customer(sessions), _customer(sessions)
+    guest_id = _guest(sessions).guest_session_id
+    with db_session.begin():
+        address = Property(street_address="1 Test St", suburb="Test", postcode="2000", region="NSW")
+        db_session.add(address)
+        db_session.flush()
+        own = CustomerProperty(customer_id=customer_id, property_id=address.id, role="tenant")
+        other = CustomerProperty(customer_id=other_id, property_id=address.id, role="owner")
+        db_session.add_all([own, other])
+        db_session.flush()
+
+        chats = ConversationRepository(db_session, customer_id=customer_id)
+        chat = chats.create()
+        chat.selected_customer_property_id = own.id
+        db_session.flush()
+        db_session.refresh(chat)
+        assert chat.selected_customer_property_id == own.id
+
+        with pytest.raises(IntegrityError) as error, db_session.begin_nested():
+            chat.selected_customer_property_id = other.id
+        assert error.value.orig.diag.constraint_name == "fk_conversations_selected_customer_property"
+
+        with pytest.raises(IntegrityError) as error, db_session.begin_nested():
+            guest = ConversationRepository(db_session, guest_session_id=guest_id).create()
+            guest.selected_customer_property_id = own.id
+        assert error.value.orig.diag.constraint_name == "ck_conversations_property_requires_customer"
+        assert chats.close(chat.id).selected_customer_property_id is None
 
 
 def test_owner_can_read_and_close_but_cannot_append_after_closure(db_session, owner):

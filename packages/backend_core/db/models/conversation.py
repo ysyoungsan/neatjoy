@@ -3,9 +3,12 @@ from uuid import UUID
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
     String,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..base import Base
@@ -59,6 +62,24 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
             "status IN ('open', 'closed')",
             name="ck_conversations_status",
         ),
+        CheckConstraint(
+            "booking_draft IS NULL OR jsonb_typeof(booking_draft) = 'object'",
+            name="ck_conversations_booking_draft",
+        ),
+        CheckConstraint(
+            "booking_revision >= 0",
+            name="ck_conversations_booking_revision",
+        ),
+        CheckConstraint(
+            "selected_customer_property_id IS NULL OR customer_id IS NOT NULL",
+            name="ck_conversations_property_requires_customer",
+        ),
+        ForeignKeyConstraint(
+            ["selected_customer_property_id", "customer_id"],
+            ["neatjoy.customer_properties.id", "neatjoy.customer_properties.customer_id"],
+            name="fk_conversations_selected_customer_property",
+            ondelete="RESTRICT",
+        ),
         {"schema": "neatjoy"},
     )
 
@@ -76,3 +97,7 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
         String(30),
         server_default=text("'open'"),
     )
+
+    booking_draft: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    selected_customer_property_id: Mapped[UUID | None] = mapped_column(index=True)
+    booking_revision: Mapped[int] = mapped_column(Integer, server_default=text("0"))

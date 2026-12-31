@@ -72,10 +72,11 @@ def test_sign_in_transfers_all_conversations_from_only_one_guest_session(session
     guest = guests.start_session()
     token, guest_id = guest.token, guest.guest_session_id
     open_id, closed_id, other_id, message_id = uuid4(), uuid4(), uuid4(), uuid4()
+    draft = {"bathroom_count": 2}
     with sessions() as session, session.begin():
         _, other_guest_id = _guest_session(session)
         session.add_all([
-            Conversation(id=open_id, guest_session_id=guest_id),
+            Conversation(id=open_id, guest_session_id=guest_id, booking_draft=draft, booking_revision=1),
             Conversation(id=closed_id, guest_session_id=guest_id, status="closed"),
             Conversation(id=other_id, guest_session_id=other_guest_id),
         ])
@@ -100,6 +101,10 @@ def test_sign_in_transfers_all_conversations_from_only_one_guest_session(session
             assert conversation.customer_id == customer_id
             assert conversation.guest_session_id is None
             assert conversation.status == status
+            assert conversation.selected_customer_property_id is None
+            if status == "open":
+                assert conversation.booking_draft == draft
+                assert conversation.booking_revision == 1
         assert session.get(GuestSession, guest_id).revoked_at is not None
         assert session.get(GuestSession, other_guest_id).revoked_at is None
         assert session.get(Conversation, other_id).guest_session_id == other_guest_id
