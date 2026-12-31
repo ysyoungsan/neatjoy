@@ -88,6 +88,7 @@ class ScopeAssessment(Contract):
 
     answers: dict[Key, RuleValue]
     applicable: list[Key]
+    inapplicable: set[Key] = Field(default_factory=set)
     missing_required: list[Key]
     review_factors: list[Key]
 
@@ -109,9 +110,15 @@ class ScopeAssessment(Contract):
                 continue
             answer = answers.get(key, MISSING)
             review = answer is not MISSING and factor.requires_review(answer)
-            # Only active answers may enable a later question.
-            if factor.when is not MISSING and factor.when.evaluate(active) is not True:
-                continue
+            if factor.when is not MISSING:
+                applies = factor.when.evaluate(active)
+                if applies is not True:
+                    # An unanswered prerequisite cannot rule out a pricing factor.
+                    source = factor.when.factor
+                    parent = booking if factors[source].scope == "booking" and booking is not None else result
+                    if applies is False or source in parent.inapplicable:
+                        result.inapplicable.add(key)
+                    continue
             result.applicable.append(key)
             if answer is MISSING:
                 if factor.required:

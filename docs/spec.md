@@ -127,6 +127,16 @@ The [assessment result](../packages/backend_core/schemas/assessment.py) separate
 
 A complete assessment can still need owner review. Keep the reasons together for one booking decision. Only the question details are intended for Joy. Service eligibility, approval and pricing remain separate. The [assessment service tests](../services/worker/src/tests/test_assessment_service.py) cover these cases.
 
+#### Booking price calculation
+
+[`PricingService(configuration).calculate(request)`](../packages/backend_core/services/pricing_service.py) checks the confirmed revisions and assessment before selecting the service's plan. A false condition excludes the question and its dependent questions. An unanswered prerequisite leaves them unresolved. Pricing stops if an unresolved question affects the calculation.
+
+Workload plans calculate each bathroom's minutes and hourly cost separately. Fixed plans use the exact booking rate for the bathroom count and leave the room breakdown empty. Setup minutes increase the known duration once per booking. A fixed rate without a duration leaves the estimate absent.
+
+The plan's rounding mode applies to each bathroom cost and to the running total after each fractional adjustment, in cents. The configured rounding increment applies once after all adjustments. The minimum charge applies last, so rounding down cannot reduce the total below it.
+
+The [internal result](../packages/backend_core/schemas/pricing_result.py) records the subtotal, signed changes, any rounding or minimum charge adjustment, and the final total. Calculation does not approve the booking or issue a Quote. The [pricing service tests](../services/worker/src/tests/test_pricing_service.py) use illustrative values.
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.

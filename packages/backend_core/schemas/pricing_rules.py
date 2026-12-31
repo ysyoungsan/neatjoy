@@ -12,6 +12,8 @@ from .workflow import Contract, Key
 
 
 DecimalText = Annotated[str, Field(pattern=r"^-?[0-9]+(\.[0-9]+)?$")]
+Currency = Literal["AUD"]
+RoundingMode = Literal["half_up", "up", "down"]
 SignedAmount = Annotated[int, Field(ge=-MAX_AMOUNT_MINOR, le=MAX_AMOUNT_MINOR)]
 MinuteTable = Annotated[dict[Annotated[str, Field(pattern=r"^\S+$")], int], Field(min_length=1)]
 
@@ -71,7 +73,7 @@ class BookingPricing(Contract):
 class PricingConstraints(Contract):
     minimum_total_minor: PositiveAmount | MISSING = MISSING
     rounding_minor: PositiveAmount
-    rounding_mode: Literal["half_up", "up", "down"]
+    rounding_mode: RoundingMode
 
 
 class FixedRate(Contract):
@@ -163,7 +165,7 @@ class PricingRules(Contract):
     """Schema v2. The service catalogue selects a plan by its stable key."""
 
     schema_version: int = Field(ge=2, le=2)
-    currency: Literal["AUD"]
+    currency: Currency
     # Use the selected plan's serializer. Pydantic 2.12 miscounts omitted fields inside unions.
     plans: list[SerializeAsAny[PricingPlan]] = Field(min_length=1)
 

@@ -46,6 +46,8 @@ class ReviewReason(Contract):
 class AssessmentResult(Contract):
     assessment: BookingAssessment
     applicable_questions: list[AssessmentQuestion]
+    inapplicable_booking: set[Key]
+    inapplicable_bathrooms: list[set[Key]]
     missing_bathrooms: int = Field(ge=0)
     review_reasons: list[ReviewReason]
 

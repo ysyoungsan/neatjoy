@@ -19,6 +19,7 @@ from backend_core.schemas.pricing_rules import PricingRules as PricingPlans
 from backend_core.schemas.service_rules import ServiceRules as ServiceCatalogue
 from backend_core.schemas.state import StepProgress
 from backend_core.schemas.workflow import WorkflowDefinition
+from backend_core.services.pricing_service import PricingService
 from executors.step_executor import StepExecutor
 from handlers.registration import HandlerRegistryFactory
 from services.input_registration import InputResolverFactory
@@ -271,6 +272,7 @@ def test_pricing_uses_the_pinned_plan_after_a_rate_change(db_session, readers, p
 
 def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_configuration, draft_data):
     repository = ContextItemRepository(db_session)
+    draft_data["assessment"]["bathrooms"][0]["answers"]["buildup"] = "heavy"
     with db_session.begin():
         selected = repository.publish_booking_rules({
             key: repository.create_draft(key=key, version=revision, content_json=content)
@@ -303,9 +305,11 @@ def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_confi
         result = saved.validate_against(confirmed)
         assert result.complete and result.requires_review
         reason, = result.review_reasons
-        assert (reason.bathroom_index, reason.factor, reason.value) == (0, "buildup", "unsure")
+        assert (reason.bathroom_index, reason.factor, reason.value) == (0, "buildup", "heavy")
+        price = PricingService(confirmed).calculate(saved)
+        assert (price.total_minor, price.estimated_duration_minutes) == (12800, 125)
         with pytest.raises(ValueError, match="revisions"):
-            saved.validate_against(current)
+            PricingService(current).calculate(saved)
         assert repository.get_booking_rules() == current
 
 

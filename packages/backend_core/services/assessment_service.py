@@ -22,12 +22,14 @@ class AssessmentService:
         booking = ScopeAssessment.evaluate(self._factors, assessment.booking)
         result = AssessmentResult(
             assessment=BookingAssessment(booking=booking.answers),
+            inapplicable_booking=booking.inapplicable, inapplicable_bathrooms=[],
             applicable_questions=[], missing_bathrooms=bathroom_count - supplied, review_reasons=[],
         )
         self._collect(result, booking)
         for index, room in enumerate(assessment.bathrooms):
             checked = ScopeAssessment.evaluate(self._factors, room.answers, booking=booking)
             result.assessment.bathrooms.append(BathroomAssessment(label=room.label, answers=checked.answers))
+            result.inapplicable_bathrooms.append(checked.inapplicable)
             self._collect(result, checked, index)
         if result.missing_bathrooms:
             # Ask about the next room without creating empty rooms from a supplied count.

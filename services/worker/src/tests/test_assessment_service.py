@@ -31,6 +31,7 @@ def test_missing_questions_are_ordered_and_scoped_to_the_right_bathroom(evaluato
     ]
     assert [q.factor for q in result.applicable_questions] == ["access", "screen", "buildup", "screen"]
     assert result.unanswered_questions == result.missing_required
+    assert result.inapplicable_bathrooms == [set(), set()]
     question = result.missing_required[1]
     assert question.model_dump(mode="json") == {
         "factor": "buildup", "bathroom_index": 0, "question": "How much buildup is on the screen?",
@@ -66,6 +67,7 @@ def test_corrections_drop_obsolete_questions_answers_and_review_reasons(evaluato
     result = evaluator.evaluate(assessment)
     assert result.complete and not result.requires_review
     assert result.assessment.bathrooms[0].answers == {"screen": False}
+    assert result.inapplicable_bathrooms == [{"buildup", "details"}]
     assert [q.factor for q in result.applicable_questions] == ["access", "screen"]
     assert not result.unanswered_questions
     assert assessment.bathrooms[0].answers["buildup"] == "heavy"
@@ -87,6 +89,16 @@ def test_booking_answers_control_follow_ups_without_sharing_room_answers(assessm
     assert not result.complete and result.requires_review
     assert [(q.factor, q.bathroom_index) for q in result.missing_required] == [("details", 1)]
     assert len(result.review_reasons) == 1
+
+
+def test_exclusions_propagate_from_booking_to_room_only_when_confirmed(assessment_data):
+    assessment_data["factors"][1]["when"] = {"factor": "access", "operator": "equals", "value": True}
+    assessment_data["profiles"] = assessment_data["profiles"][:1]
+    service = AssessmentService(AssessmentRules.model_validate(assessment_data), "bathroom_assessment")
+    assessment = BookingAssessment(bathrooms=[{"answers": {}}])
+    assert service.evaluate(assessment).inapplicable_bathrooms == [set()]
+    assessment.booking["access"] = False
+    assert service.evaluate(assessment).inapplicable_bathrooms == [{"screen", "buildup", "details"}]
 
 
 def test_multi_choice_returns_one_reason_per_factor_and_keeps_empty_selections(assessment_data):
