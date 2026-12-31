@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from backend_core.db.models import ContextItem, Ticket
+from backend_core.repositories.context_item import ContextItemRepository
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.assessment_rules import AssessmentRules
 from backend_core.schemas.booking import BookingRequest
@@ -268,23 +269,32 @@ def test_pricing_uses_the_pinned_plan_after_a_rate_change(db_session, readers, p
 
 
 def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_configuration):
+    repository = ContextItemRepository(db_session)
     with db_session.begin():
-        items = [
-            ContextItem(key=key, kind="rule", version=revision, is_active=True, content_json=content)
+        selected = repository.publish_booking_rules({
+            key: repository.create_draft(key=key, version=revision, content_json=content)
             for revision, (key, content) in enumerate(booking_configuration.items(), start=4)
-        ]
-        db_session.add_all(items)
-        inputs = [{"source": "context", "key": item.key} for item in items]
+        })
+        inputs = [{"source": "context", "key": key} for key in selected.item_ids]
         case = _custom_case(db_session, {"inputs": inputs})
         claim = _claim(db_session, case)
         context_id = claim.state_data.jobs[0].job_context_id
-        for item in items:
-            item.is_active = False
+    with db_session.begin():
+        plans = booking_configuration["pricing_rules"]["plans"].copy()
+        plans[0] = plans[0] | {"bathroom_pricing": {"hourly_rate_minor": 8800}}
+        revised_id = repository.create_draft(
+            key="pricing_rules", version=7, content_json=booking_configuration["pricing_rules"] | {"plans": plans},
+        )
+        current = repository.publish_booking_rules({"pricing_rules": revised_id})
+        assert current.item_ids == selected.item_ids | {"pricing_rules": revised_id}
 
     with db_session.begin():
         pinned = StepInputRepository(db_session).context_items(context_id)
+        assert {item.key: item.id for item in pinned} == selected.item_ids
         rules = BookingRules.model_validate({item.key: item.content_json for item in pinned})
         assert rules.model_dump(mode="json") == booking_configuration
+        assert repository.get_booking_rules(selected.item_ids) == selected
+        assert repository.get_booking_rules() == current
 
 
 @pytest.mark.parametrize("key, schema", [

@@ -103,6 +103,14 @@ The [combined booking contract](../packages/backend_core/schemas/booking_rules.p
 
 Pricing questions must be required when applicable. Workload tables use bathroom answers. Booking adjustments use booking answers, frequency or bathroom count. Fixed rates must cover every count eligible for automatic quotes. Boolean and choice tables must cover all options eligible for automatic pricing, including explicit zero adjustments. An answer flagged for review can lack a rate, but approval alone cannot supply that rate. The [combined configuration tests](../services/worker/src/tests/test_booking_configuration.py) cover these rules. Validation does not publish any of the three revisions.
 
+#### Publishing booking rules
+
+Use [ContextItemRepository](../packages/backend_core/repositories/context_item.py) from a trusted backend transaction. `create_draft` accepts an explicit revision number and returns an inactive ContextItem ID. Repeating the same key, revision, kind and content preserves its ID and activation status. Conflicting content needs a new revision.
+
+For the first publication, pass all three draft IDs keyed by `service_rules`, `assessment_rules` and `pricing_rules` to `publish_booking_rules`. Later publications can supply just the changed keys. The repository serializes publishers, checks the proposed combination against the remaining active revisions and rejects stale replacements. The caller commits all changes together. Keep the new format inactive in development until the booking Workflow supports it.
+
+`get_booking_rules()` returns the validated active rules and their exact IDs. Use `get_booking_rules(item_ids)` with a complete trusted selection to read earlier revisions without falling back to current prices. The [publication tests](../services/worker/src/tests/test_context_item.py) exercise atomic changes, retries and rollback.
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.
