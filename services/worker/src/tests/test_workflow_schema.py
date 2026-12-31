@@ -322,14 +322,14 @@ def test_explicit_null_recovery_is_manual(version):
     ],
     ids=["empty", "manual", "retry", "reconcile"],
 )
-def test_v2_disallows_recovery_configuration(config):
+def test_legacy_workflow_rejects_recovery_configuration(config):
     data = recovery_workflow_data(2)
     data["steps"][0]["recovery"] = config
     with pytest.raises(ValidationError, match="requires Workflow schema version 3"):
         WorkflowDefinition.model_validate(data)
 
 
-def test_v3_pins_recovery_per_step_and_preserves_routing():
+def test_workflow_pins_recovery_per_step_and_preserves_routing():
     data = recovery_workflow_data()
     data["steps"][0]["recovery"] = {
         "policy": "retry", "max_retries": 3, "retry_delay_seconds": 30,
@@ -363,7 +363,7 @@ def test_v3_pins_recovery_per_step_and_preserves_routing():
         {"policy": "reconcile", "retry_delay_seconds": 30},
     ],
 )
-def test_v3_rejects_invalid_recovery_config(config):
+def test_workflow_rejects_invalid_recovery_configuration(config):
     data = recovery_workflow_data()
     data["steps"][0]["recovery"] = config
     with pytest.raises(ValidationError, match="recovery"):
@@ -380,7 +380,7 @@ def test_unsupported_workflow_schema_version(version):
     "destination, message",
     [("missing_step", "unknown destination"), ("assess_condition", "must point forward")],
 )
-def test_v3_preserves_graph_validation(destination, message):
+def test_workflow_with_recovery_rejects_invalid_transitions(destination, message):
     data = recovery_workflow_data()
     data["steps"][0]["recovery"] = {"policy": "retry", "max_retries": 1}
     data["steps"][0]["transitions"]["regular"] = destination
@@ -388,7 +388,7 @@ def test_v3_preserves_graph_validation(destination, message):
         WorkflowDefinition.model_validate(data)
 
 
-def test_v3_preserves_unreachable_step_validation():
+def test_workflow_with_recovery_rejects_unreachable_steps():
     data = recovery_workflow_data()
     data["steps"][0].pop("transitions")
     data["steps"][0]["next"] = "$completed"
