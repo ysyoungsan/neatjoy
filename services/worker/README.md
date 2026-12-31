@@ -202,3 +202,16 @@ python -m pytest -q services/worker/src/tests
 ```
 
 Without this opt-in, pytest skips the concurrency tests and uses the local Supabase application connection for rollback-isolated database tests.
+
+### Verify Joy through Ticket closure
+
+The [booking lifecycle tests](src/tests/test_booking_lifecycle.py) run the [Flask test client](../api/tests/booking_journey.py) in a separate Python environment because the two services pin different dependencies. Use the Worker test setup above and an [API environment](../api/README.md#run-locally) with pytest installed. From the repository root in PowerShell, adjust the API interpreter path if necessary.
+
+```powershell
+$env:NEATJOY_API_PYTHON = (Resolve-Path services/api/.venv/Scripts/python.exe).Path
+$env:NEATJOY_RUN_CONCURRENCY_TESTS = '1'
+$env:PYTHONPATH = (Resolve-Path packages).Path + ';' + (Resolve-Path services/worker/src).Path
+python -m pytest -q services/worker/src/tests/test_booking_lifecycle.py -k joy_to_ticket_closure
+```
+
+Each case uses its own temporary PostgreSQL cluster and synthetic booking rules. The tests simulate model responses and verified identities. They run Joy's tools, guest transfer, property registration, review, confirmation, Worker polling and approval decisions. The test reads the Quote and Approval IDs from PostgreSQL and submits decisions through Flask. It checks direct approval, approval after owner review and customer decline, including retries after closure. No live provider credentials are needed.

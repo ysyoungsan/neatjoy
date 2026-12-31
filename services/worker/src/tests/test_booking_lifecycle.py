@@ -1,15 +1,18 @@
 """Committed booking lifecycle through the default Worker and real approval services."""
 
+import json
 import os
+import subprocess
 from dataclasses import replace
 from functools import partial
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import Approval, BusinessOwner, Quote
+from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
 from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.schemas.state import StateData
 from backend_core.services.approval_service import ApprovalService
@@ -18,15 +21,23 @@ from backend_core.services.booking_service import BookingService
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
 from .test_booking_draft import draft_data
-from .test_booking_workflow import _prepare
+from .test_booking_rules import _prepare_quote
+from .test_booking_workflow import _prepare, _publish
 from .test_pricing_rules import pricing_data
 from .test_service_rules import catalogue
+from .test_ticket import _configure
 from .test_worker_integration import _rows, build
 
 
 pytestmark = pytest.mark.skipif(
     os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
 )
+
+customer_decisions = pytest.mark.parametrize("buildup, decision, price, quote_status, reason", [
+    ("light", "approved", 10400, "accepted", "completed"),
+    ("light", "declined", 10400, "declined", "declined"),
+    ("heavy", "approved", 12800, "accepted", "completed"),
+])
 
 
 @pytest.fixture
@@ -45,15 +56,19 @@ def _confirm(engine, rules, draft, buildup):
     return case, args
 
 
-def _owner_decision(engine, owner_admin, case, decision):
+def _pending_review(engine, owner_admin, case, auth_user_id):
     owner_id = uuid4()
     with owner_admin.begin():
-        owner_admin.add(BusinessOwner(id=owner_id, auth_user_id=uuid4(), is_active=True))
+        owner_admin.add(BusinessOwner(id=owner_id, auth_user_id=auth_user_id, is_active=True))
     with Session(engine) as session:
         assert session.scalar(select(Quote).where(Quote.ticket_id == case.ticket_id)) is None
         review = session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
         assert (review.decision_maker, review.decision, review.target_id) == ("owner", "pending", case.ticket_id)
-        approval_id = review.id
+        return owner_id, review.id
+
+
+def _owner_decision(engine, owner_admin, case, decision):
+    owner_id, approval_id = _pending_review(engine, owner_admin, case, uuid4())
     ApprovalService(partial(Session, engine)).record_owner_decision(
         ticket_id=case.ticket_id, approval_id=approval_id, owner_id=owner_id,
         verify_owner=BusinessOwnerRepository.can_review_ticket, decision=decision,
@@ -69,6 +84,26 @@ def _customer_offer(engine, case):
         ).one()
         assert offer.Approval.target_id == offer.Quote.id
         return offer
+
+
+def _waiting_offer(engine, build, case, price):
+    waiting = _rows(engine, case)
+    state = StateData.model_validate(waiting["states"][-1]["data"])
+    assert state.ticket.status == "in_progress" and state.jobs[0].status == "waiting"
+    assert build().poll_once()
+    assert _rows(engine, case) == waiting
+    offer = _customer_offer(engine, case)
+    assert (offer.Quote.status, offer.Quote.total_minor, offer.Quote.currency) == ("offered", price, "AUD")
+    assert offer.Approval.decision == "pending"
+    return waiting, offer
+
+
+def _assert_final_offer(engine, case, offer, quote_status, decision):
+    saved = _customer_offer(engine, case)
+    assert (saved.Quote.id, saved.Quote.status, saved.Quote.total_minor) == (
+        offer.Quote.id, quote_status, offer.Quote.total_minor,
+    )
+    assert (saved.Approval.id, saved.Approval.decision) == (offer.Approval.id, decision)
 
 
 def _assert_closed_once(engine, build, case, reason):
@@ -90,11 +125,73 @@ def _assert_closed_once(engine, build, case, reason):
     assert _rows(engine, case) == rows
 
 
-@pytest.mark.parametrize("buildup, decision, price, quote_status, reason", [
-    ("light", "approved", 10400, "accepted", "completed"),
-    ("light", "declined", 10400, "declined", "declined"),
-    ("heavy", "approved", 12800, "accepted", "completed"),
-])
+class BookingApi:
+    """Run Flask in its own dependency environment against this test's temporary database."""
+
+    def __init__(self, engine, ticket_type_key):
+        self.customer = uuid4()
+        self.owner = uuid4()
+        self.root = Path(__file__).resolve().parents[3] / "api"
+        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(exclude)}
+        self.env.update(
+            PYTHONPATH=os.pathsep.join([str(self.root), str(self.root.parents[1] / "packages")]),
+            DATABASE_URL=engine.url.render_as_string(hide_password=False),
+            BOOKING_TICKET_TYPE_KEY=ticket_type_key, OPENAI_API_KEY="offline-test", JOY_MODEL="test-model",
+            JOY_TRACING_DISABLED="true", PYTHONIOENCODING="utf-8",
+        )
+
+    def run(self, **scenario):
+        process = subprocess.run(
+            [os.environ["NEATJOY_API_PYTHON"], "-B", "tests/booking_journey.py"],
+            cwd=self.root, env=self.env, capture_output=True, encoding="utf-8", timeout=60,
+            input=json.dumps(dict(customer=str(self.customer), owner=str(self.owner), **scenario)),
+        )
+        assert process.returncode == 0, process.stderr
+        return json.loads(process.stdout)
+
+    def decide(self, booking, approval_id, *, quote_id=None, decision="approved"):
+        actor = "customer" if quote_id else "owner"
+        target = f"quotes/{quote_id}/approvals" if quote_id else "owner-reviews"
+        path = f"/tickets/{booking['ticket_id']}/{target}/{approval_id}/decision"
+        result = self.run(approval=dict(path=path, actor=actor, booking=booking, decision=decision))
+        assert result == {"approval_id": str(approval_id), "decision": decision}
+
+
+@pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")
+@customer_decisions
+def test_joy_to_ticket_closure(
+    postgres_engine, build, owner_admin, booking_configuration, buildup, decision, price, quote_status, reason,
+):
+    with Session(postgres_engine) as session, session.begin():
+        case, target = _configure(session, count=1, workflow=_prepare_quote())
+        configuration = _publish(session, booking_configuration)
+    api = BookingApi(postgres_engine, target["ticket_type_key"])
+    booking = api.run(buildup=buildup)
+    case = replace(case, ticket_id=UUID(booking["ticket_id"]))
+    with Session(postgres_engine) as session:
+        ticket = session.scalars(select(Ticket)).one()
+        assert ticket.id == case.ticket_id and ticket.origin_conversation_id == UUID(booking["conversation_id"])
+        assert ticket.request_json["configuration"] == {key: str(value) for key, value in configuration.item_ids.items()}
+    assert not _rows(postgres_engine, case)["states"]
+
+    assert build().poll_once()
+    if buildup == "heavy":
+        _, review_id = _pending_review(postgres_engine, owner_admin, case, api.owner)
+        api.decide(booking, review_id)
+        assert build().poll_once()
+
+    waiting, offer = _waiting_offer(postgres_engine, build, case, price)
+    record_decision = partial(api.decide, booking, offer.Approval.id, quote_id=offer.Quote.id, decision=decision)
+    record_decision()
+    assert _rows(postgres_engine, case) == waiting
+    assert build().poll_once()
+    record_decision()  # A lost response can be retried after closure.
+    _assert_closed_once(postgres_engine, build, case, reason)
+    _assert_final_offer(postgres_engine, case, offer, quote_status, decision)
+
+
+@customer_decisions
 def test_customer_decision_closes_booking_once(
     postgres_engine, build, owner_admin, booking_configuration, draft_data, buildup, decision, price, quote_status, reason,
 ):
@@ -104,15 +201,7 @@ def test_customer_decision_closes_booking_once(
         _owner_decision(postgres_engine, owner_admin, case, "approved")
         assert build().poll_once()
 
-    waiting = _rows(postgres_engine, case)
-    state = StateData.model_validate(waiting["states"][-1]["data"])
-    assert state.ticket.status == "in_progress" and state.jobs[0].status == "waiting"
-    assert build().poll_once()
-    assert _rows(postgres_engine, case) == waiting
-
-    offer = _customer_offer(postgres_engine, case)
-    assert (offer.Quote.status, offer.Quote.total_minor, offer.Quote.currency) == ("offered", price, "AUD")
-    assert offer.Approval.decision == "pending"
+    waiting, offer = _waiting_offer(postgres_engine, build, case, price)
     target = dict(ticket_id=case.ticket_id, approval_id=offer.Approval.id, quote_id=offer.Quote.id,
                   customer_id=args["customer_id"], decision=decision)
     approvals = ApprovalService(partial(Session, postgres_engine))
@@ -126,9 +215,7 @@ def test_customer_decision_closes_booking_once(
         assert BookingService(session).confirm_booking(**args).id == case.ticket_id
     assert approvals.record_quote_decision(**target) == result
     _assert_closed_once(postgres_engine, build, case, reason)
-    saved = _customer_offer(postgres_engine, case)
-    assert (saved.Quote.id, saved.Quote.status, saved.Quote.total_minor) == (offer.Quote.id, quote_status, price)
-    assert (saved.Approval.id, saved.Approval.decision) == (offer.Approval.id, decision)
+    _assert_final_offer(postgres_engine, case, offer, quote_status, decision)
 
 
 @pytest.mark.parametrize("buildup, decision", [("heavy", "declined"), ("unsure", "approved")])
