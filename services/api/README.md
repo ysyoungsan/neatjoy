@@ -194,6 +194,8 @@ On failure, Flask leaves the guest cookie intact.
 | `GET /conversations?limit=50&offset=0` | 200 | Return a `conversations` array of the caller's open and closed summaries, newest first. |
 | `POST /conversations/{id}/messages` | 200 | Return both the saved customer message and Joy’s reply. |
 | `GET /conversations/{id}/messages?after_sequence=0&limit=50` | 200 | Return `conversation` and `messages` in ascending sequence order. Only customer and assistant messages are visible. |
+| `GET /conversations/{id}/properties?limit=50&offset=0` | 200 | List the signed-in customer's saved properties and the current selection. |
+| `POST /conversations/{id}/properties/select` | 200 | Select or switch the booking property for an open conversation. |
 | `POST /conversations/{id}/close` | 200 | Return the closed summary. Repeating closure is safe. History remains readable. |
 
 Use the summary's `id` (UUID) in the path. A [summary](../../packages/backend_core/schemas/conversation.py) also includes `status` and `created_at`. Creating and closing accept an empty body or `{}`. The query values shown are defaults. Use a `limit` from 1 to 100 and a non-negative `offset` or `after_sequence`. For the next history page, send the last returned `sequence_no` as `after_sequence`.
@@ -219,6 +221,20 @@ The server manages the draft and revision. If the booking changes while Joy prep
 | 404 | The conversation is missing or belongs to someone else. |
 | 409 | The booking revision changed, the conversation is closed, an earlier message still needs a reply, the key conflicts with an earlier submission, or the reply target is unavailable. |
 | 503 | A required service is unavailable or Joy could not produce a valid reply. |
+
+### Booking property selection
+
+Both property endpoints require a customer bearer token. A guest cookie alone returns `401`. The list response includes `booking_revision`, `selected_customer_property_id` (initially null) and a `properties` array. Each entry contains the customer's `customer_property_id`, `street_address`, `suburb`, `region`, `postcode` and `country_code`. An empty list means the customer has no saved properties on that page.
+
+To select an address, send its link ID and the revision from the list as JSON to `POST /conversations/{id}/properties/select`.
+
+```json
+{"customer_property_id":"6df3f0e4-2238-4933-b683-70ef91b0f919","booking_revision":1}
+```
+
+The response contains `selected_customer_property_id` and `booking_revision`. First selection preserves the full draft. Switching properties keeps the service, frequency, preferred date and time, and clears bathroom count, assessment answers and access notes. Each change increments the revision once. Reselecting the current property with the current revision leaves the draft and revision unchanged.
+
+An inaccessible conversation or property link returns `404`. A closed conversation or stale revision returns `409`. Refresh the property list after a conflict or lost response and check the current selection before resubmitting.
 
 ## Booking decisions
 

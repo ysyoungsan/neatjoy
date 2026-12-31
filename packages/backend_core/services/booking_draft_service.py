@@ -12,6 +12,7 @@ from backend_core.schemas.assessment import BookingAssessment
 from backend_core.schemas.booking import BookingDraft
 from backend_core.schemas.booking_draft import BookingDraftChange, BookingDraftUpdate, BookingProgress
 from backend_core.schemas.booking_rules import BookingRules
+from backend_core.schemas.conversation import PropertySelection
 from backend_core.schemas.rules import MISSING
 
 
@@ -154,16 +155,40 @@ class BookingDraftService:
     def get_progress(self, conversation_id: UUID) -> BookingProgress:
         return self._evaluate(self._conversations.get_booking(conversation_id))
 
+    def select_property(
+        self, conversation_id: UUID, *, customer_property_id: UUID, expected_revision: int,
+    ) -> PropertySelection:
+        """Select a saved property without carrying answers from another address."""
+        if not isinstance(customer_property_id, UUID) or expected_revision is None:
+            raise ValueError("A customer property ID and booking revision are required")
+        conversation = self._conversations.get_booking(conversation_id, expected_revision=expected_revision)
+        if conversation.customer_id is None:
+            raise PermissionError("Customer sign-in required")
+        previous = conversation.selected_customer_property_id
+        if previous != customer_property_id:
+            CustomerRepository(self._session).lock_customer_property(conversation.customer_id, customer_property_id)
+            draft = conversation.booking_draft
+            if previous is not None and draft:
+                draft = BookingDraft.model_validate(draft).model_dump(
+                    mode="json", include={"service", "frequency", "preferred_date", "preferred_time"},
+                ) or None
+            self._conversations.replace_booking(conversation, draft=draft, customer_property_id=customer_property_id)
+            self._session.flush()
+        return PropertySelection(
+            selected_customer_property_id=conversation.selected_customer_property_id,
+            booking_revision=conversation.booking_revision,
+        )
+
     def update(self, conversation_id: UUID, update: BookingDraftUpdate) -> BookingProgress:
         update = BookingDraftUpdate.model_validate(update)
         conversation = self._conversations.get_booking(conversation_id, expected_revision=update.booking_revision)
         progress = self._evaluate(conversation, update)
-        data = progress.draft.model_dump(mode="json") or None
-        if data != conversation.booking_draft:
-            conversation.booking_draft = data
-            conversation.booking_revision += 1
-            self._session.flush()
-            progress.booking_revision = conversation.booking_revision
+        self._conversations.replace_booking(
+            conversation, draft=progress.draft.model_dump(mode="json") or None,
+            customer_property_id=conversation.selected_customer_property_id,
+        )
+        self._session.flush()
+        progress.booking_revision = conversation.booking_revision
         return progress
 
     def _evaluate(self, conversation: Conversation, update: BookingDraftUpdate | None = None) -> BookingProgress:

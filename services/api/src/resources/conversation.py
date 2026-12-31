@@ -1,16 +1,18 @@
 from http import HTTPStatus
 from uuid import UUID
 
-from backend_core.repositories.conversation import BookingRevisionConflict
+from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
 from backend_core.repositories.message import MessageConflict
-from backend_core.schemas.conversation import ConversationTurn
+from backend_core.schemas.conversation import ConversationTurn, PropertyOptions, PropertySelection
 from backend_core.services.conversation_service import ConversationService
 from flask import Blueprint, Response, abort, current_app, g, request
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from src.access import Access
 from src.responses import ApiResponse
-from src.schemas import ConversationList, ConversationQuery, HistoryQuery, MessageSubmission, PageQuery
+from src.schemas import (
+    ConversationList, ConversationQuery, HistoryQuery, MessageSubmission, PageQuery, PropertySelectionRequest,
+)
 
 blp = Blueprint("conversations", __name__, url_prefix="/conversations")
 
@@ -36,6 +38,15 @@ class ConversationResource:
     @staticmethod
     def _require_empty_body() -> None:
         if request.get_data() and request.get_json() != {}:
+            abort(HTTPStatus.BAD_REQUEST)
+
+    @staticmethod
+    def _body(schema: type[BaseModel]) -> dict:
+        if not request.is_json:
+            abort(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+        try:
+            return schema.model_validate_json(request.get_data()).model_dump()
+        except ValidationError:
             abort(HTTPStatus.BAD_REQUEST)
 
     @staticmethod
@@ -65,15 +76,26 @@ class ConversationResource:
         return ApiResponse.json(ConversationList(conversations=conversations))
 
     @staticmethod
+    @blp.get("/<uuid:conversation_id>/properties")
+    @Access.customer_required
+    def list_properties(conversation_id: UUID, *, customer_id: UUID) -> Response:
+        page = ConversationResource._page(ConversationQuery)
+        options = g.conversations.list_properties(conversation_id, customer_id=customer_id, **page)
+        return ApiResponse.json(PropertyOptions.model_validate(options))
+
+    @staticmethod
+    @blp.post("/<uuid:conversation_id>/properties/select")
+    @Access.customer_required
+    def select_property(conversation_id: UUID, *, customer_id: UUID) -> Response:
+        selection = ConversationResource._body(PropertySelectionRequest)
+        result = g.conversations.select_property(conversation_id, customer_id=customer_id, **selection)
+        return ApiResponse.json(PropertySelection.model_validate(result))
+
+    @staticmethod
     @blp.post("/<uuid:conversation_id>/messages")
     @Access.guest_or_customer_required
     def submit_message(conversation_id: UUID, **owner: UUID) -> Response:
-        if not request.is_json:
-            abort(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
-        try:
-            submission = MessageSubmission.model_validate_json(request.get_data())
-        except ValidationError:
-            abort(HTTPStatus.BAD_REQUEST)
+        submission = ConversationResource._body(MessageSubmission)
 
         joy = current_app.extensions.get("joy_service")
         if joy is None:
@@ -83,9 +105,7 @@ class ConversationResource:
         from src.services.joy_service import JoyUnavailable
 
         try:
-            turn = joy.submit_message(conversation_id, **owner, **submission.model_dump())
-        except (MessageConflict, BookingRevisionConflict):
-            abort(HTTPStatus.CONFLICT)
+            turn = joy.submit_message(conversation_id, **owner, **submission)
         except JoyUnavailable:
             abort(HTTPStatus.SERVICE_UNAVAILABLE)
         return ApiResponse.json(ConversationTurn.model_validate(turn))
@@ -110,3 +130,10 @@ class ConversationResource:
     @blp.errorhandler(PermissionError)
     def inaccessible_conversation(error: PermissionError) -> Response:
         return ApiResponse.error(HTTPStatus.NOT_FOUND)
+
+    @staticmethod
+    @blp.errorhandler(BookingRevisionConflict)
+    @blp.errorhandler(ConversationClosed)
+    @blp.errorhandler(MessageConflict)
+    def conversation_conflict(error: Exception) -> Response:
+        return ApiResponse.error(HTTPStatus.CONFLICT)

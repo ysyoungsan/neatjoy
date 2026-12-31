@@ -19,6 +19,28 @@ class ConversationSummary(Contract):
     created_at: datetime
 
 
+class PropertyOption(Contract):
+    """Address shown to the customer, identified by their own property link."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    customer_property_id: UUID
+    street_address: str
+    suburb: str
+    region: str
+    postcode: str
+    country_code: str
+
+
+class PropertySelection(Contract):
+    selected_customer_property_id: UUID | None
+    booking_revision: BookingRevision
+
+
+class PropertyOptions(PropertySelection):
+    properties: list[PropertyOption]
+
+
 class MessageResult(Contract):
     model_config = ConfigDict(from_attributes=True)
 
@@ -59,6 +81,7 @@ class PendingTurn(Contract):
     history: list[MessageResult] = Field(min_length=1)
     booking_draft: BookingDraft | None = Field(default=None, exclude=True, repr=False)
     booking_revision: BookingRevision = Field(default=0, exclude=True, frozen=True)
+    selected_customer_property_id: UUID | None = Field(default=None, exclude=True, repr=False, frozen=True)
     _booking_update: BookingDraftUpdate | None = PrivateAttr(default=None)
 
     @property

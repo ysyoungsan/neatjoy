@@ -29,6 +29,18 @@ def _guest(sessions):
     return GuestSessionService(sessions, idle_timeout_seconds=86400).start_session()
 
 
+def _saved_property(session, customer_id, street_address="1 Test St", *, postcode="2000"):
+    address = Property(
+        street_address=street_address, suburb="Test", postcode=postcode, region="NSW", access_notes="Private",
+    )
+    session.add(address)
+    session.flush()
+    link = CustomerProperty(customer_id=customer_id, property_id=address.id, role="tenant")
+    session.add(link)
+    session.flush()
+    return link
+
+
 @pytest.fixture(params=["guest", "customer"])
 def owner(request, sessions):
     if request.param == "guest":
@@ -105,12 +117,9 @@ def test_property_selection_requires_the_customers_own_link_even_at_a_shared_add
     customer_id, other_id = _customer(sessions), _customer(sessions)
     guest_id = _guest(sessions).guest_session_id
     with db_session.begin():
-        address = Property(street_address="1 Test St", suburb="Test", postcode="2000", region="NSW")
-        db_session.add(address)
-        db_session.flush()
-        own = CustomerProperty(customer_id=customer_id, property_id=address.id, role="tenant")
-        other = CustomerProperty(customer_id=other_id, property_id=address.id, role="owner")
-        db_session.add_all([own, other])
+        own = _saved_property(db_session, customer_id)
+        other = CustomerProperty(customer_id=other_id, property_id=own.property_id, role="owner")
+        db_session.add(other)
         db_session.flush()
 
         chats = ConversationRepository(db_session, customer_id=customer_id)

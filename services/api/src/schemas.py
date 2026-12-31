@@ -3,6 +3,7 @@ from typing import Self
 from uuid import UUID
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE
+from backend_core.schemas.booking_draft import BookingRevision
 from backend_core.schemas.conversation import ConversationSummary
 from backend_core.schemas.statuses import ApprovalDecision
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -58,6 +59,13 @@ class CustomerSignInResult(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     customer_id: UUID
+
+
+class PropertySelectionRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    customer_property_id: UUID
+    booking_revision: BookingRevision
 
 
 class MessageSubmission(BaseModel):

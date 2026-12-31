@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, ConversationRepository
+from backend_core.repositories.customer import CustomerRepository
 from backend_core.repositories.message import MessageRepository
 from backend_core.schemas.booking_draft import BookingDraftUpdate
 from backend_core.schemas.conversation import (
@@ -15,6 +16,8 @@ from backend_core.schemas.conversation import (
     JoyReply,
     MessageResult,
     PendingTurn,
+    PropertyOptions,
+    PropertySelection,
 )
 from backend_core.services.booking_draft_service import BookingDraftService
 
@@ -40,6 +43,25 @@ class ConversationService:
             conversations = ConversationRepository(session, customer_id=customer_id, guest_session_id=guest_session_id)
             page = conversations.list_conversations(limit=limit, offset=offset)
             return [ConversationSummary.model_validate(chat) for chat in page]
+
+    def list_properties(
+        self, conversation_id: UUID, *, customer_id: UUID, limit: int = DEFAULT_PAGE_SIZE, offset: int = 0,
+    ) -> PropertyOptions:
+        with self._session_factory() as session, session.begin():
+            chat = ConversationRepository(session, customer_id=customer_id).get_booking(conversation_id)
+            return PropertyOptions(
+                selected_customer_property_id=chat.selected_customer_property_id,
+                booking_revision=chat.booking_revision,
+                properties=CustomerRepository(session).list_properties(customer_id, limit=limit, offset=offset),
+            )
+
+    def select_property(
+        self, conversation_id: UUID, *, customer_id: UUID, customer_property_id: UUID, booking_revision: int,
+    ) -> PropertySelection:
+        with self._session_factory() as session, session.begin():
+            return BookingDraftService(session, customer_id=customer_id).select_property(
+                conversation_id, customer_property_id=customer_property_id, expected_revision=booking_revision,
+            )
 
     @staticmethod
     def _text_content(text: str) -> dict:
@@ -81,6 +103,7 @@ class ConversationService:
                 history=messages.list_recent_messages(conversation_id, limit=history_limit),
                 booking_draft=turn.conversation.booking_draft,
                 booking_revision=turn.conversation.booking_revision,
+                selected_customer_property_id=turn.conversation.selected_customer_property_id,
             )
 
     def save_assistant_reply(

@@ -6,10 +6,11 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend_core.repositories.conversation import BookingRevisionConflict
+from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
 from backend_core.repositories.message import MessageConflict
 from backend_core.schemas.conversation import (
     ConversationHistory, ConversationSummary, ConversationTurn, JoyReply, MessageResult, PendingTurn,
+    PropertyOption, PropertyOptions, PropertySelection,
 )
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.conversation_service import ConversationService
@@ -23,6 +24,8 @@ from src.services.joy_service import JoyService, JoyUnavailable
 CHATS = "/conversations"
 CHAT_ID = uuid4()
 MESSAGES = f"{CHATS}/{CHAT_ID}/messages"
+PROPERTIES = f"{CHATS}/{CHAT_ID}/properties"
+SELECT_PROPERTY = f"{PROPERTIES}/select"
 CLOSE = f"{CHATS}/{CHAT_ID}/close"
 BODY = {"text": "Can I get a quote?", "client_message_key": "first"}
 AUTH = {"Authorization": "Bearer customer-token"}
@@ -68,6 +71,72 @@ def turn():
         client_message_key=None, reply_to_message_id=question.id, created_at=datetime.now(UTC),
     )
     return ConversationTurn(customer_message=question, assistant_message=answer)
+
+
+def test_customer_can_list_and_select_properties_without_joy(client):
+    services = client.application.extensions
+    del services["joy_service"]
+    chats = services["conversation_service"]
+    customer_id = services["authentication_service"].require_customer.return_value
+    link = uuid4()
+    option = PropertyOption(
+        customer_property_id=link, street_address="1 Test St", suburb="Test", region="NSW",
+        postcode="2000", country_code="AU",
+    )
+    options = PropertyOptions(properties=[option], selected_customer_property_id=None, booking_revision=2)
+    chats.list_properties.return_value = options
+    chats.select_property.return_value = PropertySelection(selected_customer_property_id=link, booking_revision=3)
+    page = client.get(PROPERTIES + "?limit=5&offset=1", headers=AUTH)
+    assert page.status_code == 200 and page.json == options.model_dump(mode="json")
+    assert page.headers["Cache-Control"] == "no-store"
+    selection = {"customer_property_id": str(link), "booking_revision": 2}
+    response = client.post(SELECT_PROPERTY, json=selection, headers=AUTH)
+    assert response.status_code == 200
+    assert response.json == {"selected_customer_property_id": str(link), "booking_revision": 3}
+    chats.list_properties.assert_called_once_with(CHAT_ID, customer_id=customer_id, limit=5, offset=1)
+    chats.select_property.assert_called_once_with(
+        CHAT_ID, customer_id=customer_id, customer_property_id=link, booking_revision=2,
+    )
+    services["guest_session_service"].require_guest_access.assert_not_called()
+
+
+@pytest.mark.parametrize("path,method", [(PROPERTIES, "GET"), (SELECT_PROPERTY, "POST")])
+def test_guest_cookies_cannot_list_or_choose_properties(client, path, method):
+    assert client.open(path, method=method).status_code == 401
+    assert client.open(path, method=method, headers=AUTH | {"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("changes", [
+    {"booking_revision": None}, {"booking_revision": True}, {"booking_revision": -1}, {"booking_revision": "0"},
+    {"customer_property_id": None}, {"customer_property_id": "bad"}, {"customer_id": str(uuid4())},
+    {"property_id": str(uuid4())}, {"booking_draft": {}},
+])
+def test_property_selection_requires_a_revision_and_link_only(client, changes):
+    body = {"customer_property_id": str(uuid4()), "booking_revision": 0}
+    response = client.post(SELECT_PROPERTY, headers=AUTH, json=body | changes)
+    assert response.status_code == 400
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+def test_property_requests_reject_invalid_bodies_and_queries(client):
+    assert client.get(PROPERTIES + "?customer_id=1", headers=AUTH).status_code == 400
+    assert client.get(PROPERTIES + "?limit=0", headers=AUTH).status_code == 400
+    assert client.post(SELECT_PROPERTY, headers=AUTH, data="bad").status_code == 415
+    assert client.post(SELECT_PROPERTY, headers=AUTH, json={}).status_code == 400
+    assert client.post(SELECT_PROPERTY + "?booking_revision=1", headers=AUTH, json={}).status_code == 400
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("failure,status", [
+    (PermissionError, 404), (ConversationClosed, 409), (BookingRevisionConflict, 409),
+])
+def test_property_selection_errors_are_safe(client, failure, status):
+    chats = client.application.extensions["conversation_service"]
+    chats.select_property.side_effect = failure("private address")
+    body = {"customer_property_id": str(uuid4()), "booking_revision": 1}
+    response = client.post(SELECT_PROPERTY, headers=AUTH, json=body)
+    assert response.status_code == status and "private address" not in response.text
 
 
 @pytest.mark.parametrize("signed_in", [False, True])
@@ -253,6 +322,7 @@ def test_incomplete_turn_is_never_a_successful_response(client, turn, caplog):
     {"role": "assistant"}, {"customer_id": str(uuid4())}, {"guest_session_id": str(uuid4())},
     {"reply_to_message_id": "not-a-uuid"}, {"content_json": {}}, {"action": "request_sign_in"}, {"is_guest": True},
     {"booking_draft": {}}, {"booking_update": {}}, {"booking_revision": 0},
+    {"selected_customer_property_id": str(uuid4())}, {"customer_property_id": str(uuid4())},
 ])
 def test_bad_messages_and_caller_supplied_identity_are_rejected(client, changes):
     response = client.post(MESSAGES, json={**BODY, **changes})

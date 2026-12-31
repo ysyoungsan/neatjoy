@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models import Conversation
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationRepository
-from backend_core.schemas.booking_draft import BookingDraftUpdate
+from backend_core.schemas.booking_draft import BookingDraftChange, BookingDraftUpdate
 from backend_core.schemas.conversation import JoyReply
 from backend_core.services.booking_draft_service import BookingDraftService
 from backend_core.services.conversation_service import ConversationService
@@ -19,7 +19,7 @@ from backend_core.services.conversation_service import ConversationService
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
 from .test_booking_workflow import _publish
-from .test_conversation_repositories import _customer, _guest, owner
+from .test_conversation_repositories import _customer, _guest, _saved_property, owner
 from .test_input_registration import _customer_property
 from .test_pricing_rules import pricing_data
 from .test_service_rules import catalogue
@@ -30,10 +30,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _set_field(key, value):
+    return BookingDraftChange(operation="set", scope="draft", key=key, value=value)
+
+
 def _edit(revision, key, value):
-    return BookingDraftUpdate(booking_revision=revision, changes=[
-        {"operation": "set", "scope": "draft", "key": key, "value": value},
-    ])
+    return BookingDraftUpdate(booking_revision=revision, changes=[_set_field(key, value)])
 
 
 def test_turn_saves_one_batch_and_replays_without_restoring_discarded_data(sessions, booking_configuration, owner):
@@ -43,15 +45,15 @@ def test_turn_saves_one_batch_and_replays_without_restoring_discarded_data(sessi
     chat = service.create_conversation(**owner)
     request = dict(text="Two bathrooms", client_message_key="first", **owner)
     interrupted = service.start_turn(chat.id, **request)
-    interrupted.stage_booking_changes(_edit(0, "bathroom_count", 1).changes)
+    interrupted.stage_booking_changes([_set_field("bathroom_count", 1)])
 
     # A timeout after a tool call leaves only the original customer message.
     pending = service.start_turn(chat.id, **request)
     assert pending.history == [interrupted.customer_message]
     assert pending.booking_draft is pending.booking_update is None
     assert pending.booking_revision == 0
-    pending.stage_booking_changes(_edit(0, "bathroom_count", 2).changes)
-    pending.stage_booking_changes(_edit(0, "access_notes", "Private note").changes)
+    pending.stage_booking_changes([_set_field("bathroom_count", 2)])
+    pending.stage_booking_changes([_set_field("access_notes", "Private note")])
     reply = JoyReply(text="Two bathrooms recorded", action="none")
     saved = service.save_assistant_reply(
         chat.id, pending.customer_message.id, reply=reply, booking_update=pending.booking_update, **owner,
@@ -117,7 +119,7 @@ def test_concurrent_message_retries_save_only_the_winning_replies_edits(fresh_po
 
     def retry(count):
         pending = service.start_turn(chat.id, text="Bathrooms", client_message_key="first", **owner)
-        pending.stage_booking_changes(_edit(0, "bathroom_count", count).changes)
+        pending.stage_booking_changes([_set_field("bathroom_count", count)])
         ready.wait()
         return service.save_assistant_reply(
             chat.id, pending.customer_message.id, reply=JoyReply(text=str(count), action="none"),
@@ -242,14 +244,106 @@ def test_only_an_eligible_selected_property_enables_confirmation(
         result = service.update(chat.id, update)
         assert result.booking_revision == 1 and result.draft_complete
         assert not result.ready_for_confirmation
-        chat.selected_customer_property_id = link.id
-        chat.booking_revision += 1
-        db_session.flush()
+        selected = service.select_property(chat.id, customer_property_id=link.id, expected_revision=1)
+        assert selected.selected_customer_property_id == link.id and selected.booking_revision == 2
         progress = service.get_progress(chat.id)
+        assert progress.draft == result.draft
         assert progress.ready_for_confirmation is ready
         assert "review_reasons" not in progress.model_dump_json()
         assert conversations.discard_booking(chat.id, expected_revision=2) == 3
         assert chat.selected_customer_property_id is None
+
+
+def test_switch_keeps_preferences_and_rejects_edits_from_the_old_property(sessions, booking_configuration):
+    customer_id = _customer(sessions)
+    service = ConversationService(sessions)
+    chat = service.create_conversation(customer_id=customer_id)
+    preferences = {
+        "service": "bathroom_cleaning", "frequency": "one_off",
+        "preferred_date": "2027-03-05", "preferred_time": "morning",
+    }
+    fields = preferences | {"bathroom_count": 1, "access_notes": "Only for the first address"}
+    with sessions() as session, session.begin():
+        _publish(session, booking_configuration)
+        first = _saved_property(session, customer_id).id
+        second = _saved_property(session, customer_id, "2 Test St").id
+        drafts = BookingDraftService(session, customer_id=customer_id)
+        update = BookingDraftUpdate(booking_revision=0, changes=[
+            *(_set_field(key, value) for key, value in fields.items()),
+            {"operation": "set", "scope": "booking", "key": "access", "value": True},
+            {"operation": "set", "scope": "bathroom", "bathroom_index": 0, "key": "screen", "value": False},
+        ])
+        initial = drafts.update(chat.id, update)
+        assert initial.booking_revision == 1 and initial.draft_complete
+
+    def select(link, revision):
+        return service.select_property(
+            chat.id, customer_id=customer_id, customer_property_id=link, booking_revision=revision,
+        )
+
+    assert select(first, 1).booking_revision == 2
+    question = dict(text="Afternoon", client_message_key="time", customer_id=customer_id)
+    pending = service.start_turn(chat.id, **question)
+    assert pending.selected_customer_property_id == first and pending.booking_draft == initial.draft
+    assert str(first) not in pending.model_dump_json()
+    pending.stage_booking_changes([_set_field("preferred_time", "afternoon")])
+
+    switched = select(second, 2)
+    assert switched.booking_revision == 3 and switched.selected_customer_property_id == second
+    assert select(second, 3) == switched
+    with pytest.raises(BookingRevisionConflict):
+        select(first, 2)
+    with pytest.raises(BookingRevisionConflict):
+        service.save_assistant_reply(
+            chat.id, pending.customer_message.id, reply=JoyReply(text="Updated", action="none"),
+            booking_update=pending.booking_update, customer_id=customer_id,
+        )
+    retry = service.start_turn(chat.id, **question)
+    assert retry.history == [pending.customer_message]
+    assert retry.selected_customer_property_id == second and retry.booking_revision == 3
+    assert retry.booking_draft.model_dump(mode="json") == preferences
+    with sessions() as session, session.begin():
+        drafts = BookingDraftService(session, customer_id=customer_id)
+        assert not drafts.get_progress(chat.id).ready_for_confirmation
+        assert drafts.update(chat.id, _edit(3, "bathroom_count", 2)).booking_revision == 4
+    assert select(second, 4).booking_revision == 4
+    assert service.start_turn(chat.id, **question).booking_draft.bathroom_count == 2
+
+
+def test_switch_clears_the_draft_when_only_address_details_remain(db_session, sessions, booking_configuration):
+    customer_id = _customer(sessions)
+    with db_session.begin():
+        _publish(db_session, booking_configuration)
+        first = _saved_property(db_session, customer_id)
+        second = _saved_property(db_session, customer_id, "2 Test St")
+        chat = ConversationRepository(db_session, customer_id=customer_id).create()
+        drafts = BookingDraftService(db_session, customer_id=customer_id)
+        drafts.select_property(chat.id, customer_property_id=first.id, expected_revision=0)
+        drafts.update(chat.id, _edit(1, "access_notes", "Only for the first address"))
+        drafts.select_property(chat.id, customer_property_id=second.id, expected_revision=2)
+        db_session.refresh(chat)
+        assert chat.booking_draft is None and chat.booking_revision == 3
+        assert chat.selected_customer_property_id == second.id
+
+
+def test_property_selection_requires_a_customer_and_revision_and_rolls_back(db_session, sessions):
+    guest_id = _guest(sessions).guest_session_id
+    customer_id = _customer(sessions)
+    with db_session.begin():
+        link = _saved_property(db_session, customer_id)
+        guest_chat = ConversationRepository(db_session, guest_session_id=guest_id).create()
+        guest = BookingDraftService(db_session, guest_session_id=guest_id)
+        with pytest.raises(PermissionError):
+            guest.select_property(guest_chat.id, customer_property_id=link.id, expected_revision=0)
+        chat = ConversationRepository(db_session, customer_id=customer_id).create()
+        drafts = BookingDraftService(db_session, customer_id=customer_id)
+        for revision in [None, -1, True, "0"]:
+            with pytest.raises(ValueError):
+                drafts.select_property(chat.id, customer_property_id=link.id, expected_revision=revision)
+        with pytest.raises(RuntimeError), db_session.begin_nested():
+            drafts.select_property(chat.id, customer_property_id=link.id, expected_revision=0)
+            raise RuntimeError("Rollback")
+        assert chat.selected_customer_property_id is None and chat.booking_revision == 0
 
 
 def test_concurrent_edits_accept_one_batch_per_revision(fresh_postgres_engine, booking_configuration):

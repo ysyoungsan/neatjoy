@@ -9,16 +9,84 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from backend_core.db.models import CustomerProperty
+from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
 from backend_core.repositories.message import MessageConflict, MessageRepository
 from backend_core.schemas.conversation import ConversationTurn, JoyReply, PendingTurn
 from backend_core.services.conversation_service import ConversationService
 
-from .test_conversation_repositories import _customer, _guest, owner
+from .test_conversation_repositories import _customer, _guest, _saved_property, owner
 
 
 @pytest.fixture
 def service(sessions):
     return ConversationService(sessions)
+
+
+def test_property_options_and_selection_are_scoped_to_one_customer_and_open_chat(service, sessions):
+    customer_id, other_id = _customer(sessions), _customer(sessions)
+    chat = service.create_conversation(customer_id=customer_id)
+    assert service.list_properties(chat.id, customer_id=customer_id).properties == []
+    with sessions() as session, session.begin():
+        second = _saved_property(session, customer_id, "2 Test St").id
+        link = _saved_property(session, customer_id)
+        first, address = link.id, link.property_id
+        shared = CustomerProperty(customer_id=other_id, property_id=address, role="owner")
+        session.add(shared)
+        session.flush()
+        foreign = shared.id
+
+    options = service.list_properties(chat.id, customer_id=customer_id)
+    assert options.booking_revision == 0 and options.selected_customer_property_id is None
+    assert [p.customer_property_id for p in options.properties] == [first, second]
+    assert "Private" not in options.model_dump_json()
+    with pytest.raises(PermissionError):
+        service.list_properties(chat.id, customer_id=other_id)
+    for customer, selection in [
+        (customer_id, foreign), (customer_id, address), (customer_id, uuid4()), (other_id, foreign),
+    ]:
+        with pytest.raises(PermissionError):
+            service.select_property(chat.id, customer_id=customer, customer_property_id=selection, booking_revision=0)
+    assert service.list_properties(chat.id, customer_id=customer_id) == options
+
+    choice = dict(customer_id=customer_id, customer_property_id=first)
+    saved = service.select_property(chat.id, **choice, booking_revision=0)
+    assert saved.booking_revision == 1
+    assert service.select_property(chat.id, **choice, booking_revision=1) == saved
+    page = service.list_properties(chat.id, customer_id=customer_id, limit=1, offset=1)
+    assert page.properties == options.properties[1:]
+    assert page.selected_customer_property_id == first and page.booking_revision == 1
+    service.close_conversation(chat.id, customer_id=customer_id)
+    with pytest.raises(ConversationClosed):
+        service.list_properties(chat.id, customer_id=customer_id)
+    with pytest.raises(ConversationClosed):
+        service.select_property(chat.id, **choice, booking_revision=2)
+
+
+def test_competing_property_selections_cannot_overwrite_each_other(fresh_postgres_engine):
+    sessions = partial(Session, fresh_postgres_engine)
+    service = ConversationService(sessions)
+    customer_id = _customer(sessions)
+    chat = service.create_conversation(customer_id=customer_id)
+    with sessions() as session, session.begin():
+        links = [_saved_property(session, customer_id, street).id for street in ("1 Test St", "2 Test St")]
+    ready = Barrier(2, timeout=10)
+
+    def choose(link):
+        ready.wait()
+        try:
+            return service.select_property(
+                chat.id, customer_id=customer_id, customer_property_id=link, booking_revision=0,
+            )
+        except BookingRevisionConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(choose, links))
+    assert results.count(None) == 1
+    saved = service.list_properties(chat.id, customer_id=customer_id)
+    assert saved.booking_revision == 1
+    assert saved.selected_customer_property_id == next(r.selected_customer_property_id for r in results if r)
 
 
 def test_create_send_read_and_close(service, owner):
