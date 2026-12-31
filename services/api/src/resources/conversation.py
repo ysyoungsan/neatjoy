@@ -5,9 +5,12 @@ from uuid import UUID
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
 from backend_core.repositories.customer import PropertyRegistrationConflict
 from backend_core.repositories.message import MessageConflict
+from backend_core.repositories.ticket import InactiveTicketType
 from backend_core.schemas.conversation import (
-    ConversationTurn, PropertyOptions, PropertyRegistrationResult, PropertySelection,
+    BookingConfirmation, BookingReceipt, BookingReview, ConversationTurn,
+    PropertyOptions, PropertyRegistrationResult, PropertySelection,
 )
+from backend_core.services.booking_service import BookingUnavailable
 from backend_core.services.conversation_service import ConversationService
 from flask import Blueprint, Response, abort, current_app, g, request
 from pydantic import BaseModel, ValidationError
@@ -109,6 +112,26 @@ class ConversationResource:
         return ApiResponse.json(PropertySelection.model_validate(result))
 
     @staticmethod
+    @blp.get("/<uuid:conversation_id>/booking/review")
+    @Access.customer_required
+    def review_booking(conversation_id: UUID, *, customer_id: UUID) -> Response:
+        if request.args or request.get_data():
+            abort(HTTPStatus.BAD_REQUEST)
+        review = g.conversations.review_booking(conversation_id, customer_id=customer_id)
+        return ApiResponse.json(BookingReview.model_validate(review))
+
+    @staticmethod
+    @blp.post("/<uuid:conversation_id>/booking/confirm")
+    @Access.customer_required
+    def confirm_booking(conversation_id: UUID, *, customer_id: UUID) -> Response:
+        confirmation = ConversationResource._body(BookingConfirmation)
+        receipt = g.conversations.confirm_booking(
+            conversation_id, customer_id=customer_id, confirmation=confirmation,
+            ticket_type_key=current_app.config["BOOKING_TICKET_TYPE_KEY"],
+        )
+        return ApiResponse.json(BookingReceipt.model_validate(receipt))
+
+    @staticmethod
     @blp.post("/<uuid:conversation_id>/messages")
     @Access.guest_or_customer_required
     def submit_message(conversation_id: UUID, **owner: UUID) -> Response:
@@ -142,6 +165,12 @@ class ConversationResource:
         ConversationResource._require_empty_body()
         conversation = g.conversations.close_conversation(conversation_id, **owner)
         return ApiResponse.json(conversation)
+
+    @staticmethod
+    @blp.errorhandler(BookingUnavailable)
+    @blp.errorhandler(InactiveTicketType)
+    def booking_unavailable(error: Exception) -> Response:
+        return ApiResponse.error(HTTPStatus.SERVICE_UNAVAILABLE)
 
     @staticmethod
     @blp.errorhandler(PermissionError)

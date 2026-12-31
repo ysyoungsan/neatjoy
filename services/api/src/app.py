@@ -20,6 +20,7 @@ from src.responses import ApiResponse
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.config["BOOKING_TICKET_TYPE_KEY"] = Config.booking_ticket_type_key()
     ApiResponse.register(app)
 
     auth_config = SupabaseAuthConfig.from_env()

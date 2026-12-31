@@ -28,16 +28,31 @@ class CustomerRepository:
     def __init__(self, session: Session):
         self._session = session
 
-    def list_properties(self, customer_id: UUID, *, limit: int, offset: int) -> list[PropertyOption]:
-        if type(limit) is not int or limit < 1 or type(offset) is not int or offset < 0:
-            raise ValueError("Expected a positive limit and non-negative offset")
-        rows = self._session.execute(
+    @staticmethod
+    def _properties(customer_id: UUID):
+        return (
             select(
                 CustomerProperty.id.label("customer_property_id"), Property.street_address,
                 Property.suburb, Property.region, Property.postcode, Property.country_code,
             )
             .join_from(CustomerProperty, Property, CustomerProperty.property_id == Property.id)
             .where(CustomerProperty.customer_id == customer_id)
+        )
+
+    def get_property(self, customer_id: UUID, customer_property_id: UUID, *, for_update: bool = False) -> PropertyOption:
+        query = self._properties(customer_id).where(CustomerProperty.id == customer_property_id)
+        if for_update:
+            query = query.with_for_update(read=True)
+        row = self._session.execute(query).one_or_none()
+        if row is None:
+            raise PermissionError("Customer property access required")
+        return PropertyOption.model_validate(row)
+
+    def list_properties(self, customer_id: UUID, *, limit: int, offset: int) -> list[PropertyOption]:
+        if type(limit) is not int or limit < 1 or type(offset) is not int or offset < 0:
+            raise ValueError("Expected a positive limit and non-negative offset")
+        rows = self._session.execute(
+            self._properties(customer_id)
             .order_by(Property.suburb, Property.street_address, CustomerProperty.id)
             .limit(limit).offset(offset)
         )

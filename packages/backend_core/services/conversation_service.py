@@ -12,6 +12,9 @@ from backend_core.repositories.customer import CustomerRepository
 from backend_core.repositories.message import MessageRepository
 from backend_core.schemas.booking_draft import BookingDraftUpdate
 from backend_core.schemas.conversation import (
+    BookingConfirmation,
+    BookingReceipt,
+    BookingReview,
     ConversationHistory,
     ConversationSummary,
     ConversationTurn,
@@ -24,6 +27,7 @@ from backend_core.schemas.conversation import (
 )
 from backend_core.schemas.property import PropertyRegistration
 from backend_core.services.booking_draft_service import BookingContext, BookingDraftService
+from backend_core.services.booking_service import BookingService
 
 
 class ConversationService:
@@ -73,6 +77,18 @@ class ConversationService:
         with self._session_factory() as session, session.begin():
             return BookingDraftService(session, customer_id=customer_id).select_property(
                 conversation_id, customer_property_id=customer_property_id, expected_revision=booking_revision,
+            )
+
+    def review_booking(self, conversation_id: UUID, *, customer_id: UUID) -> BookingReview:
+        with self._session_factory() as session, session.begin():
+            return BookingService(session).review_conversation(conversation_id, customer_id=customer_id)
+
+    def confirm_booking(
+        self, conversation_id: UUID, *, customer_id: UUID, confirmation: BookingConfirmation, ticket_type_key: str,
+    ) -> BookingReceipt:
+        with self._session_factory() as session, session.begin():
+            return BookingService(session).confirm_conversation(
+                conversation_id, customer_id=customer_id, confirmation=confirmation, ticket_type_key=ticket_type_key,
             )
 
     @staticmethod

@@ -1,7 +1,9 @@
 import os
 from typing import Self
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, SecretStr, field_validator
+from backend_core.schemas.reconciliation import RECONCILIATION_TYPE
+from backend_core.schemas.workflow import Key
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, SecretStr, TypeAdapter, field_validator
 
 
 class Config:
@@ -10,6 +12,13 @@ class Config:
     APPROVAL_MAX_REQUEST_BYTES = 4 * 1024
     SIGN_IN_MAX_REQUEST_BYTES = 4 * 1024
     CONVERSATION_MAX_REQUEST_BYTES = 64 * 1024
+
+    @staticmethod
+    def booking_ticket_type_key() -> str:
+        key = TypeAdapter(Key).validate_python(os.getenv("BOOKING_TICKET_TYPE_KEY", "booking"))
+        if len(key) > 100 or key == RECONCILIATION_TYPE:
+            raise ValueError("Invalid booking Ticket type")
+        return key
 
 
 class GuestSessionConfig(BaseModel):

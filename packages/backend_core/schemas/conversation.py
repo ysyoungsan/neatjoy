@@ -6,7 +6,8 @@ from uuid import UUID
 
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator
 
-from .booking import BookingDraft
+from .assessment import BookingAssessment
+from .booking import BookingDraft, BookingPreferences
 from .booking_draft import BookingDraftChange, BookingDraftUpdate, BookingProgress, BookingRevision
 from .workflow import Contract
 
@@ -46,6 +47,27 @@ class PropertyRegistrationResult(PropertySelection):
 
 class PropertyOptions(PropertySelection):
     properties: list[PropertyOption]
+
+
+class BookingConfirmation(Contract):
+    """The only values a customer sends back from a booking review."""
+
+    booking_revision: BookingRevision
+    review_key: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class BookingReview(BookingConfirmation, BookingPreferences):
+    property: PropertyOption
+    service_name: str
+    frequency_name: str
+    bathroom_count: int
+    assessment: BookingAssessment
+    answer_labels: dict[str, str]
+    owner_review_required: bool
+
+
+class BookingReceipt(Contract):
+    ticket_id: UUID
 
 
 class MessageResult(Contract):

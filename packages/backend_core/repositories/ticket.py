@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from backend_core.db.models.customer_property import CustomerProperty
 from backend_core.db.models.job import Job
 from backend_core.db.models.state import State
 from backend_core.db.models.ticket import Ticket
@@ -57,6 +58,18 @@ class TicketRepository:
         if customer_property_id is not None:
             query = query.where(Ticket.customer_property_id == customer_property_id)
         return self._session.scalar(query)
+
+    def confirmed_booking_id(self, request_key: str, *, conversation_id: UUID, customer_id: UUID) -> UUID | None:
+        """A retry can outlive the submitted draft. Recheck the original property owner."""
+        self._require_transaction()
+        return self._session.scalar(
+            select(Ticket.id)
+            .join(CustomerProperty, CustomerProperty.id == Ticket.customer_property_id)
+            .where(
+                Ticket.request_key == request_key, Ticket.origin_conversation_id == conversation_id,
+                CustomerProperty.customer_id == customer_id,
+            )
+        )
 
     def find_request(self, request: TicketRequest) -> Ticket | None:
         """Only return a replay of the same request, including all target references."""

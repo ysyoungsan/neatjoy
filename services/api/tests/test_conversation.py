@@ -9,12 +9,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
 from backend_core.repositories.customer import PropertyRegistrationConflict
 from backend_core.repositories.message import MessageConflict
+from backend_core.repositories.ticket import InactiveTicketType
 from backend_core.schemas.conversation import (
+    BookingConfirmation, BookingReceipt, BookingReview,
     ConversationHistory, ConversationSummary, ConversationTurn, JoyReply, MessageResult, PendingTurn,
     PropertyOption, PropertyOptions, PropertyRegistrationResult, PropertySelection,
 )
 from backend_core.schemas.property import PropertyRegistration
 from backend_core.services.authentication_service import AuthenticationService
+from backend_core.services.booking_service import BookingUnavailable
 from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
 from src.agents.joy import JoyAgent
@@ -28,6 +31,9 @@ CHAT_ID = uuid4()
 MESSAGES = f"{CHATS}/{CHAT_ID}/messages"
 PROPERTIES = f"{CHATS}/{CHAT_ID}/properties"
 SELECT_PROPERTY = f"{PROPERTIES}/select"
+REVIEW = f"{CHATS}/{CHAT_ID}/booking/review"
+CONFIRM = f"{CHATS}/{CHAT_ID}/booking/confirm"
+CONFIRMATION = {"booking_revision": 4, "review_key": "a" * 64}
 CLOSE = f"{CHATS}/{CHAT_ID}/close"
 BODY = {"text": "Can I get a quote?", "client_message_key": "first"}
 AUTH = {"Authorization": "Bearer customer-token"}
@@ -42,6 +48,7 @@ def client(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GUEST_SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setenv("BOOKING_TICKET_TYPE_KEY", "cleaning_request")
     app = create_app()
     app.testing = True
     client = app.test_client()
@@ -74,6 +81,73 @@ def turn():
         client_message_key=None, reply_to_message_id=question.id, created_at=datetime.now(UTC),
     )
     return ConversationTurn(customer_message=question, assistant_message=answer)
+
+
+def test_customer_reviews_and_confirms_without_invoking_joy(client):
+    services = client.application.extensions
+    del services["joy_service"]
+    customer_id = services["authentication_service"].require_customer.return_value
+    chats = services["conversation_service"]
+    address = {key: value for key, value in ADDRESS.items() if key != "role"}
+    review = BookingReview(
+        **CONFIRMATION, property=PropertyOption(customer_property_id=uuid4(), country_code="AU", **address),
+        service_name="Bathroom wash", frequency_name="Once", bathroom_count=1, owner_review_required=True,
+        assessment={"booking": {}, "bathrooms": [{"answers": {"screen": True}}]},
+        answer_labels={"screen": "Screen"},
+    )
+    chats.review_booking.return_value = review
+    chats.confirm_booking.return_value = BookingReceipt(ticket_id=uuid4())
+    page = client.get(REVIEW, headers=AUTH)
+    assert page.status_code == 200 and page.json == review.model_dump(mode="json")
+    assert "access_notes" not in page.json
+    result = client.post(CONFIRM, headers=AUTH, json=CONFIRMATION)
+    assert result.status_code == 200 and result.json == chats.confirm_booking.return_value.model_dump(mode="json")
+    assert result.headers["Cache-Control"] == page.headers["Cache-Control"] == "no-store"
+    assert chats.mock_calls == [
+        call.review_booking(CHAT_ID, customer_id=customer_id),
+        call.confirm_booking(CHAT_ID, customer_id=customer_id, confirmation=BookingConfirmation(**CONFIRMATION),
+                             ticket_type_key="cleaning_request"),
+    ]
+
+
+@pytest.mark.parametrize("key", ["", "bad key", "reconciliation", "a" * 101])
+def test_invalid_booking_ticket_type_fails_at_startup(monkeypatch, key):
+    monkeypatch.setenv("BOOKING_TICKET_TYPE_KEY", key)
+    with pytest.raises(ValueError):
+        create_app()
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"booking_revision": 4}, {"review_key": "a" * 64},
+    *[CONFIRMATION | {"booking_revision": value} for value in (True, -1, None, "4")],
+    *[CONFIRMATION | {"review_key": value} for value in (None, 42, "x" * 64, "a" * 63)],
+    *[CONFIRMATION | {key: "untrusted"} for key in (
+        "ticket_type_key", "request_key", "customer_id", "customer_property_id", "configuration", "price", "draft",
+    )],
+])
+def test_booking_confirmation_rejects_missing_or_untrusted_data(client, body):
+    assert client.post(CONFIRM, headers=AUTH, json=body).status_code == 400
+    client.application.extensions["conversation_service"].confirm_booking.assert_not_called()
+
+
+def test_booking_endpoints_reject_unexpected_queries_and_invalid_media(client):
+    assert client.get(REVIEW + "?customer_id=1", headers=AUTH).status_code == 400
+    assert client.get(REVIEW, headers=AUTH, json={"draft": {}}).status_code == 400
+    assert client.post(CONFIRM + "?price=1", headers=AUTH, json=CONFIRMATION).status_code == 400
+    assert client.post(CONFIRM, headers=AUTH, data="untrusted").status_code == 415
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("failure,status", [
+    (PermissionError, 404), (ConversationClosed, 409), (BookingRevisionConflict, 409),
+    (BookingUnavailable, 503), (InactiveTicketType, 503), (SQLAlchemyError, 503),
+])
+def test_booking_errors_are_safe(client, caplog, failure, status):
+    chats = client.application.extensions["conversation_service"]
+    chats.review_booking.side_effect = chats.confirm_booking.side_effect = failure("private booking")
+    for response in (client.get(REVIEW, headers=AUTH), client.post(CONFIRM, headers=AUTH, json=CONFIRMATION)):
+        assert response.status_code == status
+        assert "private booking" not in response.text + caplog.text
 
 
 def test_customer_can_list_and_select_properties_without_joy(client):
@@ -161,8 +235,10 @@ def test_registration_failures_are_safe(client, caplog, failure, status):
     assert response.status_code == status and "private address" not in response.text + caplog.text
 
 
-@pytest.mark.parametrize("path,method", [(PROPERTIES, "GET"), (PROPERTIES, "POST"), (SELECT_PROPERTY, "POST")])
-def test_guest_cookies_cannot_access_property_endpoints(client, path, method):
+@pytest.mark.parametrize("path,method", [
+    (PROPERTIES, "GET"), (PROPERTIES, "POST"), (SELECT_PROPERTY, "POST"), (REVIEW, "GET"), (CONFIRM, "POST"),
+])
+def test_guest_cookies_cannot_access_customer_booking_endpoints(client, path, method):
     assert client.open(path, method=method).status_code == 401
     assert client.open(path, method=method, headers=AUTH | {"Sec-Fetch-Site": "cross-site"}).status_code == 403
     assert not client.application.extensions["conversation_service"].mock_calls

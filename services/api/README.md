@@ -210,6 +210,8 @@ On failure, Flask leaves the guest cookie intact.
 | `GET /conversations/{id}/properties?limit=50&offset=0` | 200 | List the signed-in customer's saved properties and the current selection. |
 | `POST /conversations/{id}/properties` | 200 | Register a property and select it only if no property is selected. |
 | `POST /conversations/{id}/properties/select` | 200 | Select or switch the booking property for an open conversation. |
+| `GET /conversations/{id}/booking/review` | 200 | Review the signed-in customer's complete draft and selected property. |
+| `POST /conversations/{id}/booking/confirm` | 200 | Submit the reviewed request or return its original Ticket ID on retry. |
 | `POST /conversations/{id}/close` | 200 | Return the closed summary. Repeating closure is safe. History remains readable. |
 
 Use the summary's `id` (UUID) in the path. A [summary](../../packages/backend_core/schemas/conversation.py) also includes `status` and `created_at`. Creating and closing accept an empty body or `{}`. The query values shown are defaults. Use a `limit` from 1 to 100 and a non-negative `offset` or `after_sequence`. For the next history page, send the last returned `sequence_no` as `after_sequence`.
@@ -296,6 +298,25 @@ All fields shown are required. The postcode is a four-digit string. The optional
 The response includes the registered `customer_property_id`, the current `selected_customer_property_id` and `booking_revision`. An empty selection takes the registered link and the revision increases once. Otherwise the selection and revision stay unchanged. Registration always preserves the draft.
 
 Repeated submissions with the current revision reuse a matching address and role for the same customer. Matching ignores case and extra whitespace. A different role at the same address or multiple existing matches return `409`. After a lost response or stale revision, refresh the property list before retrying. Registering an address alone does not establish service eligibility.
+
+### Booking review and confirmation
+
+Both endpoints require the customer's bearer token and work independently of Joy. Flask uses `BOOKING_TICKET_TYPE_KEY` (default `booking`) to select the active Ticket type. Publish the [three booking rules](../../docs/spec.md#booking-drafts-and-confirmation) and configure that Ticket type with the [quote Workflow](../../infra/local/prepare-quote.json) before accepting requests.
+
+When a customer chooses `review_booking`, call `GET /conversations/{id}/booking/review` without a body or query. The [review](../../packages/backend_core/schemas/conversation.py) contains the booking revision, an opaque review key, the selected property, service and frequency names, bathroom count, assessment answers, their display labels and any preferences or access notes. Show the customer these details. If `owner_review_required` is true, explain that the owner will assess the request. Review creates no Ticket, Quote or appointment.
+
+Only after the customer explicitly agrees, send the two values from that review to `POST /conversations/{id}/booking/confirm` as JSON. The [website contracts](../web/lib/joy/booking.ts) validate both responses and the confirmation body.
+
+```json
+{
+  "booking_revision": 4,
+  "review_key": "e5d2e0c67f53a43e5e89679a18147f6be5c017b0af1ebc90fe86d2a563f61019"
+}
+```
+
+The response contains `ticket_id` (UUID). Show the request as submitted. The Worker handles owner review and formal quotes. The successful submission clears the draft and property selection, increments the revision once and leaves the conversation open. Retry an uncertain submission with the original body and conversation ID to recover the same receipt.
+
+An inaccessible conversation returns `404`. A closed conversation, incomplete or unsupported request, stale review or changed rules returns `409` for a new submission. Refresh the details and get fresh consent. Unavailable booking rules or an inactive Ticket type return `503`. Failed submissions leave the draft intact.
 
 ## Booking decisions
 
