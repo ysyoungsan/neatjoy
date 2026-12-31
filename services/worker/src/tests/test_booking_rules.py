@@ -13,7 +13,7 @@ from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.assessment_rules import AssessmentRules
 from backend_core.schemas.booking import BookingRequest
-from backend_core.schemas.booking_rules import PricingRules, ServiceRules
+from backend_core.schemas.booking_rules import BookingRules, PricingRules, ServiceRules
 from backend_core.schemas.pricing_rules import PricingRules as PricingRulesV2
 from backend_core.schemas.service_rules import ServiceRules as ServiceRulesV2
 from backend_core.schemas.state import StepProgress
@@ -24,6 +24,7 @@ from services.input_registration import InputResolverFactory
 from services.step_execution import StepExecutionService
 
 from .test_assessment_rules import assessment_data
+from .test_booking_configuration import booking_configuration
 from .test_booking_request import booking_request
 from .test_input_registration import _context, _link_property, readers
 from .test_job_attempt_integration import _claim, _new_claim_case, _seed_unclaimed_job, _snapshot, _validation_result
@@ -264,6 +265,26 @@ def test_pricing_uses_the_pinned_plan_after_a_rate_change(db_session, readers, p
     assert rules.model_dump(mode="json") == pricing_data
     assert rules.get_plan("bathroom_pricing").bathroom_pricing.hourly_rate_minor == 7200
     assert rules.get_plan("flat").rate_for(2).total_minor == 15000
+
+
+def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_configuration):
+    with db_session.begin():
+        items = [
+            ContextItem(key=key, kind="rule", version=revision, is_active=True, content_json=content)
+            for revision, (key, content) in enumerate(booking_configuration.items(), start=4)
+        ]
+        db_session.add_all(items)
+        inputs = [{"source": "context", "key": item.key} for item in items]
+        case = _custom_case(db_session, {"inputs": inputs})
+        claim = _claim(db_session, case)
+        context_id = claim.state_data.jobs[0].job_context_id
+        for item in items:
+            item.is_active = False
+
+    with db_session.begin():
+        pinned = StepInputRepository(db_session).context_items(context_id)
+        rules = BookingRules.model_validate({item.key: item.content_json for item in pinned})
+        assert rules.model_dump(mode="json") == booking_configuration
 
 
 @pytest.mark.parametrize("key, schema", [

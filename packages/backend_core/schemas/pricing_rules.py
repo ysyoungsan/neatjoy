@@ -111,7 +111,7 @@ class Workload(Contract):
     minute_adjustments: dict[Key, MinuteTable]
 
     @staticmethod
-    def _option_key(value: RuleScalar) -> str:
+    def option_key(value: RuleScalar) -> str:
         # JSON object keys are strings, including the boolean options "true" and "false".
         if type(value) is bool:
             return "true" if value else "false"
@@ -131,7 +131,7 @@ class Workload(Contract):
                 raise LookupError(f"Missing workload factor {factor}")
             answer = answers[factor]
             selections = answer if isinstance(answer, list) else [answer]
-            keys = [self._option_key(value) for value in selections]
+            keys = [self.option_key(value) for value in selections]
             if len(set(keys)) != len(keys):
                 raise ValueError(f"Duplicate selection for {factor}")
             for key in keys:

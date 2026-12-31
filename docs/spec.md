@@ -99,6 +99,10 @@ The [pricing schema](../packages/backend_core/schemas/pricing_rules.py) uses `sc
 
 Setup time applies once per booking. Booking adjustments run in list order, each with an optional `when` condition and one signed amount in cents, percentage or multiplier. Percentages and multipliers use decimal strings. Workload plans and fractional adjustments require a rounding increment in cents and an explicit mode. The minimum booking total is optional. The [pricing tests](../services/worker/src/tests/test_pricing_rules.py) use illustrative values. The current quote Workflow still uses the original price list until the new calculation service is integrated.
 
+The [combined booking contract](../packages/backend_core/schemas/booking_rules.py) validates the three ContextItems in memory. Each offered service must link to an assessment profile and pricing plan that work together. The Workflow currently supports frequencies of type `once`. The frequency key remains configurable. `frequency` comes from the service selection and `bathroom_count` from the assessed bathrooms.
+
+Pricing questions must be required when applicable. Workload tables use bathroom answers. Booking adjustments use booking answers, frequency or bathroom count. Fixed rates must cover every count eligible for automatic quotes. Boolean and choice tables must cover all options eligible for automatic pricing, including explicit zero adjustments. An answer flagged for review can lack a rate, but approval alone cannot supply that rate. The [combined configuration tests](../services/worker/src/tests/test_booking_configuration.py) cover these rules. Validation does not publish any of the three revisions.
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.
