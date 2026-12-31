@@ -1,22 +1,20 @@
 """Pinned ContextItem content for the one-off prepare_quote Workflow."""
 
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import Field, model_validator
 
 from .booking import BookingFrequency, BookingRequest
+from .service_rules import ServiceArea, ServiceOutcome
 from .workflow import Contract, Key
 
 
 PRICING_RULES_KEY = "pricing_rules"
 
 
-class ServiceArea(Contract):
-    country_code: Literal["AU"]
-    postcodes: list[Annotated[str, Field(pattern=r"^[0-9]{4}$")]]
-
-
 class ServiceRules(Contract):
+    """Original unversioned rules for the one-off booking Workflow."""
+
     frequency: BookingFrequency
     service_area: ServiceArea
     automatic_quote_services: list[Key]
@@ -33,13 +31,12 @@ class ServiceRules(Contract):
 
     def assess_request(
         self, request: BookingRequest, *, country_code: str, postcode: str,
-    ) -> Literal["valid", "unsupported_service", "owner_review_required"]:
+    ) -> ServiceOutcome:
         """Distinguish confirmed exclusions from requests that need a person."""
         area = self.service_area
         if (
             request.frequency != self.frequency
-            or country_code != area.country_code
-            or (area.postcodes and postcode not in area.postcodes)
+            or area.excludes(country_code, postcode)
             or request.service not in self.automatic_quote_services + self.review_only_services
         ):
             return "unsupported_service"

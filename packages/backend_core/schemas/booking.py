@@ -5,11 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
-try:
-    from pydantic import MISSING
-except ImportError:  # The Worker still uses Pydantic 2.12.
-    from pydantic.experimental.missing_sentinel import MISSING
-
+from .rules import MISSING
 from .workflow import Contract
 
 

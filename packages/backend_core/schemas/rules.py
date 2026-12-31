@@ -7,6 +7,11 @@ from typing import Literal, Self
 
 from pydantic import ConfigDict, model_validator
 
+try:
+    from pydantic import MISSING
+except ImportError:  # The Worker still uses Pydantic 2.12.
+    from pydantic.experimental.missing_sentinel import MISSING
+
 from .workflow import Contract, Key
 
 

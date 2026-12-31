@@ -91,6 +91,8 @@ The [local booking drafts](../infra/local/README.md#load-booking-rule-drafts) st
 
 The [v1 booking request](../packages/backend_core/schemas/booking.py) requires `schema_version`, `frequency`, `service`, `bathroom_count` and `condition_flags`. An empty flag list confirms no special conditions. Omit unspecified `preferred_date`, `preferred_time` and `access_notes`. The [validation handler](../services/worker/README.md#booking-request-validation) checks coverage using the Property linked through the Ticket's CustomerProperty. An empty postcode list requires review. A postcode outside confirmed coverage is unsupported.
 
+The [service catalogue schema](../packages/backend_core/schemas/service_rules.py) sets `schema_version` to 2 in the `service_rules` ContextItem's JSON. Each service lists its scope, supported frequency keys, eligibility criteria, assessment profile and pricing plan. The [catalogue tests](../services/worker/src/tests/test_service_rules.py) use fictional offerings. The current Worker still expects the [original unversioned format](../packages/backend_core/schemas/booking_rules.py) for one-off requests, so keep schema v2 drafts inactive until the new Workflow supports them. `ContextItem.version` tracks revisions independently of the JSON format.
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.

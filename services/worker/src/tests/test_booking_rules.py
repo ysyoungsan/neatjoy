@@ -13,6 +13,7 @@ from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.booking import BookingRequest
 from backend_core.schemas.booking_rules import PricingRules, ServiceRules
+from backend_core.schemas.service_rules import ServiceRules as ServiceRulesV2
 from backend_core.schemas.state import StepProgress
 from backend_core.schemas.workflow import WorkflowDefinition
 from executors.step_executor import StepExecutor
@@ -24,6 +25,7 @@ from .test_booking_request import booking_request
 from .test_input_registration import _context, _link_property, readers
 from .test_job_attempt_integration import _claim, _new_claim_case, _seed_unclaimed_job, _snapshot, _validation_result
 from .test_job_resumption import _custom_case, _discover, _finish, _start
+from .test_service_rules import catalogue
 
 
 SEED = Path(__file__).resolve().parents[4] / "infra/local/booking-rules.sql"
@@ -92,6 +94,12 @@ def _booking_case(session, request, postcode="2000", *, approval=False):
     return case, claim
 
 
+def _validate_request(readers, case, claim):
+    executor = StepExecutor(HandlerRegistryFactory(readers).build(), InputResolverFactory(readers).build())
+    execution = StepExecutionService(readers, claim, executor, assert_healthy=lambda: None)
+    return execution.execute(case.workflow.steps[0], claim.state_version)
+
+
 @pytest.mark.parametrize("postcode, change, outcome", [
     ("2000", {}, "valid"),
     ("2001", {}, "unsupported_service"),
@@ -103,9 +111,7 @@ def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, reade
     with db_session.begin():
         case, claim = _booking_case(db_session, booking_request | change, postcode)
 
-    executor = StepExecutor(HandlerRegistryFactory(readers).build(), InputResolverFactory(readers).build())
-    execution = StepExecutionService(readers, claim, executor, assert_healthy=lambda: None)
-    result = execution.execute(case.workflow.steps[0], claim.state_version)
+    result = _validate_request(readers, case, claim)
     saved = _snapshot(db_session, case)
     run, = saved["step_runs"]
     job = result.state_data.jobs[0]
@@ -119,6 +125,25 @@ def test_validation_step_uses_ticket_property_and_pinned_rules(db_session, reade
     if outcome == "owner_review_required":
         assert job.steps[1].key == "owner_review" and job.steps[1].status == "idle"
         assert job.steps[2].status == "idle"
+
+
+def test_new_catalogue_preserves_pinned_service_rules(db_session, readers, booking_request, catalogue):
+    with db_session.begin():
+        case, claim = _booking_case(db_session, booking_request)
+        # ContextItem revision 2 still has the original unversioned format.
+        db_session.add(ContextItem(
+            key="service_rules", kind="rule", version=3, is_active=True, content_json=catalogue,
+        ))
+    with db_session.begin():
+        active = db_session.scalars(select(ContextItem.content_json).where(
+            ContextItem.key == "service_rules", ContextItem.is_active,
+        )).one()
+        assert ServiceRulesV2.model_validate(active).model_dump(mode="json") == catalogue
+        with pytest.raises(ValidationError):
+            ServiceRules.model_validate(active)
+
+    result = _validate_request(readers, case, claim)
+    assert result.state_data.jobs[0].steps[0].outcome == "valid"
 
 
 def test_six_exact_trial_rates_in_cents_without_inventing_durations(db_session):
