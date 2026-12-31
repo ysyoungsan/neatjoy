@@ -50,10 +50,13 @@ class TicketRepository:
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
 
-    def request_data(self, request_key: str) -> dict | None:
-        """Read the original initiator before checking a reconciliation replay."""
+    def request_data(self, request_key: str, *, customer_property_id: UUID | None = None) -> dict | None:
+        """Read the original request before rebuilding a replay with server-selected values."""
         self._require_transaction()
-        return self._session.scalar(select(Ticket.request_json).where(Ticket.request_key == request_key))
+        query = select(Ticket.request_json).where(Ticket.request_key == request_key)
+        if customer_property_id is not None:
+            query = query.where(Ticket.customer_property_id == customer_property_id)
+        return self._session.scalar(query)
 
     def find_request(self, request: TicketRequest) -> Ticket | None:
         """Only return a replay of the same request, including all target references."""

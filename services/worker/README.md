@@ -30,9 +30,13 @@ Use the StepRun ID to link an Approval or InputRequest to the run that created i
 
 Implement each handler as a callable class with `__call__(self, inputs, identity)`. Pass shared services to its constructor during registration. Give database services the session factory so each operation can open a short transaction and close it before waiting for external calls.
 
+### Booking confirmation
+
+Use [BookingService.confirm_booking](../../packages/backend_core/services/booking_service.py) in the caller's transaction with a `BookingDraft`, authenticated customer ID, CustomerProperty ID, backend-selected Ticket type and scoped request key. The service verifies ownership and records the exact active service, assessment and pricing revisions in the Ticket. Retrying the same request compares against the original selection, even after publication. The Worker creates Jobs and State through normal Ticket initialisation.
+
 ### Booking request validation
 
-`validate_request` reads the [original request](../../packages/backend_core/schemas/booking.py) from `ticket.booking_request`, the linked Property from `database.property` and the pinned rules from `context.service_rules`. Declare all three inputs as required. The handler writes no business data and produces no JobOutput.
+`validate_request` reads the [confirmed request](../../packages/backend_core/schemas/booking.py) from `ticket.booking_request`, the linked Property from `database.property` and all three confirmed rules from context. The handler checks completeness through [AssessmentService](../../packages/backend_core/services/assessment_service.py) and applies the service's eligibility policy. A coverage exclusion takes precedence over review flags. The handler writes no business data and produces no JobOutput.
 
 | Completed outcome | Meaning |
 | --- | --- |
@@ -50,7 +54,7 @@ For owner review, Flask can call `ApprovalService.record_owner_decision()` with 
 
 ### Draft Quote generation
 
-`generate_quote` requires `ticket.booking_request` and `context.pricing_rules`. Declare `quote` as a required reference output with entity `Quote`. The [Quote service](../../packages/backend_core/services/quote_service.py) requires a saved `valid` outcome or a completed, approved owner review in the same Job. It checks the live StepRun, Ticket request, applicable owner decision and pinned price list before writing. Without an exact service and bathroom-count match, the Step fails and creates no Quote. The draft includes a duration only when the rate provides one.
+`generate_quote` uses the same request and three rule revisions. [PricingService](../../packages/backend_core/services/pricing_service.py) calculates a workload-based or fixed price. Missing rates or unresolved pricing factors fail the Step even after owner approval. The [Quote service](../../packages/backend_core/services/quote_service.py) checks the live StepRun, Ticket request, saved validation outcome, required owner decision and pinned rule IDs and content before writing. The scope includes the selected service, frequency, bathroom count, inclusions, exclusions and any estimated duration. Internal assessment answers and price calculations stay out of the offer. The Step publishes only the `quote` reference.
 
 Revision 1 starts in `draft` with empty terms and no expiry. The Ticket ID and stable operation key determine its ID. If the Worker stops after the draft commits, a retry can reuse the identical draft and publish its reference. A conflicting draft, an issued offer or a later revision stops generation. The Workflow's recovery policy still controls whether the Worker may retry.
 
@@ -86,11 +90,11 @@ Declare a response input as optional when its Step can run before a response exi
 
 ### Context versions
 
-On the first claim, the Worker [pins one active version per context key](../../packages/backend_core/repositories/job_context.py) across all Steps. Discovery skips a Job when a required key is missing or a requested key has multiple active versions. The claim checks again under the Ticket lock and saves the selection with the JobAttempt and State. Workflows without context inputs need no JobContext.
+On the first claim, the Worker [saves one version per context key](../../packages/backend_core/repositories/job_context.py) across all Steps. Confirmed bookings use the three IDs in the Ticket, including retired revisions. Missing, mismatched or invalid references prevent discovery and claim. Other inputs use the active version, and missing required keys or ambiguous selections prevent the claim. The claim checks again under the Ticket lock and saves the selection with the JobAttempt and State. Workflows without context inputs need no JobContext.
 
 To publish a rule change, insert a new version and deactivate the old one in the same transaction. The [database permissions](../../migrations/database/versions/c3be42f6a910_protect_pinned_job_context.py) let the app change `is_active` while protecting version contents and saved links. Retries and resumptions keep the original versions, even if they are now inactive. Optional keys absent at first claim stay absent for that Job.
 
-For `prepare_quote`, declare `service_rules` on `validate_request` and `pricing_rules` on `generate_quote` as required `context` inputs. The resolver returns a copy of the pinned JSON. Each business handler must validate its own input with the corresponding [booking rule schema](../../packages/backend_core/schemas/booking_rules.py) before using it. The [local seed](../../infra/local/README.md#load-booking-rule-drafts) leaves both drafts inactive.
+For [prepare_quote](../../infra/local/prepare-quote.json), declare `service_rules`, `assessment_rules` and `pricing_rules` as required `context` inputs on both validation and pricing. The resolver copies the pinned JSON. The handlers validate it using the [combined booking contract](../../packages/backend_core/schemas/booking_rules.py). Older stored Workflows still use their original request and two rule formats. Let unclaimed legacy bookings pin their original rules before switching the active catalogue. The [integration tests](src/tests/test_booking_workflow.py) exercise publication before claim and during owner review.
 
 ## Reconciliation Tickets
 

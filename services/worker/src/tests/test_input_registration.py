@@ -54,14 +54,19 @@ def _context(case, started, response_id=None):
     )
 
 
-def _link_property(session, case, *, postcode="2000"):
-    customer = Customer(auth_user_id=uuid4(), name="Test", email=f"{case.suffix}@example.com")
+def _customer_property(session, suffix, *, postcode="2000"):
+    customer = Customer(auth_user_id=uuid4(), name="Test", email=f"{suffix}@example.com")
     address = Property(street_address="1 Test St", suburb="Test", postcode=postcode, region="NSW")
     session.add_all([customer, address])
     session.flush()
     link = CustomerProperty(customer_id=customer.id, property_id=address.id, role="owner")
     session.add(link)
     session.flush()
+    return link
+
+
+def _link_property(session, case, *, postcode="2000"):
+    link = _customer_property(session, case.suffix, postcode=postcode)
     session.get(Ticket, case.ticket_id).customer_property_id = link.id
 
 

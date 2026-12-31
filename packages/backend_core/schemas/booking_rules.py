@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from .assessment_rules import AssessmentFactor, AssessmentRules
-from .booking import BookingFrequency, LegacyBookingRequest
+from .booking import BookingFrequency, BookingRequest, LegacyBookingRequest
 from .pricing_rules import FixedRatePlan, PricingRules as PricingPlans, Workload
 from .rules import MISSING, PositiveAmount, RuleCondition, RuleScope
 from .service_rules import ServiceArea, ServiceDefinition, ServiceOutcome, ServiceRules as ServiceCatalogue
@@ -106,12 +106,26 @@ class BookingRules(Contract):
             factor.validate_condition(condition)
 
 
+BOOKING_RULE_KEYS = frozenset(BookingRules.model_fields)
+
+
 @dataclass(frozen=True)
 class BookingConfiguration:
     """The validated rules and the exact revisions used to read them."""
 
     rules: BookingRules
     item_ids: dict[str, UUID]
+
+    def assess_request(self, request: BookingRequest, *, country_code: str, postcode: str) -> ServiceOutcome:
+        """Only a supported, otherwise automatic request can be escalated by assessment."""
+        assessment = request.validate_against(self)
+        outcome = self.rules.service_rules.assess_eligibility(
+            service=request.service, frequency=request.frequency, bathroom_count=request.bathroom_count,
+            country_code=country_code, postcode=postcode,
+        )
+        if outcome == "valid" and assessment.requires_review:
+            return "owner_review_required"
+        return outcome
 
 
 class ServiceRules(Contract):

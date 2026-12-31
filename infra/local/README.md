@@ -84,7 +84,7 @@ Get-Content -Raw .\booking-rules.sql | docker compose exec -T supabase-db psql -
 
 The script inserts `service_rules` v1 and `pricing_rules` v1 as inactive drafts. Reruns preserve existing IDs, activation settings and later versions. Conflicting v1 content rolls back both inserts.
 
-The [trial prices](../../docs/spec.md#31-initial-services) and service area still need confirmation. Publish approved data as new versions. Keep only one version active for each key.
+These two drafts support the legacy Workflow. The updated [prepare_quote definition](prepare-quote.json) needs [three published rule revisions](../../docs/spec.md#booking-drafts-and-confirmation) and a TicketType referencing the updated Workflow. Neither the seed nor Worker startup publishes them. The [trial prices](../../docs/spec.md#31-initial-services) and service area still need confirmation.
 
 ## Stop the project
 

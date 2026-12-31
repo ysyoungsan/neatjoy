@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.customer import Customer
+from backend_core.db.models.customer_property import CustomerProperty
 from backend_core.schemas.authentication import VerifiedIdentity
 
 
@@ -19,6 +20,16 @@ class CustomerNameRequired(ValueError):
 class CustomerRepository:
     def __init__(self, session: Session):
         self._session = session
+
+    def lock_customer_property(self, customer_id: UUID, customer_property_id: UUID) -> None:
+        """Keep the authorised property link stable while accepting a booking."""
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        link = self._session.scalar(select(CustomerProperty.id).where(
+            CustomerProperty.id == customer_property_id, CustomerProperty.customer_id == customer_id,
+        ).with_for_update())
+        if link is None:
+            raise PermissionError("Customer property access required")
 
     def get_by_auth_user_id(self, auth_user_id: UUID) -> Customer | None:
         return self._session.scalar(

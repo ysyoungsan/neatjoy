@@ -8,7 +8,9 @@
       "inputs": [
         {"source": "ticket", "key": "booking_request"},
         {"source": "database", "key": "property"},
-        {"source": "context", "key": "service_rules"}
+        {"source": "context", "key": "service_rules"},
+        {"source": "context", "key": "assessment_rules"},
+        {"source": "context", "key": "pricing_rules"}
       ],
       "transitions": {
         "valid": "generate_quote",
@@ -35,6 +37,8 @@
       "handler": "generate_quote",
       "inputs": [
         {"source": "ticket", "key": "booking_request"},
+        {"source": "context", "key": "service_rules"},
+        {"source": "context", "key": "assessment_rules"},
         {"source": "context", "key": "pricing_rules"}
       ],
       "outputs": [{"key": "quote", "type": "reference", "entity": "Quote"}],

@@ -8,12 +8,10 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import ContextItem
-from backend_core.schemas.booking_rules import BookingConfiguration, BookingRules
+from backend_core.schemas.booking_rules import BOOKING_RULE_KEYS, BookingConfiguration, BookingRules
 
 
 class ContextItemRepository:
-    _BOOKING_KEYS = frozenset(BookingRules.model_fields)
-
     def __init__(self, session: Session):
         self._session = session
 
@@ -69,9 +67,9 @@ class ContextItemRepository:
             raise LookupError("Missing or mismatched ContextItem reference")
         return selected
 
-    @classmethod
-    def _configuration(cls, items: dict[str, ContextItem]) -> BookingConfiguration:
-        if items.keys() != cls._BOOKING_KEYS:
+    @staticmethod
+    def _configuration(items: dict[str, ContextItem]) -> BookingConfiguration:
+        if items.keys() != BOOKING_RULE_KEYS:
             raise LookupError("Expected exactly the three booking rule revisions")
         if any(item.kind != "rule" for item in items.values()):
             raise ValueError("Booking configuration requires rule ContextItems")
@@ -82,19 +80,19 @@ class ContextItemRepository:
 
     def get_booking_rules(self, item_ids: Mapping[str, UUID] | None = None) -> BookingConfiguration:
         """Load either the active combination or a complete set of trusted references."""
-        items = self.get_active(self._BOOKING_KEYS) if item_ids is None else self.get_by_ids(item_ids)
+        items = self.get_active(BOOKING_RULE_KEYS) if item_ids is None else self.get_by_ids(item_ids)
         return self._configuration(items)
 
     def publish_booking_rules(self, changes: Mapping[str, UUID]) -> BookingConfiguration:
         """Validate the proposed combination before switching any active revisions."""
         self._require_transaction()
-        if not changes or not self._BOOKING_KEYS.issuperset(changes):
+        if not changes or not BOOKING_RULE_KEYS.issuperset(changes):
             raise ValueError("Select one or more booking rule revisions")
 
         # The first publication has no active rows to lock. Serialize publishers
         # before reading the remaining active revisions, including on first use.
         self._session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('neatjoy.booking_rules', 0))"))
-        active = self.get_active(self._BOOKING_KEYS, for_update=True)
+        active = self.get_active(BOOKING_RULE_KEYS, for_update=True)
         proposed = self.get_by_ids(changes)
         for key, item in proposed.items():
             if key in active and item.version < active[key].version:

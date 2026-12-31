@@ -2,14 +2,14 @@
 
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import (
     Approval, ContextItem, CustomerProperty, Job, JobAttempt, JobContextItem, JobOutput, Quote, StepRun, Ticket,
 )
 from backend_core.schemas.booking import OWNER_APPROVAL_OUTPUT, QUOTE_APPROVAL_HANDLER
-from backend_core.schemas.booking_rules import PRICING_RULES_KEY
+from backend_core.schemas.booking_rules import BookingConfiguration, PRICING_RULES_KEY, PricingRules
 from backend_core.schemas.state import JobProgress, StateData
 
 from .approval import ApprovalRepository
@@ -92,7 +92,7 @@ class QuoteRepository:
 
     def lock_validated_booking(
         self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,
-        request_json: dict, pricing_json: dict,
+        request_json: dict, pricing_rules: BookingConfiguration | PricingRules,
     ) -> bool:
         locked = self.lock_booking_step(
             ticket_id=ticket_id, step_run_id=step_run_id, operation_key=operation_key,
@@ -105,11 +105,23 @@ class QuoteRepository:
         if outcome != "valid" and not (outcome == "owner_review_required" and self._owner_approved(state, job)):
             return False
 
-        # Only this Job's pinned price list can authorise the amount, even after deactivation.
+        # Verify every input that could change the amount, including the service's plan selection.
+        if isinstance(pricing_rules, BookingConfiguration):
+            contents = pricing_rules.rules.model_dump(mode="json")
+            matches = [
+                and_(ContextItem.id == pricing_rules.item_ids[key], ContextItem.key == key,
+                     ContextItem.kind == "rule", ContextItem.content_json == value)
+                for key, value in contents.items()
+            ]
+            return self._session.scalar(
+                select(func.count()).select_from(ContextItem).join(JobContextItem)
+                .where(JobContextItem.job_context_id == job.job_context_id, or_(*matches))
+            ) == len(matches)
+
         return self._session.scalar(
             select(ContextItem.id).join(JobContextItem).where(
                 JobContextItem.job_context_id == job.job_context_id, ContextItem.key == PRICING_RULES_KEY,
-                ContextItem.content_json == pricing_json,
+                ContextItem.content_json == pricing_rules.model_dump(mode="json", exclude_unset=True),
             )
         ) is not None
 

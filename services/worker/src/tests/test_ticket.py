@@ -37,8 +37,10 @@ disposable = pytest.mark.skipif(
 )
 
 
-def _configure(session, count=2):
+def _configure(session, count=2, *, workflow=None):
     case = _new_claim_case()
+    if workflow is not None:
+        case = replace(case, workflow=workflow)
     key = case.initial_state.ticket.type
     session.add(Workflow(
         id=case.workflow_id, key=key, name="Prepare quote", version=1, is_active=False,

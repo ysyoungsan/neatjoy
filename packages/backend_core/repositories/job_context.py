@@ -1,4 +1,4 @@
-"""Choose Workflow context on first claim and verify the saved selection on resume."""
+"""Pin confirmed or active Workflow inputs on first claim and verify them on resume."""
 
 from collections import defaultdict
 from collections.abc import Iterable
@@ -7,7 +7,9 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend_core.db.models import ContextItem, JobContext, JobContextItem
+from backend_core.db.models import ContextItem, Job, JobContext, JobContextItem, Ticket
+from backend_core.schemas.booking import BookingRuleReferences
+from backend_core.schemas.booking_rules import BOOKING_RULE_KEYS
 from backend_core.schemas.state import JobProgress
 from backend_core.schemas.workflow import WorkflowDefinition
 
@@ -28,6 +30,32 @@ class JobContextRepository:
                     keys[item.key] = item.required or keys.get(item.key, False)
         return keys
 
+    def _confirmed_rules(self, job_ids: set[UUID]) -> dict[UUID, dict[str, UUID]]:
+        """Check a page of confirmed references by key, even after those rules retire."""
+        if not job_ids:
+            return {}
+        requests = self._session.execute(
+            select(Job.id, Ticket.request_json["configuration"].label("configuration"))
+            .join_from(Job, Ticket).where(Job.id.in_(job_ids))
+        )
+        references = {}
+        for row in requests:
+            try:
+                references[row.id] = BookingRuleReferences.model_validate(row.configuration).model_dump()
+            except ValueError:
+                continue  # A corrupt request must not fall back to current rules or block its neighbours.
+
+        ids = {item_id for selection in references.values() for item_id in selection.values()}
+        if not ids:
+            return {}
+        available = {row.id: row.key for row in self._session.execute(
+            select(ContextItem.id, ContextItem.key).where(ContextItem.id.in_(ids), ContextItem.kind == "rule")
+        )}
+        return {
+            job_id: selection for job_id, selection in references.items()
+            if all(available.get(item_id) == key for key, item_id in selection.items())
+        }
+
     def select_contexts(
         self, jobs: Iterable[tuple[JobProgress, WorkflowDefinition]], *, for_claim: bool = False,
     ) -> dict[UUID, list[UUID] | None]:
@@ -39,6 +67,7 @@ class JobContextRepository:
         eligible: dict[UUID, list[UUID] | None] = {}
         pending = {}
         active_keys = set()
+        booking_jobs = set()
         for job, workflow in jobs:
             keys = self._requirements(workflow)
             if not keys:
@@ -46,11 +75,17 @@ class JobContextRepository:
                     eligible[job.id] = None
                 continue
             pending[job.id] = (job, keys)
+            if BOOKING_RULE_KEYS.issubset(keys) and any(
+                item.source == "ticket" and item.key == "booking_request"
+                for step in workflow.steps for item in step.inputs
+            ):
+                booking_jobs.add(job.id)
             if job.status == "idle":
-                active_keys.update(keys)
+                active_keys.update(keys.keys() - BOOKING_RULE_KEYS if job.id in booking_jobs else keys)
         if not pending:
             return eligible
 
+        confirmed = self._confirmed_rules(booking_jobs)
         active = defaultdict(list)
         if active_keys:
             query = select(ContextItem.key, ContextItem.id).where(
@@ -75,15 +110,20 @@ class JobContextRepository:
                 pinned[row.job_id][row.key].append(row.item_id)
 
         for job_id, (job, keys) in pending.items():
+            if job_id in booking_jobs and job_id not in confirmed:
+                continue
+            selection = confirmed.get(job_id, {})
             if job.status == "idle":
                 if job.job_context_id is not None or job_id in saved:
                     continue
                 items = active
+                if selection:
+                    items = active | {key: [item_id] for key, item_id in selection.items()}
             else:
                 if job.job_context_id is None or saved.get(job_id) != job.job_context_id:
                     continue
                 items = pinned[job_id]
-                if items.keys() - keys.keys():
+                if items.keys() - keys.keys() or any(items[key] != [item_id] for key, item_id in selection.items()):
                     continue
             if any(len(items[key]) > 1 or (required and not items[key]) for key, required in keys.items()):
                 continue

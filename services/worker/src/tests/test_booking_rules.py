@@ -79,8 +79,15 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
         ServiceRules.model_validate(data | {"review_only_services": [REGULAR]})
 
 
+def _prepare_quote():
+    return WorkflowDefinition.model_validate_json(SEED.with_name("prepare-quote.json").read_text(encoding="utf-8"))
+
+
 def _booking_case(session, request, postcode="2000", *, approval=False):
-    workflow = WorkflowDefinition.model_validate_json(SEED.with_name("prepare-quote.json").read_text(encoding="utf-8"))
+    # Reproduce the original stored Workflow for legacy requests and price lists.
+    workflow = _prepare_quote()
+    for step, key in ((workflow.steps[0], "service_rules"), (workflow.steps[2], "pricing_rules")):
+        step.inputs = [item for item in step.inputs if item.source != "context" or item.key == key]
     if not approval:
         # Quote generation tests end at the draft.
         workflow.steps.pop()
