@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,7 @@ from backend_core.db.models.customer_property import CustomerProperty
 from backend_core.db.models.property import Property
 from backend_core.schemas.authentication import VerifiedIdentity
 from backend_core.schemas.conversation import PropertyOption
+from backend_core.schemas.property import PropertyRegistration
 
 
 class CustomerEmailConflict(ValueError):
@@ -17,6 +18,10 @@ class CustomerEmailConflict(ValueError):
 
 class CustomerNameRequired(ValueError):
     """The verified identity has no profile and needs a name to create one."""
+
+
+class PropertyRegistrationConflict(ValueError):
+    """An existing address cannot be reused without changing or guessing a link."""
 
 
 class CustomerRepository:
@@ -37,6 +42,58 @@ class CustomerRepository:
             .limit(limit).offset(offset)
         )
         return [PropertyOption.model_validate(row) for row in rows]
+
+    @staticmethod
+    def _address_matches(column, value: str):
+        # Existing addresses may predate whitespace normalisation on input.
+        normalised = func.btrim(func.regexp_replace(column, r"\s+", " ", "g"))
+        return func.lower(normalised) == func.lower(value)
+
+    def _matching_property(self, customer_id: UUID, details: PropertyRegistration) -> UUID | None:
+        """Match only the customer's own addresses and keep the link stable through selection."""
+        matches = self._session.execute(
+            select(CustomerProperty.id, CustomerProperty.role)
+            .join_from(CustomerProperty, Property, CustomerProperty.property_id == Property.id)
+            .where(
+                CustomerProperty.customer_id == customer_id,
+                Property.country_code == details.country_code,
+                Property.postcode == details.postcode,
+                self._address_matches(Property.street_address, details.street_address),
+                self._address_matches(Property.suburb, details.suburb),
+                self._address_matches(Property.region, details.region),
+            )
+            .limit(2).with_for_update(of=CustomerProperty)
+        ).all()
+        if not matches:
+            return None
+        if len(matches) > 1 or matches[0].role.casefold() != details.role.casefold():
+            raise PropertyRegistrationConflict("Review the saved property before continuing")
+        return matches[0].id
+
+    def register_property(self, customer_id: UUID, details: PropertyRegistration) -> UUID:
+        """Create or reuse a customer property link in the caller's transaction."""
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        details = PropertyRegistration.model_validate(details)
+        # Two conversations can register the same address before a property row exists.
+        customer = self._session.scalar(select(Customer.id).where(Customer.id == customer_id).with_for_update())
+        if customer is None:
+            raise PermissionError("Customer sign-in required")
+        existing = self._matching_property(customer_id, details)
+        if existing is not None:
+            return existing
+
+        property_id = self._session.scalar(
+            insert(Property).values(
+                street_address=details.street_address, suburb=details.suburb, region=details.region,
+                postcode=details.postcode, country_code=details.country_code,
+            ).returning(Property.id)
+        )
+        return self._session.scalar(
+            insert(CustomerProperty).values(
+                customer_id=customer_id, property_id=property_id, role=details.role,
+            ).returning(CustomerProperty.id)
+        )
 
     def property_location(self, customer_id: UUID, customer_property_id: UUID) -> tuple[str, str]:
         row = self._session.execute(

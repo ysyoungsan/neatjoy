@@ -7,11 +7,13 @@ import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
+from backend_core.repositories.customer import PropertyRegistrationConflict
 from backend_core.repositories.message import MessageConflict
 from backend_core.schemas.conversation import (
     ConversationHistory, ConversationSummary, ConversationTurn, JoyReply, MessageResult, PendingTurn,
-    PropertyOption, PropertyOptions, PropertySelection,
+    PropertyOption, PropertyOptions, PropertyRegistrationResult, PropertySelection,
 )
+from backend_core.schemas.property import PropertyRegistration
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.conversation_service import ConversationService
 from backend_core.services.guest_session_service import GuestSessionAccess, GuestSessionService
@@ -30,6 +32,7 @@ CLOSE = f"{CHATS}/{CHAT_ID}/close"
 BODY = {"text": "Can I get a quote?", "client_message_key": "first"}
 AUTH = {"Authorization": "Bearer customer-token"}
 COOKIE = "__Host-neatjoy_guest"
+ADDRESS = {"street_address": "1 Test St", "suburb": "Test", "region": "NSW", "postcode": "2000", "role": "tenant"}
 
 
 @pytest.fixture
@@ -100,8 +103,66 @@ def test_customer_can_list_and_select_properties_without_joy(client):
     services["guest_session_service"].require_guest_access.assert_not_called()
 
 
-@pytest.mark.parametrize("path,method", [(PROPERTIES, "GET"), (SELECT_PROPERTY, "POST")])
-def test_guest_cookies_cannot_list_or_choose_properties(client, path, method):
+@pytest.mark.parametrize("already_selected", [True, False])
+def test_register_property_uses_the_verified_customer_and_returns_both_links(client, already_selected):
+    services = client.application.extensions
+    chats = services["conversation_service"]
+    customer_id = services["authentication_service"].require_customer.return_value
+    link = uuid4()
+    saved = PropertyRegistrationResult(
+        customer_property_id=link, selected_customer_property_id=uuid4() if already_selected else link,
+        booking_revision=2 if already_selected else 3,
+    )
+    chats.register_property.return_value = saved
+    body = {"property": ADDRESS | {"street_address": "  1   Test St "}, "booking_revision": 2}
+    response = client.post(PROPERTIES, headers=AUTH, json=body)
+    assert response.status_code == 200 and response.json == saved.model_dump(mode="json")
+    assert response.headers["Cache-Control"] == "no-store"
+    chats.register_property.assert_called_once_with(
+        CHAT_ID, customer_id=customer_id, details=PropertyRegistration(**ADDRESS), booking_revision=2,
+    )
+    services["guest_session_service"].require_guest_access.assert_not_called()
+    assert not services["joy_service"].mock_calls
+
+
+@pytest.mark.parametrize("changes", [
+    {"street_address": ""}, {"street_address": "x" * 251}, {"street_address": "bad\x00address"},
+    {"suburb": "  "}, {"region": None}, {"postcode": "123"}, {"postcode": 2000}, {"postcode": "20 0"},
+    {"country_code": "US"}, {"role": ""}, {"role": "bad role"}, {"customer_id": str(uuid4())},
+    {"property_id": str(uuid4())}, {"customer_property_id": str(uuid4())}, {"access_notes": "private"},
+    {"timezone": "UTC"}, {"booking_revision": 3},
+])
+def test_registration_rejects_invalid_or_protected_property_fields(client, changes):
+    body = {"property": ADDRESS | changes, "booking_revision": 0}
+    response = client.post(PROPERTIES, headers=AUTH, json=body)
+    assert response.status_code == 400 and response.json["code"] == "bad_request"
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"property": ADDRESS}, {"booking_revision": 1}, {"property": ADDRESS, "booking_revision": False},
+    {"property": ADDRESS, "booking_revision": -1}, {"property": ADDRESS, "booking_revision": "1"},
+    {"property": ADDRESS, "booking_revision": 0, "customer_id": str(uuid4())},
+    {"property": ADDRESS, "booking_revision": 0, "select": True},
+])
+def test_registration_requires_just_a_property_and_revision(client, body):
+    assert client.post(PROPERTIES, headers=AUTH, json=body).status_code == 400
+    assert not client.application.extensions["conversation_service"].mock_calls
+
+
+@pytest.mark.parametrize("failure,status", [
+    (PermissionError, 404), (ConversationClosed, 409), (BookingRevisionConflict, 409),
+    (PropertyRegistrationConflict, 409), (SQLAlchemyError, 503),
+])
+def test_registration_failures_are_safe(client, caplog, failure, status):
+    chats = client.application.extensions["conversation_service"]
+    chats.register_property.side_effect = failure("private address")
+    response = client.post(PROPERTIES, headers=AUTH, json={"property": ADDRESS, "booking_revision": 0})
+    assert response.status_code == status and "private address" not in response.text + caplog.text
+
+
+@pytest.mark.parametrize("path,method", [(PROPERTIES, "GET"), (PROPERTIES, "POST"), (SELECT_PROPERTY, "POST")])
+def test_guest_cookies_cannot_access_property_endpoints(client, path, method):
     assert client.open(path, method=method).status_code == 401
     assert client.open(path, method=method, headers=AUTH | {"Sec-Fetch-Site": "cross-site"}).status_code == 403
     assert not client.application.extensions["conversation_service"].mock_calls
@@ -122,6 +183,8 @@ def test_property_selection_requires_a_revision_and_link_only(client, changes):
 def test_property_requests_reject_invalid_bodies_and_queries(client):
     assert client.get(PROPERTIES + "?customer_id=1", headers=AUTH).status_code == 400
     assert client.get(PROPERTIES + "?limit=0", headers=AUTH).status_code == 400
+    assert client.post(PROPERTIES, headers=AUTH, data="bad").status_code == 415
+    assert client.post(PROPERTIES + "?select=true", headers=AUTH, json={}).status_code == 400
     assert client.post(SELECT_PROPERTY, headers=AUTH, data="bad").status_code == 415
     assert client.post(SELECT_PROPERTY, headers=AUTH, json={}).status_code == 400
     assert client.post(SELECT_PROPERTY + "?booking_revision=1", headers=AUTH, json={}).status_code == 400

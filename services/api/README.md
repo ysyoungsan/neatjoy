@@ -195,6 +195,7 @@ On failure, Flask leaves the guest cookie intact.
 | `POST /conversations/{id}/messages` | 200 | Return both the saved customer message and Joy’s reply. |
 | `GET /conversations/{id}/messages?after_sequence=0&limit=50` | 200 | Return `conversation` and `messages` in ascending sequence order. Only customer and assistant messages are visible. |
 | `GET /conversations/{id}/properties?limit=50&offset=0` | 200 | List the signed-in customer's saved properties and the current selection. |
+| `POST /conversations/{id}/properties` | 200 | Register a property and select it only if no property is selected. |
 | `POST /conversations/{id}/properties/select` | 200 | Select or switch the booking property for an open conversation. |
 | `POST /conversations/{id}/close` | 200 | Return the closed summary. Repeating closure is safe. History remains readable. |
 
@@ -224,7 +225,7 @@ The server manages the draft and revision. If the booking changes while Joy prep
 
 ### Booking property selection
 
-Both property endpoints require a customer bearer token. A guest cookie alone returns `401`. The list response includes `booking_revision`, `selected_customer_property_id` (initially null) and a `properties` array. Each entry contains the customer's `customer_property_id`, `street_address`, `suburb`, `region`, `postcode` and `country_code`. An empty list means the customer has no saved properties on that page.
+All property endpoints require a customer bearer token. A guest cookie alone returns `401`. The list response includes `booking_revision`, `selected_customer_property_id` (initially null) and a `properties` array. Each entry contains the customer's `customer_property_id`, `street_address`, `suburb`, `region`, `postcode` and `country_code`. An empty list means the customer has no saved properties on that page.
 
 To select an address, send its link ID and the revision from the list as JSON to `POST /conversations/{id}/properties/select`.
 
@@ -235,6 +236,29 @@ To select an address, send its link ID and the revision from the list as JSON to
 The response contains `selected_customer_property_id` and `booking_revision`. First selection preserves the full draft. Switching properties keeps the service, frequency, preferred date and time, and clears bathroom count, assessment answers and access notes. Each change increments the revision once. Reselecting the current property with the current revision leaves the draft and revision unchanged.
 
 An inaccessible conversation or property link returns `404`. A closed conversation or stale revision returns `409`. Refresh the property list after a conflict or lost response and check the current selection before resubmitting.
+
+### Property registration
+
+Send the current revision and [property details](../../packages/backend_core/schemas/property.py) as JSON to `POST /conversations/{id}/properties` for the customer's open conversation.
+
+```json
+{
+  "booking_revision": 0,
+  "property": {
+    "street_address": "Unit 2, 1 Example Street",
+    "suburb": "Box Hill",
+    "region": "NSW",
+    "postcode": "2765",
+    "role": "tenant"
+  }
+}
+```
+
+All fields shown are required. The postcode is a four-digit string. The optional `country_code` defaults to `AU`, the current service country. The database supplies the time zone. The `role` key describes the customer's relationship to the address, such as `tenant`, `owner` or `property_manager`. It grants no account permissions. Supply access notes separately in the booking draft.
+
+The response includes the registered `customer_property_id`, the current `selected_customer_property_id` and `booking_revision`. An empty selection takes the registered link and the revision increases once. Otherwise the selection and revision stay unchanged. Registration always preserves the draft.
+
+Repeated submissions with the current revision reuse a matching address and role for the same customer. Matching ignores case and extra whitespace. A different role at the same address or multiple existing matches return `409`. After a lost response or stale revision, refresh the property list before retrying. Registering an address alone does not establish service eligibility.
 
 ## Booking decisions
 

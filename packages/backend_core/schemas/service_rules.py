@@ -1,9 +1,10 @@
 """Service catalogue and eligibility for the service_rules ContextItem."""
 
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
+from .property import Postcode, ServiceCountry
 from .rules import DisplayText, MISSING, PositiveCount
 from .workflow import Contract, Key
 
@@ -12,8 +13,8 @@ ServiceOutcome = Literal["valid", "unsupported_service", "owner_review_required"
 
 
 class ServiceArea(Contract):
-    country_code: Literal["AU"]
-    postcodes: list[Annotated[str, Field(pattern=r"^[0-9]{4}$")]]
+    country_code: ServiceCountry
+    postcodes: list[Postcode]
 
     def excludes(self, country_code: str, postcode: str) -> bool:
         """An empty postcode list means coverage still needs review."""

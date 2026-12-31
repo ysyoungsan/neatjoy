@@ -37,6 +37,10 @@ class PropertySelection(Contract):
     booking_revision: BookingRevision
 
 
+class PropertyRegistrationResult(PropertySelection):
+    customer_property_id: UUID
+
+
 class PropertyOptions(PropertySelection):
     properties: list[PropertyOption]
 

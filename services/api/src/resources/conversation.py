@@ -1,9 +1,13 @@
 from http import HTTPStatus
+from typing import TypeVar
 from uuid import UUID
 
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed
+from backend_core.repositories.customer import PropertyRegistrationConflict
 from backend_core.repositories.message import MessageConflict
-from backend_core.schemas.conversation import ConversationTurn, PropertyOptions, PropertySelection
+from backend_core.schemas.conversation import (
+    ConversationTurn, PropertyOptions, PropertyRegistrationResult, PropertySelection,
+)
 from backend_core.services.conversation_service import ConversationService
 from flask import Blueprint, Response, abort, current_app, g, request
 from pydantic import BaseModel, ValidationError
@@ -11,10 +15,12 @@ from pydantic import BaseModel, ValidationError
 from src.access import Access
 from src.responses import ApiResponse
 from src.schemas import (
-    ConversationList, ConversationQuery, HistoryQuery, MessageSubmission, PageQuery, PropertySelectionRequest,
+    ConversationList, ConversationQuery, HistoryQuery, MessageSubmission, PageQuery,
+    PropertyRegistrationRequest, PropertySelectionRequest,
 )
 
 blp = Blueprint("conversations", __name__, url_prefix="/conversations")
+RequestBody = TypeVar("RequestBody", bound=BaseModel)
 
 
 class ConversationResource:
@@ -41,11 +47,11 @@ class ConversationResource:
             abort(HTTPStatus.BAD_REQUEST)
 
     @staticmethod
-    def _body(schema: type[BaseModel]) -> dict:
+    def _body(schema: type[RequestBody]) -> RequestBody:
         if not request.is_json:
             abort(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
         try:
-            return schema.model_validate_json(request.get_data()).model_dump()
+            return schema.model_validate_json(request.get_data())
         except ValidationError:
             abort(HTTPStatus.BAD_REQUEST)
 
@@ -84,11 +90,22 @@ class ConversationResource:
         return ApiResponse.json(PropertyOptions.model_validate(options))
 
     @staticmethod
+    @blp.post("/<uuid:conversation_id>/properties")
+    @Access.customer_required
+    def register_property(conversation_id: UUID, *, customer_id: UUID) -> Response:
+        registration = ConversationResource._body(PropertyRegistrationRequest)
+        result = g.conversations.register_property(
+            conversation_id, customer_id=customer_id, details=registration.property,
+            booking_revision=registration.booking_revision,
+        )
+        return ApiResponse.json(PropertyRegistrationResult.model_validate(result))
+
+    @staticmethod
     @blp.post("/<uuid:conversation_id>/properties/select")
     @Access.customer_required
     def select_property(conversation_id: UUID, *, customer_id: UUID) -> Response:
         selection = ConversationResource._body(PropertySelectionRequest)
-        result = g.conversations.select_property(conversation_id, customer_id=customer_id, **selection)
+        result = g.conversations.select_property(conversation_id, customer_id=customer_id, **selection.model_dump())
         return ApiResponse.json(PropertySelection.model_validate(result))
 
     @staticmethod
@@ -105,7 +122,7 @@ class ConversationResource:
         from src.services.joy_service import JoyUnavailable
 
         try:
-            turn = joy.submit_message(conversation_id, **owner, **submission)
+            turn = joy.submit_message(conversation_id, **owner, **submission.model_dump())
         except JoyUnavailable:
             abort(HTTPStatus.SERVICE_UNAVAILABLE)
         return ApiResponse.json(ConversationTurn.model_validate(turn))
@@ -135,5 +152,6 @@ class ConversationResource:
     @blp.errorhandler(BookingRevisionConflict)
     @blp.errorhandler(ConversationClosed)
     @blp.errorhandler(MessageConflict)
+    @blp.errorhandler(PropertyRegistrationConflict)
     def conversation_conflict(error: Exception) -> Response:
         return ApiResponse.error(HTTPStatus.CONFLICT)

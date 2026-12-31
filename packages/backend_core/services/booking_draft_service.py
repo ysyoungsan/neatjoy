@@ -12,7 +12,8 @@ from backend_core.schemas.assessment import BookingAssessment
 from backend_core.schemas.booking import BookingDraft
 from backend_core.schemas.booking_draft import BookingDraftChange, BookingDraftUpdate, BookingProgress
 from backend_core.schemas.booking_rules import BookingRules
-from backend_core.schemas.conversation import PropertySelection
+from backend_core.schemas.conversation import PropertyRegistrationResult, PropertySelection
+from backend_core.schemas.property import PropertyRegistration
 from backend_core.schemas.rules import MISSING
 
 
@@ -155,25 +156,47 @@ class BookingDraftService:
     def get_progress(self, conversation_id: UUID) -> BookingProgress:
         return self._evaluate(self._conversations.get_booking(conversation_id))
 
+    def _customer_booking(self, conversation_id: UUID, expected_revision: int) -> Conversation:
+        if expected_revision is None:
+            raise ValueError("Booking revision is required")
+        conversation = self._conversations.get_booking(conversation_id, expected_revision=expected_revision)
+        if conversation.customer_id is None:
+            raise PermissionError("Customer sign-in required")
+        return conversation
+
+    def _apply_selection(self, conversation: Conversation, customer_property_id: UUID) -> None:
+        """Only a switch between two addresses invalidates previously supplied details."""
+        draft = conversation.booking_draft
+        if conversation.selected_customer_property_id is not None and draft:
+            draft = BookingDraft.model_validate(draft).model_dump(
+                mode="json", include={"service", "frequency", "preferred_date", "preferred_time"},
+            ) or None
+        self._conversations.replace_booking(conversation, draft=draft, customer_property_id=customer_property_id)
+        self._session.flush()
+
+    def register_property(
+        self, conversation_id: UUID, *, details: PropertyRegistration, expected_revision: int,
+    ) -> PropertyRegistrationResult:
+        """Save the address and fill an empty selection in the same transaction."""
+        conversation = self._customer_booking(conversation_id, expected_revision)
+        link_id = CustomerRepository(self._session).register_property(conversation.customer_id, details)
+        if conversation.selected_customer_property_id is None:
+            self._apply_selection(conversation, link_id)
+        return PropertyRegistrationResult(
+            customer_property_id=link_id, selected_customer_property_id=conversation.selected_customer_property_id,
+            booking_revision=conversation.booking_revision,
+        )
+
     def select_property(
         self, conversation_id: UUID, *, customer_property_id: UUID, expected_revision: int,
     ) -> PropertySelection:
         """Select a saved property without carrying answers from another address."""
-        if not isinstance(customer_property_id, UUID) or expected_revision is None:
-            raise ValueError("A customer property ID and booking revision are required")
-        conversation = self._conversations.get_booking(conversation_id, expected_revision=expected_revision)
-        if conversation.customer_id is None:
-            raise PermissionError("Customer sign-in required")
-        previous = conversation.selected_customer_property_id
-        if previous != customer_property_id:
+        if not isinstance(customer_property_id, UUID):
+            raise ValueError("A customer property ID is required")
+        conversation = self._customer_booking(conversation_id, expected_revision)
+        if conversation.selected_customer_property_id != customer_property_id:
             CustomerRepository(self._session).lock_customer_property(conversation.customer_id, customer_property_id)
-            draft = conversation.booking_draft
-            if previous is not None and draft:
-                draft = BookingDraft.model_validate(draft).model_dump(
-                    mode="json", include={"service", "frequency", "preferred_date", "preferred_time"},
-                ) or None
-            self._conversations.replace_booking(conversation, draft=draft, customer_property_id=customer_property_id)
-            self._session.flush()
+            self._apply_selection(conversation, customer_property_id)
         return PropertySelection(
             selected_customer_property_id=conversation.selected_customer_property_id,
             booking_revision=conversation.booking_revision,

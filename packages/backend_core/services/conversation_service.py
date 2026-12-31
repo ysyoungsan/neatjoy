@@ -17,8 +17,10 @@ from backend_core.schemas.conversation import (
     MessageResult,
     PendingTurn,
     PropertyOptions,
+    PropertyRegistrationResult,
     PropertySelection,
 )
+from backend_core.schemas.property import PropertyRegistration
 from backend_core.services.booking_draft_service import BookingDraftService
 
 
@@ -53,6 +55,14 @@ class ConversationService:
                 selected_customer_property_id=chat.selected_customer_property_id,
                 booking_revision=chat.booking_revision,
                 properties=CustomerRepository(session).list_properties(customer_id, limit=limit, offset=offset),
+            )
+
+    def register_property(
+        self, conversation_id: UUID, *, customer_id: UUID, details: PropertyRegistration, booking_revision: int,
+    ) -> PropertyRegistrationResult:
+        with self._session_factory() as session, session.begin():
+            return BookingDraftService(session, customer_id=customer_id).register_property(
+                conversation_id, details=details, expected_revision=booking_revision,
             )
 
     def select_property(
