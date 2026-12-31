@@ -87,8 +87,41 @@ class ScopeAssessment(Contract):
     """Only applicable answers and outstanding decisions for one booking or one bathroom."""
 
     answers: dict[Key, RuleValue]
+    applicable: list[Key]
     missing_required: list[Key]
     review_factors: list[Key]
+
+    @classmethod
+    def evaluate(
+        cls, factors: dict[str, AssessmentFactor], answers: Mapping[str, RuleValue],
+        *, booking: "ScopeAssessment | None" = None,
+    ) -> Self:
+        """A bathroom inherits the checked booking answers, never another bathroom's answers."""
+        scope = "booking" if booking is None else "bathroom"
+        for key in answers:
+            if key not in factors or factors[key].scope != scope:
+                raise ValueError(f"Unexpected {scope} answer for {key}")
+
+        result = cls(answers={}, applicable=[], missing_required=[], review_factors=[])
+        active = {} if booking is None else booking.answers.copy()
+        for key, factor in factors.items():
+            if factor.scope != scope:
+                continue
+            answer = answers.get(key, MISSING)
+            review = answer is not MISSING and factor.requires_review(answer)
+            # Only active answers may enable a later question.
+            if factor.when is not MISSING and factor.when.evaluate(active) is not True:
+                continue
+            result.applicable.append(key)
+            if answer is MISSING:
+                if factor.required:
+                    result.missing_required.append(key)
+                continue
+            active[key] = answer
+            result.answers[key] = answer
+            if review:
+                result.review_factors.append(key)
+        return result
 
 
 class AssessmentRules(Contract):
@@ -140,28 +173,7 @@ class AssessmentRules(Contract):
     ) -> ScopeAssessment:
         """Omit bathroom for booking questions. Each bathroom sees only its own answers and the booking."""
         factors = self.factors_for(profile_key)
-        scope = "booking" if bathroom is None else "bathroom"
-        supplied = {"booking": booking, "bathroom": bathroom or {}}
-        for source, answers in supplied.items():
-            for key in answers:
-                if key not in factors or factors[key].scope != source:
-                    raise ValueError(f"Unexpected {source} answer for {key}")
-
-        result = ScopeAssessment(answers={}, missing_required=[], review_factors=[])
-        active: dict[str, RuleValue] = {}
-        for key, factor in factors.items():
-            answer = supplied[factor.scope].get(key, MISSING)
-            review = answer is not MISSING and factor.requires_review(answer)
-            # Rebuild the active answers so a correction also disables obsolete follow-ups.
-            if factor.when is not MISSING and factor.when.evaluate(active) is not True:
-                continue
-            if answer is MISSING:
-                if factor.scope == scope and factor.required:
-                    result.missing_required.append(key)
-                continue
-            active[key] = answer
-            if factor.scope == scope:
-                result.answers[key] = answer
-                if review:
-                    result.review_factors.append(key)
-        return result
+        checked = ScopeAssessment.evaluate(factors, booking)
+        if bathroom is None:
+            return checked
+        return ScopeAssessment.evaluate(factors, bathroom, booking=checked)

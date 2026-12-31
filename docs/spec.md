@@ -119,6 +119,14 @@ After customer confirmation, the backend can build a v2 payload with `BookingReq
 
 For stored v2 data, parse the request, load the exact referenced revisions and call `request.validate_against(configuration)` before use. The [contract tests](../services/worker/src/tests/test_booking_draft.py) cover partial drafts, corrections and confirmation. The current Worker still processes v1 requests until the new booking integration is enabled.
 
+#### Assessment results
+
+[AssessmentService](../packages/backend_core/services/assessment_service.py) evaluates booking answers once and each bathroom independently. `draft.assess(rules)` returns no result until a service is selected. A confirmed request's `validate_against(configuration)` returns the assessment after verifying its pinned references and completeness.
+
+The [assessment result](../packages/backend_core/schemas/assessment.py) separates applicable questions, unanswered questions and missing required answers. When rooms are still missing, the next room's initial questions are available without adding a room to the request. Optional answers do not block completion. Corrections remove obsolete follow-ups and their review reasons. Each flagged answer records its factor and value, plus a zero-based bathroom index for room-specific answers.
+
+A complete assessment can still need owner review. Keep the reasons together for one booking decision. Only the question details are intended for Joy. Service eligibility, approval and pricing remain separate. The [assessment service tests](../services/worker/src/tests/test_assessment_service.py) cover these cases.
+
 ### 3.2 Ticket types
 
 Agreed business request categories: cleaning request, rescheduling request, cancellation request, complaint and refund request. The worked example uses `Booking` as the cleaning/appointment request type. The final enum names are open. A recurring setup or change can use the appropriate request category with scope/target information; do not add a Ticket type merely because recurrence exists without discussing it.

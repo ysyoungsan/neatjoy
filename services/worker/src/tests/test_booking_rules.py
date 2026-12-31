@@ -300,7 +300,10 @@ def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_confi
         assert saved == request
         confirmed = repository.get_booking_rules(saved.configuration.model_dump())
         assert confirmed == selected
-        saved.validate_against(confirmed)
+        result = saved.validate_against(confirmed)
+        assert result.complete and result.requires_review
+        reason, = result.review_reasons
+        assert (reason.bathroom_index, reason.factor, reason.value) == (0, "buildup", "unsure")
         with pytest.raises(ValueError, match="revisions"):
             saved.validate_against(current)
         assert repository.get_booking_rules() == current

@@ -3,9 +3,12 @@
 from datetime import date
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import ConfigDict, Field, SerializeAsAny, field_validator, model_validator
+from pydantic import Field, SerializeAsAny, field_validator, model_validator
 
-from .rules import DisplayText, MISSING, PositiveCount, RuleValue
+from backend_core.services.assessment_service import AssessmentService
+
+from .assessment import AssessmentResult, BathroomAssessment, BookingAssessment
+from .rules import MISSING, PositiveCount
 from .state import RecordId
 from .workflow import Contract, Key
 
@@ -57,34 +60,6 @@ class LegacyBookingRequest(BookingPreferences):
         return flags
 
 
-class BathroomAssessment(Contract):
-    model_config = ConfigDict(allow_inf_nan=False)
-
-    label: DisplayText | MISSING = MISSING
-    answers: dict[Key, RuleValue]
-
-
-class BookingAssessment(Contract):
-    model_config = ConfigDict(allow_inf_nan=False)
-
-    booking: dict[Key, RuleValue] = Field(default_factory=dict)
-    bathrooms: list[BathroomAssessment] = Field(default_factory=list)
-
-    def checked(self, rules: "BookingRules", profile: str, *, complete: bool) -> Self:
-        """Keep applicable answers only. A draft may still have unanswered questions."""
-        assess = rules.assessment_rules.assess_scope
-        booking = assess(profile, booking=self.booking)
-        if complete and booking.missing_required:
-            raise ValueError(f"Missing booking answers: {booking.missing_required}")
-        bathrooms = []
-        for index, room in enumerate(self.bathrooms):
-            result = assess(profile, booking=booking.answers, bathroom=room.answers)
-            if complete and result.missing_required:
-                raise ValueError(f"Missing answers for bathroom {index}: {result.missing_required}")
-            bathrooms.append(BathroomAssessment(label=room.label, answers=result.answers))
-        return type(self)(booking=booking.answers, bathrooms=bathrooms)
-
-
 class BookingDraft(BookingPreferences):
     """Partial customer input. Identity, property and configuration IDs come from the backend."""
 
@@ -101,8 +76,8 @@ class BookingDraft(BookingPreferences):
                 raise ValueError("More bathrooms supplied than requested")
         return self
 
-    def validate_against(self, rules: "BookingRules", *, complete: bool = False) -> Self:
-        """Check a draft against the catalogue as information becomes available."""
+    def assess(self, rules: "BookingRules", *, complete: bool = False) -> AssessmentResult | None:
+        """A service selection determines which questions apply."""
         catalogue = rules.service_rules
         if self.service is MISSING:
             if complete:
@@ -111,20 +86,27 @@ class BookingDraft(BookingPreferences):
                 self.frequency in service.frequencies for service in catalogue.services
             ):
                 raise ValueError("Unsupported frequency")
-            return self
+            return None
         service = catalogue.get_service(self.service)
         if service is None:
             raise ValueError("Unsupported service")
         if (complete or self.frequency is not MISSING) and self.frequency not in service.frequencies:
             raise ValueError("Missing or unsupported service frequency")
-        if complete and (self.assessment is MISSING or not self.assessment.bathrooms):
-            raise ValueError("At least one bathroom is required")
-        if self.assessment is MISSING:
+        evaluator = AssessmentService(rules.assessment_rules, service.assessment_profile)
+        result = evaluator.evaluate(
+            BookingAssessment() if self.assessment is MISSING else self.assessment,
+            bathroom_count=None if self.bathroom_count is MISSING else self.bathroom_count,
+        )
+        if complete and not result.complete:
+            raise ValueError("Incomplete booking assessment")
+        return result
+
+    def validate_against(self, rules: "BookingRules", *, complete: bool = False) -> Self:
+        """Check a draft and remove obsolete answers without changing the original."""
+        result = self.assess(rules, complete=complete)
+        if result is None or self.assessment is MISSING:
             return self
-        if complete and self.bathroom_count is not MISSING and self.bathroom_count != len(self.assessment.bathrooms):
-            raise ValueError("Each requested bathroom needs an assessment")
-        checked = self.assessment.checked(rules, service.assessment_profile, complete=complete)
-        return self.model_copy(update={"assessment": checked})
+        return self.model_copy(update={"assessment": result.assessment})
 
 
 class BookingRuleReferences(Contract):
@@ -165,10 +147,11 @@ class BookingRequest(BookingPreferences):
         data = checked.model_dump(mode="json", exclude={"bathroom_count"})
         return cls.model_validate(data | {"schema_version": 2, "configuration": configuration.item_ids})
 
-    def validate_against(self, configuration: "BookingConfiguration") -> None:
+    def validate_against(self, configuration: "BookingConfiguration") -> AssessmentResult:
         if self.configuration.model_dump() != configuration.item_ids:
             raise ValueError("Booking configuration does not match the confirmed revisions")
         draft = BookingDraft(service=self.service, frequency=self.frequency, assessment=self.assessment)
-        checked = draft.validate_against(configuration.rules, complete=True)
-        if checked.assessment != self.assessment:
+        result = draft.assess(configuration.rules, complete=True)
+        if result is None or result.assessment != self.assessment:
             raise ValueError("Confirmed assessment contains inapplicable answers")
+        return result
