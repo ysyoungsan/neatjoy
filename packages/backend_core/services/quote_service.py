@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend_core.db.models import Quote
 from backend_core.repositories.quote import QuoteRepository
-from backend_core.schemas.booking import BookingRequest
+from backend_core.schemas.booking import LegacyBookingRequest
 from backend_core.schemas.booking_rules import PricingRules
 
 
@@ -17,7 +17,7 @@ class QuoteService:
 
     def generate_quote(
         self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,
-        request: BookingRequest, pricing_rules: PricingRules,
+        request: LegacyBookingRequest, pricing_rules: PricingRules,
     ) -> UUID | None:
         """Return the committed draft ID, or None for a known refusal to quote."""
         try:

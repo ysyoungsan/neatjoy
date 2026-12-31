@@ -13,10 +13,10 @@ from backend_core.db.models import ContextItem, Ticket
 from backend_core.repositories.context_item import ContextItemRepository
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.assessment_rules import AssessmentRules
-from backend_core.schemas.booking import BookingRequest
+from backend_core.schemas.booking import BookingDraft, BookingRequest, LegacyBookingRequest
 from backend_core.schemas.booking_rules import BookingRules, PricingRules, ServiceRules
-from backend_core.schemas.pricing_rules import PricingRules as PricingRulesV2
-from backend_core.schemas.service_rules import ServiceRules as ServiceRulesV2
+from backend_core.schemas.pricing_rules import PricingRules as PricingPlans
+from backend_core.schemas.service_rules import ServiceRules as ServiceCatalogue
 from backend_core.schemas.state import StepProgress
 from backend_core.schemas.workflow import WorkflowDefinition
 from executors.step_executor import StepExecutor
@@ -26,6 +26,7 @@ from services.step_execution import StepExecutionService
 
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
+from .test_booking_draft import draft_data
 from .test_booking_request import booking_request
 from .test_input_registration import _context, _link_property, readers
 from .test_job_attempt_integration import _claim, _new_claim_case, _seed_unclaimed_job, _snapshot, _validation_result
@@ -55,7 +56,7 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
     with db_session.begin():
         data = _seed(db_session)["service_rules"].content_json
     rules = ServiceRules.model_validate(data)
-    request = BookingRequest.model_validate(booking_request)
+    request = LegacyBookingRequest.model_validate(booking_request)
     location = dict(country_code="AU", postcode="2000")
     assert rules.service_area.postcodes == []
     assert rules.assess_request(request, **location) == "owner_review_required"
@@ -64,14 +65,14 @@ def test_service_coverage_and_owner_review(db_session, booking_request):
     # Synthetic coverage only. Never publish a postcode from the test.
     rules.service_area.postcodes = ["2000"]
     assert rules.assess_request(request, **location) == "valid"
-    deep = BookingRequest.model_validate(booking_request | {"service": DEEP, "bathroom_count": 3})
+    deep = LegacyBookingRequest.model_validate(booking_request | {"service": DEEP, "bathroom_count": 3})
     assert rules.assess_request(deep, **location) == "valid"
     assert rules.assess_request(request, country_code="NZ", postcode="2000") == "unsupported_service"
     for change in (
         {"service": "shower_only"}, {"bathroom_count": 4},
         {"condition_flags": ["heavy_buildup", "fragile_surfaces"]},
     ):
-        changed = BookingRequest.model_validate(booking_request | change)
+        changed = LegacyBookingRequest.model_validate(booking_request | change)
         assert rules.assess_request(changed, **location) == "owner_review_required"
     with pytest.raises(ValidationError):
         ServiceRules.model_validate(data | {"review_only_services": [REGULAR]})
@@ -144,7 +145,7 @@ def test_new_catalogue_preserves_pinned_service_rules(db_session, readers, booki
         active = db_session.scalars(select(ContextItem.content_json).where(
             ContextItem.key == "service_rules", ContextItem.is_active,
         )).one()
-        assert ServiceRulesV2.model_validate(active).model_dump(mode="json") == catalogue
+        assert ServiceCatalogue.model_validate(active).model_dump(mode="json") == catalogue
         with pytest.raises(ValidationError):
             ServiceRules.model_validate(active)
 
@@ -262,13 +263,13 @@ def test_pricing_uses_the_pinned_plan_after_a_rate_change(db_session, readers, p
     value = _resolve_after_publication(
         db_session, readers, "pricing_rules", pricing_data, pricing_data | {"plans": plans},
     )
-    rules = PricingRulesV2.model_validate(value)
+    rules = PricingPlans.model_validate(value)
     assert rules.model_dump(mode="json") == pricing_data
     assert rules.get_plan("bathroom_pricing").bathroom_pricing.hourly_rate_minor == 7200
     assert rules.get_plan("flat").rate_for(2).total_minor == 15000
 
 
-def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_configuration):
+def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_configuration, draft_data):
     repository = ContextItemRepository(db_session)
     with db_session.begin():
         selected = repository.publish_booking_rules({
@@ -277,6 +278,8 @@ def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_confi
         })
         inputs = [{"source": "context", "key": key} for key in selected.item_ids]
         case = _custom_case(db_session, {"inputs": inputs})
+        request = BookingRequest.from_draft(BookingDraft.model_validate(draft_data), selected)
+        db_session.get(Ticket, case.ticket_id).request_json = request.model_dump(mode="json")
         claim = _claim(db_session, case)
         context_id = claim.state_data.jobs[0].job_context_id
     with db_session.begin():
@@ -293,13 +296,19 @@ def test_combined_rules_use_the_three_pinned_revisions(db_session, booking_confi
         assert {item.key: item.id for item in pinned} == selected.item_ids
         rules = BookingRules.model_validate({item.key: item.content_json for item in pinned})
         assert rules.model_dump(mode="json") == booking_configuration
-        assert repository.get_booking_rules(selected.item_ids) == selected
+        saved = BookingRequest.model_validate(db_session.get(Ticket, case.ticket_id).request_json)
+        assert saved == request
+        confirmed = repository.get_booking_rules(saved.configuration.model_dump())
+        assert confirmed == selected
+        saved.validate_against(confirmed)
+        with pytest.raises(ValueError, match="revisions"):
+            saved.validate_against(current)
         assert repository.get_booking_rules() == current
 
 
 @pytest.mark.parametrize("key, schema", [
     ("service_rules", ServiceRules), ("assessment_rules", AssessmentRules), ("pricing_rules", PricingRules),
-    ("pricing_rules", PricingRulesV2),
+    ("pricing_rules", PricingPlans),
 ])
 def test_resolver_leaves_booking_rule_validation_to_the_caller(db_session, readers, key, schema):
     content = {"unexpected": True}

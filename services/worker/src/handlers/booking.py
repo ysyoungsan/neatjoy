@@ -5,7 +5,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from backend_core.db.models import Approval, Customer, Property, Quote
-from backend_core.schemas.booking import BookingRequest, OWNER_APPROVAL_OUTPUT
+from backend_core.schemas.booking import LegacyBookingRequest, OWNER_APPROVAL_OUTPUT
 from backend_core.schemas.booking_rules import PRICING_RULES_KEY, PricingRules, ServiceRules
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
@@ -17,7 +17,7 @@ class ValidateRequestHandler:
     def __call__(self, inputs: dict[str, Any], identity: StepIdentity) -> StepResult:
         """Check the request against the linked Property and the Job's pinned policy."""
         try:
-            request = BookingRequest.model_validate(inputs.get("booking_request"))
+            request = LegacyBookingRequest.model_validate(inputs.get("booking_request"))
             rules = ServiceRules.model_validate(inputs.get("service_rules"))
         except ValidationError:
             # A malformed input is a known failure. Never persist customer data in an error.
@@ -38,7 +38,7 @@ class GenerateQuoteHandler:
     def __call__(self, inputs: dict[str, Any], identity: StepIdentity) -> StepResult:
         """Publish only a reference to the committed draft."""
         try:
-            request = BookingRequest.model_validate(inputs.get("booking_request"))
+            request = LegacyBookingRequest.model_validate(inputs.get("booking_request"))
             rules = PricingRules.model_validate(inputs.get(PRICING_RULES_KEY))
         except ValidationError:
             return StepResult(status="failed")
@@ -70,7 +70,7 @@ class RequestOwnerApprovalHandler(_ApprovalHandler):
     def __call__(self, inputs: dict[str, Any], identity: StepIdentity) -> StepResult:
         """Request manual assessment of the booking, separate from customer consent."""
         try:
-            request = BookingRequest.model_validate(inputs.get("booking_request"))
+            request = LegacyBookingRequest.model_validate(inputs.get("booking_request"))
         except ValidationError:
             return StepResult(status="failed")
         approval = inputs.get(OWNER_APPROVAL_OUTPUT)

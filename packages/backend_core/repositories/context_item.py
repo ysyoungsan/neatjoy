@@ -1,7 +1,6 @@
 """Versioned ContextItems. The caller owns the transaction and commit."""
 
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -9,15 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from backend_core.db.models import ContextItem
-from backend_core.schemas.booking_rules import BookingRules
-
-
-@dataclass(frozen=True)
-class BookingConfiguration:
-    """The validated rules and the exact revisions used to read them."""
-
-    rules: BookingRules
-    item_ids: dict[str, UUID]
+from backend_core.schemas.booking_rules import BookingConfiguration, BookingRules
 
 
 class ContextItemRepository:

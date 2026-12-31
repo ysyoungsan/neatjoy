@@ -1,14 +1,16 @@
 """Combined booking configuration and the original one-off Workflow contracts."""
 
+from dataclasses import dataclass
 from typing import Literal, Self
+from uuid import UUID
 
 from pydantic import Field, model_validator
 
 from .assessment_rules import AssessmentFactor, AssessmentRules
-from .booking import BookingFrequency, BookingRequest
-from .pricing_rules import FixedRatePlan, PricingRules as PricingRulesV2, Workload
+from .booking import BookingFrequency, LegacyBookingRequest
+from .pricing_rules import FixedRatePlan, PricingRules as PricingPlans, Workload
 from .rules import MISSING, PositiveAmount, RuleCondition, RuleScope
-from .service_rules import ServiceArea, ServiceDefinition, ServiceOutcome, ServiceRules as ServiceRulesV2
+from .service_rules import ServiceArea, ServiceDefinition, ServiceOutcome, ServiceRules as ServiceCatalogue
 from .workflow import Contract, Key
 
 
@@ -18,9 +20,9 @@ PRICING_RULES_KEY = "pricing_rules"
 class BookingRules(Contract):
     """Validate the three ContextItems together, without publishing or changing them."""
 
-    service_rules: ServiceRulesV2
+    service_rules: ServiceCatalogue
     assessment_rules: AssessmentRules
-    pricing_rules: PricingRulesV2
+    pricing_rules: PricingPlans
 
     @model_validator(mode="after")
     def validate_references(self) -> Self:
@@ -104,6 +106,14 @@ class BookingRules(Contract):
             factor.validate_condition(condition)
 
 
+@dataclass(frozen=True)
+class BookingConfiguration:
+    """The validated rules and the exact revisions used to read them."""
+
+    rules: BookingRules
+    item_ids: dict[str, UUID]
+
+
 class ServiceRules(Contract):
     """Original unversioned rules for the one-off booking Workflow."""
 
@@ -122,7 +132,7 @@ class ServiceRules(Contract):
         return self
 
     def assess_request(
-        self, request: BookingRequest, *, country_code: str, postcode: str,
+        self, request: LegacyBookingRequest, *, country_code: str, postcode: str,
     ) -> ServiceOutcome:
         """Distinguish confirmed exclusions from requests that need a person."""
         area = self.service_area

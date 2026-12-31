@@ -89,7 +89,7 @@ The later v1.2 PDF itself was not accessible for direct inspection in this chann
 
 The [local booking drafts](../infra/local/README.md#load-booking-rule-drafts) store these trial rules in two inactive ContextItems. For one-off requests, `service_rules` v1 limits automatic quotes to regular or deep cleaning of one to three bathrooms in a listed Australian postcode with no condition flags. The list is empty pending confirmation. Shower-only requests, larger jobs and flagged conditions need review. `pricing_rules` v1 uses exact service and bathroom-count matches in AUD cents. Only the two-bathroom regular example includes an estimated duration (120 minutes).
 
-The [v1 booking request](../packages/backend_core/schemas/booking.py) requires `schema_version`, `frequency`, `service`, `bathroom_count` and `condition_flags`. An empty flag list confirms no special conditions. Omit unspecified `preferred_date`, `preferred_time` and `access_notes`. The [validation handler](../services/worker/README.md#booking-request-validation) checks coverage using the Property linked through the Ticket's CustomerProperty. An empty postcode list requires review. A postcode outside confirmed coverage is unsupported.
+The current Workflow uses [LegacyBookingRequest](../packages/backend_core/schemas/booking.py). It requires `schema_version`, `frequency`, `service`, `bathroom_count` and `condition_flags`. An empty flag list confirms no special conditions. Omit unspecified `preferred_date`, `preferred_time` and `access_notes`. The [validation handler](../services/worker/README.md#booking-request-validation) checks coverage using the Property linked through the Ticket's CustomerProperty. An empty postcode list requires review. A postcode outside confirmed coverage is unsupported.
 
 The [service catalogue schema](../packages/backend_core/schemas/service_rules.py) sets `schema_version` to 2 in the `service_rules` ContextItem's JSON. Each service lists its scope, supported frequency keys, eligibility criteria, assessment profile and pricing plan. The [catalogue tests](../services/worker/src/tests/test_service_rules.py) use fictional offerings. The current Worker still expects the [original unversioned format](../packages/backend_core/schemas/booking_rules.py) for one-off requests, so keep schema v2 drafts inactive until the new Workflow supports them. `ContextItem.version` tracks revisions independently of the JSON format.
 
@@ -110,6 +110,14 @@ Use [ContextItemRepository](../packages/backend_core/repositories/context_item.p
 For the first publication, pass all three draft IDs keyed by `service_rules`, `assessment_rules` and `pricing_rules` to `publish_booking_rules`. Later publications can supply just the changed keys. The repository serializes publishers, checks the proposed combination against the remaining active revisions and rejects stale replacements. The caller commits all changes together. Keep the new format inactive in development until the booking Workflow supports it.
 
 `get_booking_rules()` returns the validated active rules and their exact IDs. Use `get_booking_rules(item_ids)` with a complete trusted selection to read earlier revisions without falling back to current prices. The [publication tests](../services/worker/src/tests/test_context_item.py) exercise atomic changes, retries and rollback.
+
+#### Booking drafts and confirmation
+
+The [booking contracts](../packages/backend_core/schemas/booking.py) separate partial customer input from the confirmed v2 request. `BookingDraft` accepts a service key, frequency key, requested bathroom count, assessment and preferences as they become known. Use `validate_against(rules)` to check supplied answers and remove follow-ups that no longer apply. Keep customer identity, property selection, prices and configuration references outside the draft.
+
+After customer confirmation, the backend can build a v2 payload with `BookingRequest.from_draft(draft, configuration)`. Each applicable required question must have an answer. `assessment.booking` holds shared answers and each entry in `assessment.bathrooms` holds its own `answers` and optional `label`. The collection must match any requested count. The confirmed count is derived from the collection. The backend supplies the three ContextItem UUIDs in `configuration`.
+
+For stored v2 data, parse the request, load the exact referenced revisions and call `request.validate_against(configuration)` before use. The [contract tests](../services/worker/src/tests/test_booking_draft.py) cover partial drafts, corrections and confirmation. The current Worker still processes v1 requests until the new booking integration is enabled.
 
 ### 3.2 Ticket types
 

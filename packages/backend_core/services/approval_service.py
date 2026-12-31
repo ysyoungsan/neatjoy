@@ -12,7 +12,7 @@ from backend_core.db.models import Approval, Quote, Ticket
 from backend_core.repositories.approval import ApprovalConflict, ApprovalRepository
 from backend_core.repositories.quote import QuoteRepository
 from backend_core.repositories.step_input import StepInputRepository
-from backend_core.schemas.booking import BookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT
+from backend_core.schemas.booking import LegacyBookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ApprovalDecision, ApprovalStatus
 
@@ -29,7 +29,7 @@ class ApprovalService:
 
     def request_owner_approval(
         self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str,
-        request: BookingRequest, approval_id: UUID | None = None,
+        request: LegacyBookingRequest, approval_id: UUID | None = None,
     ) -> ApprovalResult | None:
         """Review the original request before any Quote is generated."""
         with self._session_factory() as session, session.begin():

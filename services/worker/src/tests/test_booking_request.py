@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from backend_core.db.models import Property
-from backend_core.schemas.booking import BookingRequest
+from backend_core.schemas.booking import LegacyBookingRequest
 from backend_core.schemas.workflow import StepResult
 from handlers.booking import ValidateRequestHandler
 from handlers.registration import HandlerRegistryFactory
@@ -31,14 +31,14 @@ def booking_request():
 ])
 def test_request_round_trips_json_without_adding_omitted_fields(booking_request, fields):
     data = booking_request | fields
-    assert BookingRequest.model_validate(data).model_dump(mode="json") == data
-    assert BookingRequest.model_validate_json(json.dumps(data)).model_dump(mode="json") == data
+    assert LegacyBookingRequest.model_validate(data).model_dump(mode="json") == data
+    assert LegacyBookingRequest.model_validate_json(json.dumps(data)).model_dump(mode="json") == data
 
 
 def test_all_required_fields_must_be_supplied(booking_request):
     for key in booking_request:
         with pytest.raises(ValidationError):
-            BookingRequest.model_validate({k: v for k, v in booking_request.items() if k != key})
+            LegacyBookingRequest.model_validate({k: v for k, v in booking_request.items() if k != key})
 
 
 @pytest.mark.parametrize("change", [
@@ -54,7 +54,7 @@ def test_all_required_fields_must_be_supplied(booking_request):
 ])
 def test_request_rejects_invalid_or_untrusted_fields(booking_request, change):
     with pytest.raises(ValidationError):
-        BookingRequest.model_validate(booking_request | change)
+        LegacyBookingRequest.model_validate(booking_request | change)
 
 
 @pytest.fixture
