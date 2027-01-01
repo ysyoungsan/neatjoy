@@ -1,0 +1,9 @@
+{
+  "key": "booking",
+  "name": "Booking",
+  "job_plan": {
+    "jobs": [
+      {"name": "Prepare quote", "workflow_key": "prepare_quote"}
+    ]
+  }
+}

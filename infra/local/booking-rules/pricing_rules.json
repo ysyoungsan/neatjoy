@@ -1,0 +1,35 @@
+{
+  "schema_version": 2,
+  "currency": "AUD",
+  "plans": [
+    {
+      "key": "bathroom_workload",
+      "method": "workload",
+      "workload": {
+        "base_minutes": 45,
+        "minute_adjustments": {
+          "size": {"compact": -10, "standard": 0, "large": 15, "extra_large": 30},
+          "buildup": {"light": 0, "moderate": 30, "heavy": 90},
+          "shower": {"false": 0, "true": 10},
+          "glass_screen": {"false": 0, "true": 5}
+        }
+      },
+      "bathroom_pricing": {"hourly_rate_minor": 8000},
+      "booking": {
+        "setup_minutes": 10,
+        "adjustments": [
+          {
+            "key": "multiple_bathrooms",
+            "when": {"factor": "bathroom_count", "operator": "gte", "value": 2},
+            "amount_minor": -1000
+          }
+        ]
+      },
+      "constraints": {
+        "minimum_total_minor": 8900,
+        "rounding_minor": 100,
+        "rounding_mode": "half_up"
+      }
+    }
+  ]
+}

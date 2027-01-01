@@ -1,0 +1,65 @@
+{
+  "key": "prepare_quote",
+  "name": "Prepare quote",
+  "definition": {
+    "schema_version": 3,
+    "steps": [
+      {
+        "key": "validate_request",
+        "type": "function",
+        "handler": "validate_request",
+        "inputs": [
+          {"source": "ticket", "key": "booking_request"},
+          {"source": "database", "key": "property"},
+          {"source": "context", "key": "service_rules"},
+          {"source": "context", "key": "assessment_rules"},
+          {"source": "context", "key": "pricing_rules"}
+        ],
+        "transitions": {
+          "valid": "generate_quote",
+          "owner_review_required": "owner_review",
+          "unsupported_service": "$declined"
+        },
+        "recovery": {"policy": "retry", "max_retries": 1}
+      },
+      {
+        "key": "owner_review",
+        "type": "approval",
+        "handler": "request_owner_approval",
+        "inputs": [
+          {"source": "ticket", "key": "booking_request"},
+          {"source": "output", "key": "owner_approval", "required": false}
+        ],
+        "outputs": [{"key": "owner_approval", "type": "reference", "entity": "Approval"}],
+        "transitions": {"approved": "generate_quote", "declined": "$declined"},
+        "recovery": {"policy": "retry", "max_retries": 1}
+      },
+      {
+        "key": "generate_quote",
+        "type": "function",
+        "handler": "generate_quote",
+        "inputs": [
+          {"source": "ticket", "key": "booking_request"},
+          {"source": "context", "key": "service_rules"},
+          {"source": "context", "key": "assessment_rules"},
+          {"source": "context", "key": "pricing_rules"}
+        ],
+        "outputs": [{"key": "quote", "type": "reference", "entity": "Quote"}],
+        "recovery": {"policy": "retry", "max_retries": 1}
+      },
+      {
+        "key": "customer_approval",
+        "type": "approval",
+        "handler": "request_quote_approval",
+        "inputs": [
+          {"source": "output", "key": "quote"},
+          {"source": "database", "key": "customer"},
+          {"source": "output", "key": "approval", "required": false}
+        ],
+        "outputs": [{"key": "approval", "type": "reference", "entity": "Approval"}],
+        "transitions": {"approved": "$completed", "declined": "$declined"},
+        "recovery": {"policy": "retry", "max_retries": 1}
+      }
+    ]
+  }
+}

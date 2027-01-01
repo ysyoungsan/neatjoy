@@ -30,6 +30,7 @@ This specification is the common reference for website, database, backend, Worke
 5. Subsequent conversational AI discussions (8 December 2026) — select ElevenAgents in Custom mode for future text and voice conversations, with OpenAI as the intended conversational LLM provider and NeatJoy-controlled knowledge retrieval when needed.
 6. MyCleaning decision (10 December 2026) — adds the customer portal and sign-in requirements described in section 10.
 7. Joy customer interface clarification — establishes website chat as the MVP entry point for customer access, quotes, booking and service management. Section 10 describes how Joy and MyCleaning work together.
+8. Worker redesign — Section 6 describes immutable State versions. Sections 9.1 and 9.4 cover resumption. Section 9.5 records the simplified recovery design and database review before the Worker refactor.
 
 The later v1.2 PDF itself was not accessible for direct inspection in this channel. Its relationship decisions are incorporated from the retrieved discussion summaries. Exact final columns and any relationship details not established by those summaries remain provisional. If the original newer ER diagram is available, reconcile it before freezing the physical schema.
 
@@ -80,11 +81,79 @@ The later v1.2 PDF itself was not accessible for direct inspection in this chann
 
 ### 3.1 Initial services
 
-- Regular bathroom cleaning; deep bathroom cleaning; shower-only service where appropriate.
+- The [current local trial](../infra/local/README.md#trial-booking-rules) tests one comprehensive bathroom clean. Each bathroom follows the same checklist. Size, condition and features affect the estimated workload. The launch catalogue, service area and prices remain open decisions.
 - Pricing must be based on a published and versioned service policy, not invented by an AI agent.
 - Illustrative earlier trial prices: regular bathroom $89, two bathrooms $149, three bathrooms $209; deep bathroom $139, two $249, three $349. All AUD. These are examples, not final launch prices. Validate timing, tax treatment and costs before publishing.
 - The system must distinguish heavy buildup, unusually large bathrooms, fragile surfaces, hazardous conditions and work outside the advertised scope. Request more information or owner review rather than automatically promising the service or charging extra.
 - Agree any additional charge before performing chargeable additional work. Store exact accepted scope and price.
+
+The [legacy booking drafts](../infra/local/booking-rules.sql) store the earlier package examples in two inactive ContextItems. For one-off requests, `service_rules` v1 limits automatic quotes to regular or deep cleaning of one to three bathrooms in a listed Australian postcode with no condition flags. The list is empty pending confirmation. Shower-only requests, larger jobs and flagged conditions need review. `pricing_rules` v1 uses exact service and bathroom-count matches in AUD cents. Only the two-bathroom regular example includes an estimated duration (120 minutes).
+
+Previously stored Workflows use [LegacyBookingRequest](../packages/backend_core/schemas/booking.py). It requires `schema_version`, `frequency`, `service`, `bathroom_count` and `condition_flags`. An empty flag list confirms no special conditions. Omit unspecified `preferred_date`, `preferred_time` and `access_notes`. The [validation handler](../services/worker/README.md#booking-request-validation) checks coverage using the Property linked through the Ticket's CustomerProperty. An empty postcode list requires review. A postcode outside confirmed coverage is unsupported.
+
+The [service catalogue schema](../packages/backend_core/schemas/service_rules.py) sets `schema_version` to 2 in the `service_rules` ContextItem's JSON. Each service lists its scope, supported frequency keys, eligibility criteria, assessment profile and pricing plan. The [catalogue tests](../services/worker/src/tests/test_service_rules.py) use fictional offerings. `ContextItem.version` tracks revisions independently of the JSON format.
+
+The [assessment schema](../packages/backend_core/schemas/assessment_rules.py) uses `schema_version` 1 for the `assessment_rules` ContextItem. Each profile lists reusable questions in order. A `when` condition can depend on an earlier booking answer or an earlier answer for the same bathroom. Assess the booking once and each bathroom separately. Missing required answers need follow-up. Explicit answers listed in `review_on` flag that question for owner review. Correcting an answer excludes any follow-ups that no longer apply, including their review flags. The [assessment tests](../services/worker/src/tests/test_assessment_rules.py) use illustrative questions. The Worker checks the selected profile during validation and pricing.
+
+The [pricing schema](../packages/backend_core/schemas/pricing_rules.py) uses `schema_version` 2 for the `pricing_rules` ContextItem. The service's `pricing_plan` selects a plan by key. A `fixed_rate` plan requires an exact bathroom count. A `workload` plan estimates each bathroom's cleaning minutes from a base and explicit adjustments, with a separate hourly rate in AUD cents. Only factors explicitly excluded by the assessment can be skipped. An unknown rate, unanswered pricing factor or unpriced selection blocks pricing.
+
+Setup time applies once per booking. Booking adjustments run in list order, each with an optional `when` condition and one signed amount in cents, percentage or multiplier. Percentages and multipliers use decimal strings. Workload plans and fractional adjustments require a rounding increment in cents and an explicit mode. The minimum booking total is optional. The [pricing tests](../services/worker/src/tests/test_pricing_rules.py) use illustrative values.
+
+The [combined booking contract](../packages/backend_core/schemas/booking_rules.py) validates the three ContextItems in memory. Each offered service must link to an assessment profile and pricing plan that work together. The Workflow currently supports frequencies of type `once`. The frequency key remains configurable. `frequency` comes from the service selection and `bathroom_count` from the assessed bathrooms.
+
+Pricing questions must be required when applicable. Workload tables use bathroom answers. Booking adjustments use booking answers, frequency or bathroom count. Fixed rates must cover every count eligible for automatic quotes. Boolean and choice tables must cover all options eligible for automatic pricing, including explicit zero adjustments. An answer flagged for review can lack a rate, but approval alone cannot supply that rate. The [combined configuration tests](../services/worker/src/tests/test_booking_configuration.py) cover these rules. Validation does not publish any of the three revisions.
+
+#### Publishing booking rules
+
+The [setup-config command](../infra/local/README.md#publication-and-verification) reads booking rules, [Workflows](../infra/local/workflows/) and [TicketTypes](../infra/local/ticket-types/) from JSON. It resolves each ordered Job’s `workflow_key` to a specific Workflow ID and publishes all revisions in one transaction. Unchanged records keep their IDs. Run it separately from migrations and Worker startup.
+
+Use [ContextItemRepository](../packages/backend_core/repositories/context_item.py) from a trusted backend transaction. `create_draft` accepts an explicit revision number and returns an inactive ContextItem ID. Repeating the same key, revision, kind and content preserves its ID and activation status. Conflicting content needs a new revision.
+
+For the first publication, pass all three draft IDs keyed by `service_rules`, `assessment_rules` and `pricing_rules` to `publish_booking_rules`. Later publications can supply just the changed keys. The repository serializes publishers, checks the proposed combination against the remaining active revisions and rejects stale replacements. The caller commits all changes together. Before switching the active rules, allow any unclaimed legacy bookings to pin the original revisions. Publish the [updated Workflow](../infra/local/workflows/prepare_quote.json) and a corresponding TicketType as new revisions for new bookings.
+
+`get_booking_rules()` returns the validated active rules and their exact IDs. Use `get_booking_rules(item_ids)` with a complete trusted selection to read earlier revisions without falling back to current prices. The [publication tests](../services/worker/src/tests/test_context_item.py) exercise atomic changes, retries and rollback.
+
+#### Booking drafts and confirmation
+
+The [booking contracts](../packages/backend_core/schemas/booking.py) separate partial customer input from the confirmed v2 request. `BookingDraft` accepts a service key, frequency key, requested bathroom count, assessment and preferences as they become known. Use `validate_against(rules)` to check supplied answers and remove follow-ups that no longer apply. Keep customer identity, property selection, prices and configuration references outside the draft.
+
+Each open conversation can hold one draft. A [draft update](../packages/backend_core/schemas/booking_draft.py) supplies the last seen `booking_revision` and a nonempty list of `changes`. Use `set` with a value or `clear` without one. The scope is `draft` for preferences and selections, `booking` for shared answers or `bathroom` for an indexed answer. Indices start at zero. Omitting the key for a bathroom explicitly appends a room at the next index or removes the specified room. Reducing the requested count alone never deletes assessed rooms.
+
+The [draft editor and service](../packages/backend_core/services/booking_draft_service.py) evaluate the active rules. The editor works in memory. The service checks conversation ownership and locks the row before applying a batch in the caller's transaction. A stale revision requires a refresh. A changed batch increments the revision once. Progress reports unanswered questions, missing rooms and fields, assessment completeness, draft completeness and readiness for confirmation. Readiness requires a complete draft and an eligible property linked to the signed-in customer. Owner review can still be required. Discarding the booking clears both the draft and the property selection.
+
+Only signed-in customers can [list and select saved properties](../services/api/README.md#booking-property-selection) for their own open conversation. A selection identifies the customer's `CustomerProperty` link, even when another customer shares the same address. First selection keeps the whole draft. Switching properties keeps the service, frequency, preferred date and preferred time. It clears the bathroom count, assessment and access notes. Each change of property increments `booking_revision` once, including when the switch also changes the draft. Choosing the current property at the current revision leaves both unchanged.
+
+[Property registration](../services/api/README.md#property-registration) saves the address and customer link together. Select the registered property only when the conversation has no selection. This preserves the draft and increments the revision once. If a property is already selected, keep the selection, draft and revision unchanged. Match addresses only among the customer's own links. The relationship to an address grants no business-owner permissions. Booking eligibility still depends on the active service rules.
+
+For each unanswered message, [ConversationService](../packages/backend_core/services/conversation_service.py) loads the current draft, selected property link and revision separately from visible history. The customer message commits before Joy runs. Trusted booking tools can stage edits in memory. The first successful reply and its validated edits commit together. A failed save leaves the question pending. Retrying it loads the latest draft. Replaying an answered message returns the original pair without applying edits again.
+
+[Joy’s booking tools](../services/api/README.md#joy-booking-tools) let guests and customers explore published services, prepare a draft and request an indicative estimate. Pricing requires a complete draft and an eligible postcode from the selected property or, when none is selected, from the visitor. Withhold the amount whenever owner review is required. An estimate creates no Ticket or Quote. The customer confirms separately after signing in and selecting a property.
+
+[Joy’s website actions](../services/api/README.md#joy-website-actions) can invite a guest to sign in or offer a customer property selection, registration or booking review. A review requires a complete draft and eligible selected property. Flask records the action with the reply and supplies the resulting booking revision for customer actions. Display a control only for the current visitor and latest applicable reply. The visitor decides whether to proceed.
+
+The signed-in customer [reviews and confirms](../services/api/README.md#booking-review-and-confirmation) the saved request. [BookingService](../packages/backend_core/services/booking_service.py) verifies the property link, reads the active rules together and builds a request with `BookingRequest.from_draft(draft, configuration)`. Each applicable required question must have an answer. `assessment.booking` holds shared answers and each entry in `assessment.bathrooms` holds its own `answers` and optional `label`. The collection must match any requested count. The confirmed count is derived from the collection. The backend supplies the three ContextItem UUIDs in `configuration`.
+
+Confirmation rechecks the reviewed revision, address, answers and rule versions. A changed review requires renewed consent. The transaction creates a Ticket linked to the conversation, clears its draft and property selection and increments the revision once. The conversation stays open. Repeating a successful confirmation returns the original Ticket ID without affecting a subsequent draft. The Worker handles the submitted request through normal execution.
+
+For stored v2 data, parse the request, load the exact referenced revisions and call `request.validate_against(configuration)` before use. The [contract tests](../services/worker/src/tests/test_booking_draft.py) cover partial drafts, corrections and confirmation. The [Workflow tests](../services/worker/src/tests/test_booking_workflow.py) cover changes before first claim, owner review, customer approval and missing rates.
+
+#### Assessment results
+
+[AssessmentService](../packages/backend_core/services/assessment_service.py) evaluates booking answers once and each bathroom independently. `draft.assess(rules)` returns no result until a service is selected. A confirmed request's `validate_against(configuration)` returns the assessment after verifying its pinned references and completeness.
+
+The [assessment result](../packages/backend_core/schemas/assessment.py) separates applicable questions, unanswered questions and missing required answers. When rooms are still missing, the next room's initial questions are available without adding a room to the request. Optional answers do not block completion. Corrections remove obsolete follow-ups and their review reasons. Each flagged answer records its factor and value, plus a zero-based bathroom index for room-specific answers.
+
+A complete assessment can still need owner review. Keep the reasons together for one booking decision. Only the question details are intended for Joy. Service eligibility, approval and pricing remain separate. The [assessment service tests](../services/worker/src/tests/test_assessment_service.py) cover these cases.
+
+#### Booking price calculation
+
+[`PricingService(configuration).calculate(request)`](../packages/backend_core/services/pricing_service.py) checks the confirmed revisions and assessment before selecting the service's plan. A false condition excludes the question and its dependent questions. An unanswered prerequisite leaves them unresolved. Pricing stops if an unresolved question affects the calculation.
+
+Workload plans calculate each bathroom's minutes and hourly cost separately. Fixed plans use the exact booking rate for the bathroom count and leave the room breakdown empty. Setup minutes increase the known duration once per booking. A fixed rate without a duration leaves the estimate absent.
+
+The plan's rounding mode applies to each bathroom cost and to the running total after each fractional adjustment, in cents. The configured rounding increment applies once after all adjustments. The minimum charge applies last, so rounding down cannot reduce the total below it.
+
+The [internal result](../packages/backend_core/schemas/pricing_result.py) records the subtotal, signed changes, any rounding or minimum charge adjustment, and the final total. Calculation does not approve the booking or issue a Quote. The [pricing service tests](../services/worker/src/tests/test_pricing_service.py) use illustrative values.
 
 ### 3.2 Ticket types
 
@@ -98,6 +167,8 @@ Agreed business request categories: cleaning request, rescheduling request, canc
 | Cancellation | Cancel one appointment or terminate remaining recurring service, applying the applicable agreed policy. |
 | Complaint | Record concern, assess evidence and carry out an agreed resolution. |
 | Refund | Evaluate the request, obtain approval where required, and reconcile the verified refund result. |
+
+The Worker and authorised owners use a separate internal reconciliation Ticket to investigate an interrupted Step with an uncertain result. See section 9.5.
 
 An Appointment can remain upcoming after a booking Ticket is complete. The complete service-delivery workflow (including which Ticket owns completion and reminders) is open; do not pretend the booking success example has already modelled physical cleaning. Capture service completion and actual times for MVP regardless of the eventual Ticket/Job allocation.
 
@@ -154,7 +225,7 @@ flowchart TD
 ```
 
 - `Ticket` defines the overall request and groups Jobs.
-- `State` is the single saved record of current execution progress for the entire Ticket.
+- Each `State` records a complete, immutable snapshot of Ticket progress. The highest committed version is current.
 - `Job` is a piece of work; it references a fixed, reusable Workflow version.
 - `Workflow` defines how that Job executes. Its JSONB contains Step definitions, inputs, outputs and optional transitions.
 - `JobAttempt` is one actual period of execution or continuation of one Job.
@@ -223,19 +294,19 @@ This is the latest consolidated logical entity set. Column names below are propo
 | 1 | Customer | Customer identity and contact details | `name`, `email`, `phone` |
 | 2 | Property | Service location | `address_line1`, `suburb`, `postcode`, `region`, `country_code`, `timezone`, `access_notes` |
 | 3 | CustomerProperty | Customer's relationship to a property | `customer_id`, `property_id`, `role` |
-| 4 | Ticket | Requested outcome and business context | `customer_property_id` (optional where not yet identified), `type`, `request_json`, `requested_outcome`, `request_key`; creation/target references as described below |
-| 5 | State | Current Ticket execution memory | `ticket_id` unique, `data` JSONB, `version`, `created_at`, `updated_at` |
+| 4 | Ticket | Requested outcome and business context | `customer_property_id` (optional where not yet identified), `ticket_type_id`, `request_json`, unique `request_key`, nullable `execution_block` and the target references below. |
+| 5 | State | Immutable Ticket progress snapshot | `id`, `ticket_id`, `version`, `data` JSONB, `created_at`. Unique pair `(ticket_id, version)`. |
 | 6 | Workflow | Versioned reusable Job procedure | `key`, `name`, `description`, `version`, `definition` JSONB, `is_active` |
 | 7 | Job | Work belonging to a Ticket | `ticket_id`, `workflow_id`, `name`, `creation_key`; persistent initial ordering mechanism open |
-| 8 | JobAttempt | Actual execution segment of a Job | `job_id`, `attempt_no`, `job_context_id`, `status`, `started_at`, `ended_at`, `worker_id`, `lease_token`, `lease_expires_at`, `engine_run_id`, `error_json`, `start_state_version`, `end_state_version` |
-| 9 | StepRun | Actual Step execution | `job_attempt_id`, `step_key`, `input_state_version`, `status`, `outcome` nullable, `operation_key`, `started_at`, `ended_at`, `error_json` |
-| 10 | JobOutput | Saved reusable result or reference | `job_id`, `produced_by_step_run_id`, `key`, `type`, `value_json`; generic `target_type` + `target_id` for entity references |
+| 8 | JobAttempt | Actual execution segment of a Job | `job_id`, `attempt_no`, `status`, `started_at`, `ended_at`, `worker_id`, `lease_token`, `lease_expires_at`, `error_json`, nullable `recovery_json` in the target design. |
+| 9 | StepRun | Actual Step execution | `job_attempt_id`, `step_key`, `status`, nullable `outcome`, `operation_key`, `started_at`, `ended_at`, `error_json`. |
+| 10 | JobOutput | Saved reusable result or reference | `job_id`, `produced_by_step_run_id`, `key`, `type`, `value_json`. |
 | 11 | ContextItem | Versioned rules, instructions or knowledge | `key`, `version`, `kind`, `content_json`, `is_active` |
-| 12 | JobContext | Preserved input selection for a Job | `job_id`, `source_state_version` nullable, `snapshot_json` |
-| 13 | JobContextItem | Link selecting an exact ContextItem version | `job_context_id`, `context_item_id`, `role` |
+| 12 | JobContext | Preserved input selection for a Job | Unique `job_id`. |
+| 13 | JobContextItem | Link selecting an exact ContextItem version | `job_context_id`, `context_item_id`. |
 | 14 | Approval | Request for a specific decision | `ticket_id`, `requested_by_step_run_id` where applicable, `target_type`, `target_id`, `decision_maker`, `decision`, `requested_at`, `decided_at`, `expires_at` |
 | 15 | InputRequest | Request for missing information and response | `step_run_id`, `question`, `response_json`, `status`, `responded_at` |
-| 16 | Quote | Exact proposed scope, price and terms | `ticket_id`, `revision`, `supersedes_quote_id`, `scope_json`, `terms_json`, `estimated_duration_minutes`, `total_minor`, `currency`, `status`, `expires_at` |
+| 16 | Quote | Exact proposed scope, price and terms | `ticket_id`, `revision`, `supersedes_quote_id`, `scope_json` (including `estimated_duration_minutes` when available), `terms_json`, `total_minor`, `currency`, `status`, `expires_at` |
 | 17 | Appointment (Booking) | One dated physical cleaning visit | Creator Ticket reference, `quote_id` where applicable, `recurring_service_id` and `recurring_service_revision_id` for recurring visits, `starts_at`, `ends_at`, `status`, `hold_expires_at`, `creation_key`; proposed actual service timestamps; occurrence identity to be finalised |
 | 18 | Payment | Payment operation associated with a visit | `appointment_id`, `provider`, `provider_reference`, `amount_minor`, `currency`, `purpose`, `status`, `idempotency_key`, `paid_at`; refund representation open |
 | 19 | Complaint | Customer concern and resolution | CustomerProperty reference, optional Ticket reference, proposed `description`, `status`, evidence/reference fields |
@@ -255,12 +326,12 @@ Cardinalities below describe the current logical model. A child reference is req
 | --- | --- |
 | Customer 1 — 0..N CustomerProperty; Property 1 — 0..N CustomerProperty | Many-to-many customer/property relationship. |
 | CustomerProperty 0..1 — 0..N Ticket | A Ticket can refer to one customer/property relationship, or none while unidentified. Remove the redundant direct Customer–Ticket link. Check authorisation before servicing a property. |
-| Ticket 1 — 0..1 State | None before initialization; exactly one after initialization. |
+| Ticket 1 — 0..N State | Initialisation creates version 1. Each subsequent logical change adds a snapshot. Exactly one version is current. |
 | Ticket 1 — 0..N Job | Ordered work for the request. |
 | Workflow 1 — 0..N Job | Each Job uses one fixed Workflow version. |
 | Job 1 — 0..N JobAttempt; JobAttempt 1 — 0..N StepRun | Actual execution history. |
 | Job 1 — 0..N JobOutput; StepRun 1 — 0..N JobOutput | One producer per output; producer belongs to the same Job. |
-| Job 1 — 0..N JobContext; JobContext 1 — 0..N JobAttempt | Attempts use a selected context bundle and may reuse it; selection/version rules need refinement. |
+| Job 1 — 0..1 JobContext | All Attempts of the same Job reuse its selected context. |
 | JobContext 1 — 0..N JobContextItem; ContextItem 1 — 0..N JobContextItem | Links to selected, versioned context material. |
 | Ticket 1 — 0..N Approval; Ticket 1 — 0..N Quote | Decisions and exact quote revisions. Approval is Ticket-owned even if requested by a Step. |
 | StepRun 1 — 0..N InputRequest | Missing information requests from execution. |
@@ -278,17 +349,19 @@ Cardinalities below describe the current logical model. A child reference is req
 
 The **Creates** and **Targets** relationships have different meanings. A rescheduling Ticket targets an existing Appointment; it must not replace the identity of the Ticket that originally created it. A recurring-change Ticket targets the arrangement and can create a new Revision. Use distinct references/roles in the ERD and physical schema. Where the same recurring visit stores both service and revision IDs, enforce that the Revision belongs to that Service. A composite constraint is a proposed implementation.
 
-## 6. State — one record per Ticket (agreed)
+## 6. State — immutable snapshots per Ticket (agreed Option B)
 
-`State.data` is persistent execution memory, not a Workflow definition or an audit log. The Worker constructs it only when the Ticket has no State. After that it loads the existing row and modifies relevant parts; it never rebuilds the whole execution structure just because it resumes a Job or starts a new Attempt.
+Each Ticket has one logical State represented by immutable versions. The Worker initialises the ordered plan once. Each `State.data` holds a complete snapshot of logical progress. The highest committed `version` for the Ticket is authoritative. Every resume uses that snapshot and the original pinned Workflows.
 
-- `State.ticket_id` is unique. `version` increases on each successful saved update, for concurrency control, not historical snapshots.
-- Do not introduce `Ticket.current_state_id`, `previous_state_id` or a separate State snapshot for every event. No independent `Job.status` or duplicate State status column is needed; logical progress belongs in `State.data`.
+- Enforce `UNIQUE(ticket_id, version)` with versions starting at 1. Under the Ticket lock, compare the expected version with the latest committed version. On a mismatch, reload and reassess. Append version N+1 atomically with the execution and business changes it describes.
+- Preserve all earlier snapshots. Recovery can append a verified correction. An old snapshot alone cannot establish whether a payment or another external operation succeeded.
+- Record logical changes such as the first claim, Step start, Step result and Ticket closure. Lease renewals, Attempt release and recovery bookkeeping alone leave the version unchanged. A separate StateHistory table is unnecessary.
 - Jobs and their Steps are represented in ordered arrays. The Worker follows the saved Job order and the fixed Workflow definitions. No `next_job`, `next_step` or root `waiting_for` is required for the agreed initial model.
 - `steps` contains planned Workflow Step progress. An idle Step is not a StepRun. Set `step_run_id` when the Step actually executes. `StepRun` preserves all prior execution records; State references the current/relevant execution.
 - `outputs` references JobOutput IDs, never Approval/Quote/etc. IDs directly. Keep the actual reusable contents and business records in their own tables.
-- Use `outcome` only for conditional routing. While pending, it is null or absent; after successful evaluation of a branching Step, it records the routing result. Also save nullable `StepRun.outcome` for history.
-- The previous JSON contents are not recoverable from a version number. JobContext, StepRun, JobOutput, Approval and related records provide execution history; targeted audit logging is an open option if stronger historical evidence is needed.
+- Use `outcome` only for conditional routing. A completed branching Step records the routing result. Normal completion also records it on the StepRun. A verified correction preserves the original failed StepRun and its null outcome (section 9.4).
+
+**Implementation status.** The [State model](../packages/backend_core/db/models/state.py) and [migration 3472726fb279](../migrations/database/versions/3472726fb279_version_immutable_ticket_states.py) implement immutable versions. PostgreSQL locks the Ticket and checks that each insert supplies the next version. It rejects updates, deletes and truncation. Normal execution and [recovery](../packages/backend_core/repositories/recovery.py) use the [State repository](../packages/backend_core/repositories/state.py) to read the latest snapshot under the Ticket lock. First claim, acceptance of a wait response, Step start and Step finalisation each append a snapshot in the same transaction as their execution records. Claiming an already repaired running Job, lease renewal and Attempt finalisation preserve the current version.
 
 ### 6.1 Example State while waiting for quote acceptance
 
@@ -296,27 +369,27 @@ Illustrative booking Ticket T1. J1 and J2 are already created in this example. J
 
 ```json
 {
-  "ticket": {"id": "T1", "type": "Booking", "status": "open"},
+  "ticket": {"id": "T1", "type": "Booking", "status": "in_progress"},
   "jobs": [
     {
       "id": "J1", "workflow_id": "WF1", "job_context_id": "JC1",
       "status": "waiting",
       "steps": [
-        {"key": "validate_request", "status": "completed", "step_run_id": "SR1", "expected_output": null},
-        {"key": "assess_condition", "status": "completed", "step_run_id": "SR2", "expected_output": "condition_assessment"},
-        {"key": "generate_quote", "status": "completed", "step_run_id": "SR3", "expected_output": "quote"},
-        {"key": "send_quote", "status": "completed", "step_run_id": "SR4", "expected_output": null},
-        {"key": "customer_approval", "status": "waiting", "step_run_id": "SR5", "expected_output": "approval", "outcome": null}
+        {"key": "validate_request", "status": "completed", "step_run_id": "SR1"},
+        {"key": "assess_condition", "status": "completed", "step_run_id": "SR2"},
+        {"key": "generate_quote", "status": "completed", "step_run_id": "SR3"},
+        {"key": "send_quote", "status": "completed", "step_run_id": "SR4"},
+        {"key": "customer_approval", "status": "waiting", "step_run_id": "SR5", "outcome": null}
       ]
     },
     {
-      "id": "J2", "workflow_id": "WF2", "job_context_id": "JC2",
+      "id": "J2", "workflow_id": "WF2", "job_context_id": null,
       "status": "idle",
       "steps": [
-        {"key": "prepare_appointment", "status": "idle", "expected_output": "appointment"},
-        {"key": "request_payment", "status": "idle", "expected_output": "payment"},
-        {"key": "await_payment", "status": "idle", "expected_output": null},
-        {"key": "confirm_appointment", "status": "idle", "expected_output": "confirmed_appointment"}
+        {"key": "prepare_appointment", "status": "idle"},
+        {"key": "request_payment", "status": "idle"},
+        {"key": "await_payment", "status": "idle"},
+        {"key": "confirm_appointment", "status": "idle"}
       ]
     }
   ],
@@ -328,9 +401,7 @@ Illustrative booking Ticket T1. J1 and J2 are already created in this example. J
 }
 ```
 
-This is the `data` field of State ST1, not a new row for every status. When AP1 is approved, the Worker reloads ST1, provisions the existing Approval through OUT3 and resumes J1. It records a new StepRun SR6, sets the Step status to `completed` and its outcome to `approved`, then completes J1 and advances to J2. State ST1 stays the same record.
-
-The example uses singular `expected_output`, as in the agreed reference. Workflow can declare multiple outputs; the final State representation of multiple outputs and output key namespaces is still open.
+The short IDs stand for UUIDs. Flask records the decision on AP1 while this snapshot still shows J1 waiting. The Worker follows OUT3 to AP1, verifies the decision for quote Q1 and resumes the approval Step in a new Attempt with StepRun SR6. Later snapshots record the start and result of SR6. Only approval allows J2 to proceed after J1 succeeds and its Attempt ends.
 
 ## 7. Workflow — configuration and execution (agreed)
 
@@ -352,7 +423,9 @@ Ordinary Python functions handle deterministic rules, API calls, pricing, capaci
 
 ### 7.2 Input provisioning
 
-Hybrid provisioning is agreed: load shared JobContext once per JobAttempt, then load the additional required inputs for each Step. Use the saved context selection on resume; do not silently substitute newer policy versions. Check current business facts when they matter.
+At its first claim, each Job [selects context](../packages/backend_core/repositories/job_context.py) for all Steps in its pinned Workflow. A key is required if any Step requires it. For confirmed bookings the Worker requires the exact three rule IDs from the Ticket, even when those versions are inactive. Broken references prevent the claim. For other inputs, missing required keys or multiple active versions prevent the claim. The Worker saves the exact ContextItem links and the JobContext ID in the same transaction as the first JobAttempt and new State. Jobs without context inputs need no JobContext.
+
+Retries and resumptions reuse the original selection, including any absent optional inputs. Later Jobs select their own inputs when first claimed, respecting the same confirmed booking references. The Worker loads shared context once per JobAttempt and checks current business facts when each Step needs them.
 
 | Input `source` | Resolution |
 | --- | --- |
@@ -363,17 +436,17 @@ Hybrid provisioning is agreed: load shared JobContext once per JobAttempt, then 
 | `database` | Business records found through authorised, explicit references. |
 | `approval`, `input_request` | The requested decision or answer, possibly loaded through a JobOutput reference. |
 
-If a required input cannot be loaded or validated, do not run the handler with incomplete data. Wait, ask for information through a defined Step, or record a provisioning failure. Exact source paths, input schema validation and how later JobContext selections are made are open implementation details.
+If a required input cannot be loaded, stop before running the handler. Wait, ask for information through a defined Step, or record a provisioning failure. The [Worker input resolvers](../services/worker/README.md#step-inputs) cover all seven sources. They use the selected JobContext versions and recheck reserved responses on resumption. Business handlers validate the pinned context against their own schemas before using it or performing any side effects. File access needs an authorised reader.
 
 ### 7.3 Output handling
 
-A StepRun can produce zero, one or many JobOutputs. Output types are `value` (structured JSON), `reference` (generic record reference) and `file` (storage reference). For reference outputs, use a validated `target_type` + `target_id`, not separate nullable foreign key columns for every possible business entity. Prevent invalid, cross-customer or cross-Ticket references except for deliberately authorised business relationships. The stored result/reference is immutable; a replacement creates a new JobOutput. The target business record itself may change status.
+A StepRun can produce zero, one or many JobOutputs. Output types are `value` (structured JSON), `reference` (generic record reference) and `file` (storage reference). For reference outputs, validate `entity` and `id` in `value_json`. Prevent invalid, cross-customer or cross-Ticket references except for deliberately authorised business relationships. The stored result is immutable. A replacement creates a new JobOutput. The target business record itself may change status.
 
 `State.data.outputs` selects the relevant outputs. Example: `approval: OUT3` → JobOutput OUT3 → Approval AP1. An Approval output can exist while AP1 is pending; output existence alone does not mean its Step is complete. On resume, reuse OUT3/AP1. Do not create or send the same approval request again. For a newly issued quote, create a distinct Quote revision and a new Approval; never reuse acceptance of different terms.
 
 ### 7.4 Step and Job transitions
 
-**Job transitions (agreed):** TicketFlow executes Jobs sequentially in `State.data.jobs` order. Run the first unfinished Job only if its predecessors succeeded. A waiting, interrupted, failed or declined Job cannot activate the next Job. All required Jobs must succeed for successful Ticket completion. There is no separate Job transition configuration. The exact method of creating and ordering the initial Job plan is open.
+**Job transitions (agreed):** TicketFlow executes Jobs sequentially in `State.data.jobs` order. Run the first unfinished Job only if its predecessors succeeded. A waiting, interrupted, failed or declined Job cannot activate the next Job. All required Jobs must succeed for successful Ticket completion. There is no separate Job transition configuration. The pinned TicketType supplies the ordered Job plan at initialisation.
 
 **Step transitions (agreed):** JobFlow follows `Workflow.definition.steps` order by default. Ordinary successful completion moves to the next Step. A conditional Step can have a `transitions` map. A waiting Step pauses; technical failures follow a bounded recovery policy (details open). Complete the Job only after the required Steps and business success conditions are satisfied.
 
@@ -389,17 +462,19 @@ A StepRun can produce zero, one or many JobOutputs. Output types are `value` (st
     {"key": "approval", "source": "output", "required": false}
   ],
   "outputs": [{"key": "approval", "type": "reference", "entity": "Approval", "required": true}],
-  "transitions": {"approved": "$next", "rejected": "$declined"}
+  "transitions": {"approved": "$next", "declined": "$declined"}
 }
 ```
 
 `$next` means proceed to the next Step or successful Job completion at the end. `$declined` means stop the Job without business success and do not activate the next Job. `$` is our reserved instruction prefix, not JSON or CrewAI syntax. Named Step targets are reserved for supported and validated conditional routes; backward loops, optional skipping and parallelism are deferred for this MVP. Do not interpret an unknown outcome or target as success. Exact unsuccessful Ticket statuses and alternative business paths need definition.
 
-Execution `status` is different from routing `outcome`. A Step can successfully process a rejection (`status: completed`, `outcome: rejected`) while the Job's requested business outcome is not achieved. Save State and StepRun outcome together; derive approval outcomes from the real Approval record, not AI guesses.
+Execution `status` is different from routing `outcome`. When a customer declines a Quote, the Step completes with `status: completed` and `outcome: declined`. Save State and StepRun outcome together. The [approval handler](../services/worker/README.md#customer-quote-approval) uses the decision recorded on the Approval for that Quote revision.
 
 ### 7.5 Consolidated illustrative Workflow definitions
 
 These definitions carry forward the existing v0.7 booking example. They are application configuration, not native CrewAI definitions. Input resolver details and the full-payment/hold policy are illustrative.
+
+The older WF1 example below predates the [three validation outcomes](../services/worker/README.md#booking-request-validation). The [current draft](../infra/local/workflows/prepare_quote.json) includes [owner review](../services/worker/README.md#owner-review) before pricing. An owner decision applies to the booking request. Customer acceptance applies to a specific Quote.
 
 **WF1 — Prepare quote (version 1)**
 
@@ -415,12 +490,12 @@ These definitions carry forward the existing v0.7 booking example. They are appl
     {"key":"send_quote","name":"Send quote","type":"function","handler":"send_quote",
      "inputs":[{"key":"quote","source":"output","required":true},{"key":"customer","source":"database","required":true}],"outputs":[]},
     {"key":"customer_approval","name":"Customer approval","type":"approval","handler":"request_quote_approval",
-     "inputs":[{"key":"quote","source":"output","required":true},{"key":"customer","source":"database","required":true},{"key":"approval","source":"output","required":false}],"outputs":[{"key":"approval","type":"reference","entity":"Approval","required":true}],"transitions":{"approved":"$next","rejected":"$declined"}}
+     "inputs":[{"key":"quote","source":"output","required":true},{"key":"customer","source":"database","required":true},{"key":"approval","source":"output","required":false}],"outputs":[{"key":"approval","type":"reference","entity":"Approval","required":true}],"transitions":{"approved":"$next","declined":"$declined"}}
   ]
 }
 ```
 
-The optional `approval` input is absent on the first run; on resume, resolve the existing OUT3 → AP1 and confirm that it targets Q1. An owner-review or missing-information route may be needed before sending a quote. This example is the normal success path; those additional Steps and their routing are not yet final. The assessment handler can use a structured questionnaire/owner review in an early implementation rather than requiring automated image assessment for MVP.
+The optional `approval` input is absent on the first run. On resume, resolve the existing OUT3 → AP1 and confirm that it targets Q1. When manual assessment is required, the Worker tracks the earlier owner decision separately through `owner_approval`.
 
 **WF2 — Arrange appointment (version 1)**
 
@@ -450,7 +525,7 @@ The illustrative customer C1 requests two regular bathrooms at Property P1 throu
 | J2 / WF2 | Arrange appointment; JC2 selects CI3 booking policy and CI4 availability rules. |
 | Q1 / AP1 | Exact issued quote and customer approval of Q1. |
 | A1 / PM1 | One-off appointment created by T1; payment of 14900 AUD minor units; recurring service/revision IDs null. |
-| ST1 | One mutable State row belonging to T1. |
+| T1 State versions | Each snapshot preserves the same ordered J1 and J2 plan. |
 
 | Attempt | StepRuns | Outcome |
 | --- | --- | --- |
@@ -468,7 +543,7 @@ The illustrative customer C1 requests two regular bathrooms at Property P1 throu
 | OUT5 | J2 / SR8 | `payment` | Payment PM1 |
 | OUT6 | J2 / SR11 | `confirmed_appointment` | Appointment A1 |
 
-OUT4 and OUT6 reference the same appointment but are results of different Steps. A1's own status is authoritative for the appointment. On completion, ST1's output map also contains appointment=OUT4, payment=OUT5 and confirmed_appointment=OUT6; its Ticket and both Jobs are completed. State updates increase the version, not the row count.
+OUT4 and OUT6 reference the same appointment but are results of different Steps. A1's own status is authoritative for the appointment. The final snapshot includes appointment=OUT4, payment=OUT5 and confirmed_appointment=OUT6. Both Jobs have completed and the Ticket is closed with reason `completed`.
 
 ## 8. Recurring service — agreed model and proposed behaviour
 
@@ -542,30 +617,83 @@ The automatic generation process is expected to integrate with the existing Tick
 
 ## 9. Worker execution and reliability
 
-### 9.1 Proposed Worker contract
+### 9.1 Job eligibility for normal execution and resumption (proposed)
 
-```python
-# Conceptual pseudocode, not built-in CrewAI functions or runnable code.
-state = load_or_create_state_once(ticket_id)
-while True:
-    job = determine_eligible_job(state)  # first unfinished, predecessors successful
-    if job is None:
-        return
-    attempt, state = claim_job_attempt(job.id, state.version)
-    # Reload committed State; claim must reserve exclusive execution.
-    result = run_job_flow(attempt, state)  # pinned Workflow, shared context
-    state = load_state(ticket_id)
-    if result != "completed" or state.data["ticket"]["status"] == "completed":
-        return
-```
+TicketFlow considers Jobs in saved order. JobFlowManager can claim a new execution Attempt only when **all common checks pass and exactly one entry condition matches**. Eligibility is a decision made from current facts. It can change while the State version stays the same.
 
-Within JobFlow: load the selected Workflow and JobContext; inspect the current Step progress and transition outcome; create a StepRun; provision Step inputs; run the registered handler; validate outputs; save changes and progress; continue, yield or end. Fresh Flow invocations may resume work from the saved application State. CrewAI `self.state` is temporary runtime data, not another durable business State. Routing must be deterministic and validated, with AI limited to defined tasks.
+#### Ticket creation and lifecycle
+
+- [TicketService.create_ticket](../packages/backend_core/services/ticket_service.py) saves an authorised request in the caller's transaction. The caller selects the permitted type and supplies trusted references and a scoped request key. Matching retries return the original Ticket, even after a type version changes. A conflicting use of the same key fails.
+- [TicketRepository.initialise_ticket](../packages/backend_core/repositories/ticket.py) locks the unblocked Ticket and validates the pinned [Job plan](../packages/backend_core/schemas/ticket.py). Each item in `job_plan.jobs` has a name and an exact Workflow UUID. The repository creates all Jobs in array order with keys `plan:0`, `plan:1` and so on, together with open State version 1. Jobs and Steps start idle. Repeating initialisation returns the current snapshot.
+- [JobDiscoveryRepository.discover_tickets](../packages/backend_core/repositories/job_discovery.py) returns candidates for initialisation, execution and finalisation. The caller must confirm each action in a fresh transaction. No Ticket lease is needed.
+- After confirmed release of the last Attempt, `finalise_ticket` verifies the saved route and history before appending one closed snapshot. A successful sequence closes as `completed`. A terminal business decline closes as `declined` and leaves later Jobs idle. Cancellation and inability to complete require a trusted decision check under the Ticket lock. A technical failure alone never closes the Ticket.
+
+#### Common checks for a new Attempt
+
+1. Lock the Ticket and read its latest committed State. Require the expected version and `Ticket.execution_block` equal to SQL NULL. Only the first Job of an untouched `open` Ticket at version 1 can start before the Ticket is `in_progress`. Initialise a new Ticket before assessing its Jobs. Stop on partial initialisation or invalid State.
+2. Validate the ordered Jobs, pinned Workflows, saved outcomes and selected StepRuns and outputs against the persisted records. Consider only the first unfinished Job. Every predecessor must have succeeded and released ownership. A completed Job with outcome `declined` ends the sequence. Later Jobs must remain untouched.
+3. Check execution history across the entire Ticket. No JobAttempt or StepRun may remain unfinished. A live owner keeps control. Expired ownership requires cleanup, including when a stopping result is already saved. Inconsistent history requires investigation.
+4. Confirm the pinned route has work that is safe to perform. Recheck any business conditions required for entry, including the exact decision, input or payment associated with a wait. An unresolved external effect prevents replay.
+
+#### Entry conditions
+
+| Decision | Required evidence | First work in the new Attempt |
+| --- | --- | --- |
+| Start | The Job and all its Steps are `idle`, with no execution history for this Job. | Run the first eligible Step in the pinned Workflow. |
+| Resume after a business wait | The Job and selected Step are `waiting`. The selected StepRun yielded, the previous Attempt ended and a valid response now satisfies this exact wait. | Re-enter the waiting Step with a new StepRun. Reuse the original request and outputs. This consumes no recovery budget. |
+| Resume after repair | The Job is `running`, its next eligible Step is `idle` and the latest interrupted Attempt has a matching resolution under section 9.5. Any delay has elapsed and the policy, budget and evidence permit continuation. | Follow the saved route from the last verified result. For a retry, reuse the original request and operation identity. |
+
+If no condition matches, leave the Job unclaimed. A pending response keeps the Job waiting. A failed Job requires an explicit resolution. A `running` Job without a live owner needs a verified resolution before it can resume. A completed Job never needs a new Attempt merely to release old ownership.
+
+**Business waits.** A timely owner decision on the unchanged booking resumes its review Step. An authorised customer approval or decline for the exact quote revision makes the approval Step eligible to process the decision. Only approval permits the booking to proceed. A validated response must belong to the selected InputRequest. A verified payment resumes `await_payment` using the existing Payment. Recheck the appointment hold before confirmation. Duplicate notifications, a pending payment or an approval for a superseded quote cannot authorise another execution. If recovery only closed an abandoned Attempt after a wait was saved, the ordinary wait rules still apply.
+
+#### Claim and continuation
+
+Discovery and notifications identify candidates. JobFlowManager repeats the checks under the Ticket lock, reserves the exact wait response if applicable and creates the next numbered JobAttempt with a fresh lease in the same transaction. The new Attempt supersedes any claim based on the previous Attempt, even at the same State version. Commit and confirm lease renewal before invoking JobFlow. A competing Worker must reassess after acquiring the lock. If the commit result is uncertain, confirm the exact Attempt and live ownership before running any handler.
+
+Within a live Attempt, the same Worker continues without another claim. JobFlow uses one routing loop for all three entries. It follows the pinned Workflow and committed progress. A resumed wait permits re-entry only at the selected waiting Step. A running Step alone never permits redispatch.
+
+StepExecutionService checks the live execution lease and token, absence of a block, current version and Step eligibility before starting a StepRun. It commits the start before invoking the handler, then commits the result, outputs and next snapshot together. [Business handlers](../services/worker/README.md#business-handlers) receive resolved inputs and an immutable StepIdentity. Shared services are bound at Worker startup. Recheck mutable business facts before acting. The next routing decision uses the committed snapshot.
+
+On `waiting`, `completed` or definitive `failed` progress, end the Attempt as `yielded`, `completed` or `failed` respectively. Only consider a successor after a successful result and confirmed release. If ownership is lost, stop new work and leave unfinished execution for recovery.
+
+**Current Job discovery.** [JobFlowManager.discover_jobs](../services/worker/src/managers/job_flow_manager.py) reads a consistent, read-only [page of Tickets](../packages/backend_core/repositories/job_discovery.py) in Ticket ID order. It considers the first unfinished Job in the latest State of each unblocked `open` or `in_progress` Ticket. Active and expired unfinished Attempts both prevent discovery. A business wait needs a matching response. A repaired Job needs the latest resolution and the same evidence, retry policy and timing checks used by claiming.
+
+Call `manager.discover_jobs(limit=50, after_ticket_id=cursor)` with an initial cursor of `None`. The limit counts Tickets inspected. Continue with `page.next_after_ticket_id` even if `page.candidates` is empty, until the cursor is `None`. Each candidate contains the arguments for `manager.run_job(**candidate)`. Discovery ends its transaction before returning and reserves nothing. If a claim is stale, rediscover current progress.
+
+**Current claim implementation.** [JobAttemptRepository.claim_job](../packages/backend_core/repositories/job_attempt.py) accepts the expected State version for every claim. Resumption also requires `expected_previous_attempt_id`. The [claim checks](../packages/backend_core/repositories/claim.py) replay the pinned route and verify the execution history under the Ticket lock.
+
+- A first claim creates Attempt 1 and changes the Job to `running`. When starting an open Ticket, this same transaction changes its status to `in_progress` in State version 2.
+- A business wait requires `wait_response_id`. Supported evidence includes the recorded decision for the current Quote, a response to the selected InputRequest and a successful charge for the selected Payment and Appointment. The claim reserves that response by creating the next Attempt and appending a snapshot with the Job `running` and only the waiting Step reset to `idle`. The prior snapshot preserves the yielded StepRun ID. The [JobFlow router](../services/worker/src/flows/job_flow.py) can then select the same Step through normal routing. If the new Attempt expires before Step start, the next claim must verify the original reservation and response again after ownership repair.
+- An already repaired Job requires a verified resolution on the latest interrupted Attempt. The claim preserves its State version. Automatic retries require the pinned policy, delay, remaining Step budget and the registered handler's retry capability. Claims relying on a reconciliation Ticket stay blocked until the caller provides a trusted verifier for its evidence.
+
+The repository flushes the Attempt and any new snapshot together. The caller owns commit and rollback.
+
+**Current JobFlow implementation.** [JobFlow](../services/worker/src/flows/job_flow.py) starts from a committed claim. [StepExecutionService](../services/worker/src/services/step_execution.py) reloads the pinned Workflow and latest State for that live Attempt, commits each StepRun start before invoking the handler and returns the committed result snapshot for routing. A fresh Flow can continue between Steps without repeating completed work. A Step still marked `running` requires recovery. The returned `JobResult.state_version` identifies the snapshot to check when ending the Attempt.
+
+**Current JobFlowManager implementation.** [JobFlowManager.run_job](../services/worker/src/managers/job_flow_manager.py) runs one candidate using its Ticket ID, Job ID, expected State version and any required resumption evidence. It commits the claim, waits for [lease renewal](../services/worker/src/services/lease_renewal.py) to confirm ownership and starts JobFlow. It stops renewal before finalising the Attempt against the returned State version. A normal result is returned only after the finalisation commits. A `recovery_required` result leaves the Attempt open.
+
+If ownership is lost or execution raises, the manager stops renewal and propagates the error. An unconfirmed claim or finalisation commit raises `JobAttemptCommitError`. Inspect the persisted Attempt before any further action. The manager never retries or starts a successor itself.
+
+**Current TicketFlow implementation.** [TicketFlow](../services/worker/src/flows/ticket_flow.py) takes a Ticket ID and a JobFlowManager. It reads the current action for that Ticket and passes the exact claim arguments to `run_job`. After confirmed success it immediately checks the same Ticket again. A fresh Flow can resume a wait, continue after repair or request outstanding closure without repeating successful Jobs. A decline requests closure and prevents successors. Waiting, failure and recovery stop the Flow. A stale claim or lack of eligible work returns `no_work`. [`TicketResult.disposition`](../services/worker/src/schemas.py) communicates the runtime decision to the caller. The persisted `TicketProgress.status` remains one of `open`, `in_progress` or `closed`. Initialisation and finalisation writes belong to TicketFlowManager.
+
+**Current TicketFlowManager implementation.** [TicketFlowManager](../services/worker/src/managers/ticket_flow_manager.py) wraps the existing JobFlowManager. `discover_tickets` returns a read-only page of candidates. Pass each Ticket ID to `run_ticket` to check current eligibility. For a new Ticket the manager commits the Jobs and open State together, then starts a fresh TicketFlow immediately. For a finalisation request it rechecks the State version and history under the Ticket lock. It returns `closed` with the committed version and reason only after the write succeeds. A restart can finish pending closure without running completed Jobs again. No Ticket transaction stays open during Job execution.
+
+**Current polling implementation.** Each [Worker](../services/worker/src/worker.py) sweep runs [recovery discovery](#recovery-discovery) first, then calls `TicketFlowManager.discover_tickets` from the beginning. Both passes follow their own cursors through every page, including empty pages. Only normal Ticket discovery sends a Ticket to `run_ticket`. A single sweep can repair a Job, resume it, run successive eligible Jobs and commit closure. A stale claim returns `no_work`. Shutdown lets the active recovery transaction or Job finish and prevents new work.
+
+The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The registry includes `validate_request`, [request_owner_approval](../services/worker/README.md#owner-review), [generate_quote](../services/worker/README.md#draft-quote-generation) and [request_quote_approval](../services/worker/README.md#customer-quote-approval). Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
+
+#### Planned Worker change after end-to-end testing
+
+Use PGMQ and PostgreSQL `LISTEN`/`NOTIFY` so an idle Worker can resume a Ticket as soon as a customer or owner decision commits. In the same transaction as the [approval decision](../packages/backend_core/services/approval_service.py), enqueue the Ticket ID in PGMQ and signal the Worker. On notification or startup, drain the queue and recheck eligibility through the existing [Worker](../services/worker/src/worker.py) execution path. Keep periodic polling for missed signals, delayed retries and recovery.
+
+Verify that a committed decision wakes an idle Worker before its next scheduled poll, a rollback publishes nothing, and a restart or duplicate delivery cannot repeat a completed Step. Also test a decision arriving before the Worker saves the waiting State.
 
 ### 9.2 Consistency and recovery requirements
 
-- Build initial State once with a unique `ticket_id`. The initial ordered Job plan and creation owner are still open (see section 13). Do not assume an empty Job list is successful completion.
-- Initially allow one active JobAttempt per Ticket. Different Tickets may run concurrently. Claim with a bounded lease, recover expired ownership and prevent an old Worker from publishing after losing ownership. Exact claim implementation remains open.
-- Update State using a version check, e.g. only when the stored version matches the version read; on a stale version reload and evaluate again. Commit business results, execution status, JobOutput and State together where they are in the same database.
+- Initialise all planned Jobs and State version 1 together once per Ticket. An empty Job list cannot establish successful completion.
+- Initially allow one active JobAttempt per Ticket. Different Tickets may run concurrently. Claim with a bounded lease, recover expired ownership and prevent an old Worker from publishing after losing ownership.
+- Apply the snapshot rules in section 6 to every writer. Reload the latest committed snapshot on restart. CrewAI runtime state is temporary.
 - Every external side effect needs a stable operation identity across retries. A StepRun retry is a new log record; it is not a new payment, appointment or notification. Verify uncertain provider effects before repeating them.
 - Deduplicate and verify provider callbacks; handle events that arrive before the Worker saves a wait. A payment provider operation is not part of the local database transaction: use durable request identity, record outcomes and reconcile uncertainty.
 - Waiting work must become discoverable once approval/input/payment is available. Discover uninitialized Tickets, eligible unfinished Jobs, waiting Steps whose conditions are met, scheduled due work and abandoned execution. Do not rely on an always-running Flow.
@@ -578,15 +706,105 @@ Within JobFlow: load the selected Workflow and JobContext; inspect the current S
 | --- | --- |
 | `create_ticket(...)` | Authorise and save an original request using a stable request identity. |
 | `get_ready_tickets()` / `claim_ticket_work(...)` | Discover and reserve eligible work. |
-| `load_state(ticket_id)` / `create_state_once(...)` | Read or initialize the single State row. |
+| `load_state(ticket_id)` / `create_state_once(...)` | Read the latest committed snapshot or initialise version 1. |
 | `load_attempt_bundle(...)` | Load Job, Workflow, context references and current State. |
 | `get_job_context(...)` / `provision_inputs(...)` | Retrieve/validate shared and Step-specific inputs. |
-| `complete_step(...)` / `update_ticket_state(...)` | Commit results and progress with version/ownership checks. |
+| `complete_step(...)` / `append_ticket_state(...)` | Commit results and a new snapshot with version and ownership checks. |
 | `record_quote_decision(...)` / `record_verified_payment(...)` | Record business facts and make waiting Steps discoverable. |
 | `generate_due_appointments(...)` | Proposed recurrence entry point; validate lifecycle, terms, occurrence identity and capacity before creating visits. |
 | `recover_expired_attempts(...)` | Recover abandoned execution, reconcile uncertain effects. |
 
 These are interface ideas, not final REST paths or SQL function signatures. Read-only views can assemble information; database transactions/functions can enforce atomic writes. Flask and the Worker share SQLAlchemy 2 repositories and Python application operations; the database remains the authority for transactional constraints. Use a shared business operation for Joy on the website, future conversational integrations and scheduled actions so they obey the same rules. The Flask API exposes documented contracts validated by Pydantic; the web client validates them with Zod.
+
+### 9.4 State and execution history after recovery (proposed)
+
+For a Job that can resume immediately after repair, leave the **Job `running` and the next eligible Step `idle`**. The Job has already started. Its pinned Workflow and saved outcomes determine which Step comes next. `ready` is a routing decision. Only a live execution lease gives a Worker authority to act.
+
+#### Valid combinations before a new claim
+
+First inspect durable records under the Ticket lock, including the result of any uncertain commit. Confirm lease expiry before closing an abandoned JobAttempt as `failed` with an end time and diagnostics. Close any interrupted running StepRun the same way. Preserve every already-ended run, earlier snapshot, completed or skipped Step, recorded outcome and valid output. Never turn a saved result into a retry.
+
+| Situation | Job in latest State | Relevant Step in latest State | Execution history and next action |
+| --- | --- | --- | --- |
+| Safe to continue before the first Step or between Steps | `running` | Next eligible Step stays `idle` | No unfinished run. Preserve the same snapshot and authorise continuation at the saved boundary. |
+| Interrupted Step is safe and authorised to retry | `running` | Same Step becomes `idle` | Append a corrected snapshot with `step_run_id = null` and `outcome = null`. The failed source run remains in history. Only this Step can be retried. |
+| Verified completion with more work | `running` | Interrupted Step becomes `completed`. The next Step on the pinned route is `idle`. | Publish the verified result once, including selected outputs and any skipped Steps. Resume at the next eligible Step. |
+| Saved or verified terminal result | `completed` | Last executed Step is `completed` | Preserve the selected run and verified business outcome. No new Attempt for this Job. A `declined` Job outcome prevents later Jobs from starting. |
+| Saved business wait | `waiting` | `waiting` | Keep the selected `yielded` run and its outputs. Only the matching response can resume the wait under section 9.1. |
+| Saved definitive failure | `failed` | `failed` | Keep the selected failed run and diagnostics. Explicit resolution is required before further work. |
+| Effect remains uncertain or replay is unsafe | `running` | Interrupted Step stays `running` | Keep the failed source run selected and the matching execution block in place. No normal execution. |
+| Continuation delayed, disallowed or awaiting owner review | `running` | Preserve the last committed progress | Retain the block until resolved. Even an idle next Step cannot run while the Ticket is blocked. |
+
+If the crash only interrupted Attempt release after a saved completion, wait or failure, close the expired Attempt alone. Leave the State version unchanged. Never reopen a closed Ticket.
+
+#### Evidence and ownership
+
+- **Safe retry.** Require the pinned policy, handler capability and remaining budget. For a retry-safe handler, verify that replay is safe even if the old call is still in flight. Where reconciliation is required, establish that no effect occurred and no delayed effect can still occur. Retain the original operation identity and request. A timeout or a failed run alone proves neither condition.
+- **Verified completion.** Keep the original failed StepRun and diagnostics. A corrected State may mark the Step completed and select that run only when its JobAttempt records confirmed completion for the exact run and the reconciliation Ticket supplies matching evidence. Validate the full result, required outputs and routing outcome against the pinned Workflow. Reuse matching outputs or save verified original outputs once with the original run as producer. Keep the block if any required fact is missing.
+- **Normal execution.** JobFlowManager rechecks section 9.1 under the Ticket lock. Verify the latest Attempt and its resolution even when the State version is unchanged. An idle Step with prior runs needs proof of a safe retry. Normal execution creates the next Attempt and starts the business StepRun.
+
+**Example.** AT1 expires during `generate_quote` at SR2 in V5. A safe retry leaves the Job running and the Step idle in V6. AT1 and SR2 stay failed. If AT2 expires before starting a run, V6 stays current. Resolve AT2 separately and recheck the original AT1/SR2 retry decision. If recovery verifies that SR2 already produced the quote, record completion and its output instead of generating another quote.
+
+### 9.5 Simplified recovery and database review
+
+**Agreed direction.** Recovery fixes interrupted execution. JobFlow runs business Steps. Record the final resolution once on the interrupted JobAttempt. Use a separate reconciliation Ticket when the system or an authorised owner needs to investigate an uncertain result. This design needs no JobHandoff, RecoveryAttempt or StateHistory table and no `recovery_action_id` in State.
+
+#### Database changes for the Worker refactor
+
+Only the first three rows require structural changes. The 22 entities in section 5 are a logical baseline. The ORM now registers 28 tables.
+
+| Model | Change |
+| --- | --- |
+| [JobAttempt](../packages/backend_core/db/models/job_attempt.py) | Revision `2f5169d95e06` adds nullable JSONB `recovery_json`. Revision `8482c6e65778` removes `purpose` and `ck_job_attempts_purpose`. Downgrade restores `reconciliation` for linked RecoveryAction targets and defaults all other attempts to `execution`. |
+| [State](../packages/backend_core/db/models/state.py) | Revision `3472726fb279` replaces `uq_states_ticket_id` with `uq_states_ticket_version` on `(ticket_id, version)`. The JSON shape stays unchanged. Section 6 describes how the Worker reads and appends snapshots. |
+| RecoveryAction | The model is retired. [Revision `636df00f59ee`](../migrations/database/versions/636df00f59ee_drop_recovery_actions.py) drops `neatjoy.recovery_actions` only when empty. Downgrade recreates the empty table with its original constraints, indexes, grants and access policy. |
+| [Ticket](../packages/backend_core/db/models/ticket.py) | [ExecutionBlock](../packages/backend_core/schemas/execution_block.py) accepts an optional `not_before` at or after `created_at`. Omit it when there is no delay. Reaching that time leaves the Ticket blocked until recovery clears it. Use `request_json` and unique `request_key` for reconciliation. |
+| [TicketType](../packages/backend_core/db/models/ticket_type.py) and [Workflow](../packages/backend_core/db/models/workflow.py) | Configure the reconciliation Ticket type, Job plan and pinned Workflow as data. Use the same definition for automatic and owner requests. |
+| Job, [StepRun](../packages/backend_core/db/models/step_run.py) and [JobOutput](../packages/backend_core/db/models/job_output.py) | Keep their structures. Update history and output validation for the verified completion in section 9.4. |
+
+#### Where recovery history lives
+
+**Direct repair.** Store one [RecoveryResolution](../packages/backend_core/schemas/recovery_resolution.py) on the original failed Attempt. Leave `recovery_json` SQL NULL until the issue is resolved. For example, releasing an expired lease between Steps requires no StepRun or reconciliation Ticket.
+
+```json
+{
+  "resolution": "expired_ownership_released",
+  "resolved_at": "2026-12-20T10:10:00Z",
+  "resolved_by": "system"
+}
+```
+
+Both `step_retry_allowed` and `confirmed_completed` require `source_step_run_id`. Include `reconciliation_ticket_id` for an investigated retry and always for confirmed completion. A finding of `confirmed_no_effect` still requires the retry checks in section 9.4. Use a nonblank `resolved_by` and a timezone-aware `resolved_at`. Both JSON contracts store timestamps in UTC. Preserve `error_json` and log unsuccessful internal repair attempts separately.
+
+**Reconciliation.** The original Ticket T1 stays blocked while the reconciliation Ticket T2 investigates. Store the original Ticket, Job, Attempt, StepRun, exact block ID and initiator in T2's request. Deduplicate requests using a stable key such as `reconciliation:<block_id>`. T2 uses normal execution and has its own State, JobAttempts, StepRuns and evidence. A manual block requires an authorised owner request. Reuse T2 for additional evidence and escalate unresolved failures without spawning a chain of Tickets.
+
+[TicketService.create_reconciliation_ticket](../packages/backend_core/services/ticket_service.py) accepts the original Ticket ID and expected block ID. The backend selects `system` or `owner`. Owner requests require a verified owner ID and a trusted local `verify_owner(session, owner_id, ticket_id)` check, including on replay. The service locks T1, validates the interruption and builds the [request](../packages/backend_core/schemas/reconciliation.py) from persisted records. The first initiator and pinned Ticket type remain unchanged on replay. The [local setup script](../infra/local/reconciliation.sql) configures one investigation Job.
+
+**Apply the decision once.** Collect external evidence outside the transaction. Lock the affected Tickets in a consistent order and recheck ownership, the exact block, original operation and current progress. Commit the resolution on T1's interrupted Attempt, any verified outputs, any corrected State and clearance of that exact block together. A duplicate must return the existing result or stop if superseded. T2 finishing alone cannot unblock T1. A confirmed absence of an effect still requires the safe retry checks in section 9.4.
+
+#### Recovery discovery
+
+Call [JobRecoveryService.discover_candidates](../services/worker/src/services/job_recovery.py) in a short read transaction with a positive `limit` and an initial `after_ticket_id` of `None`. The [repository](../packages/backend_core/repositories/recovery.py) returns at most one candidate per Ticket in ID order. Follow `next_after_ticket_id` until it is `None`, even when a page is empty.
+
+- An unblocked Ticket with an unfinished JobAttempt whose lease has expired can require cleanup, including after a saved result. A live lease prevents discovery.
+- An `open` or `in_progress` Ticket with no unfinished Attempt can have a due `retry` or `reconcile` block. PostgreSQL time must reach `not_before` or, when omitted, `created_at`. Manual, malformed and unidentified blocks stay on hold.
+
+Discovery takes no row locks and changes no records. The Worker closes each page transaction and calls `JobRecoveryService.recover_candidate` in a fresh transaction for each candidate. Before changing anything, the service rechecks the Attempt or block ID and current evidence under the Ticket lock. A competing repair or renewed lease makes the candidate stale. A failed repair rolls back independently. Existing manual holds and retry blocks without a source StepRun stay in place. Discovery skips blocks with an existing reconciliation Ticket.
+
+#### Interrupted Step recovery
+
+The polling loop supplies `HandlerRegistry.supports_retry` to `JobRecoveryService`. A direct call to `finalise_expired_attempt_with_running_step` uses the same locked checks and also requires the Ticket ID, Attempt ID and expected State version. Recovery closes the original Attempt and StepRun as `failed` with `lease_expired` diagnostics. The pinned Workflow determines what happens next.
+
+- A `retry` Step requires an explicitly retry-safe handler and remaining `max_retries`. A missing or unsafe handler, exhausted limit, manual policy or unrepresentable delay leaves a manual block. For a `reconcile` Step, the Worker records the hold and requests T2 in the same transaction. A missing active Ticket type leaves the hold in place for a later sweep. Disabling automatic reconciliation or interrupting the investigation itself sends the case to manual review.
+- A zero delay permits repair in the same transaction. For a positive `retry_delay_seconds`, the retry block stores `not_before` measured from the failed StepRun's end time. When discovery finds a due block, call `resolve_step_retry(ticket_id=..., block_id=...)` in a fresh transaction. Both paths recheck the exact block, source, ownership, policy, handler, budget and PostgreSQL time before release.
+- A successful repair records `step_retry_allowed` and the failed `source_step_run_id` on the original Attempt. It appends a State version resetting only that Step to `idle` and clears the block atomically. Normal execution rechecks eligibility and any reserved response before creating the next Attempt and StepRun with the original operation key.
+
+#### Migration and verification
+
+- Keep existing Alembic history. The State upgrade preserves each current row's ID, Ticket, version, data and creation time. It drops `updated_at` and its trigger and limits the application role to reading and inserting snapshots. Earlier overwritten versions cannot be reconstructed. Downgrade requires at most one snapshot per Ticket and restores `updated_at` from `created_at`.
+- Keep the policies `retry`, `reconcile` and `manual`. Use the current block for scheduling, the original Attempt's resolution for Job recovery limits and T2's investigation history for reconciliation limits. For Step retries, count a new committed StepRun following a failed run of the same operation with a verified retry decision. Exclude ordinary waits, duplicate notifications and crashes before Step start.
+- **Current Worker.** [JobRecoveryService](../services/worker/src/services/job_recovery.py) handles expired ownership and interrupted Step retries under the Ticket lock. Before or between Steps, or after a saved result, it records `lease_expired` and `expired_ownership_released` on the original failed Attempt. State, StepRuns and outputs stay unchanged in that case. Normal polling runs [investigations](../services/worker/src/services/reconciliation.py) on T2. Each probe has a separate StepRun and private `reconciliation_result` JobOutput. Inconclusive and failed probes can yield until the stored `not_before` time. Unverified results or exhausted limits require review. The [reconciliation repository](../packages/backend_core/repositories/reconciliation.py) saves a verified repair on T1 with T2's Step result in one transaction. Later discovery, claims and closure recheck the saved evidence. Each business integration must supply a read-only probe and independent evidence verifier.
+- **Before deployment.** Verify recovery counts across repeated crashes at one version. Before retiring any legacy rows, preserve outstanding delays, used budgets and historical evidence, including reconciliation target links needed for a rollback of `8482c6e65778`. Resolve or safely transfer active investigations.
 
 ## 10. Website and dashboard requirements
 
@@ -628,13 +846,23 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 | Database and migrations | Apply reviewed Alembic migrations to a clean local database and an upgrade fixture; verify ORM mappings, database constraints and access policies. Confirm migration history excludes Supabase-managed schemas. |
 | Web journeys | Playwright covers a quote request and acceptance in Joy, one-off and recurring booking, service management through Joy from the relevant MyCleaning record, and owner exception handling. Use test data and sandbox or mock payments. |
 | MyCleaning sign-in | Sign-in starts in Joy. Successful email verification starts a session for the correct `Customer.id`. Repeat sign-in reaches the same customer record. Failed or expired verification leaves private records inaccessible. |
-| First booking | One Ticket, one State, ordered Jobs, accepted quote, confirmed appointment and correct payment outcome. |
-| Approval wait/resume | Worker yields; restart loads same State; reuses AP1/OUT3; does not send a second approval. |
-| Rejection | Step records outcome `rejected`; no appointment Job starts. |
+| First booking | One Ticket has ordered Jobs and immutable State versions. Verify the accepted quote, confirmed appointment and payment outcome. |
+| Owner review | Wait for a decision on the original booking. An owner decline stops quoting. An approval permits pricing only with an exact pinned rate. Missing rates produce no Quote. Customer acceptance remains a separate decision. |
+| Approval wait/resume | An unanswered AP1 leaves J1 waiting. An authorised decision recorded before or after the wait commit allows one resume using OUT3 and AP1, including after restart. No second approval is sent. |
+| Stale response | A decision for an earlier quote revision or a response to a different InputRequest cannot resume the selected Step. |
+| Customer declines | The Step records `declined` and the appointment Job stays idle. |
 | Payment wait/resume | Verified payment wakes existing Job; no repeated charge; expired hold handled without false confirmation. |
 | Failed/unknown outcome | Later Job is blocked; unknown transition fails safely; owner can see the error. |
-| Worker interruption | New Attempt resumes from current saved State; reconcile a possibly completed external operation before retry. |
-| Concurrent Workers/events | Unique State, exclusive claim, version checks and callback deduplication prevent conflicting progress. |
+| Worker interruption | An expired lease blocks a new claim until recovery resolves ownership. Preserve saved stopping results and verify uncertain effects before retrying. |
+| Safe retry after repair | The latest snapshot selects no run for the idle Step. Two Workers observe the same resolution. Only one claims the Job and starts a new run with the original operation identity. The failed run remains intact. |
+| Verified or uncertain payment | Verified completion publishes the correct Payment reference once and skips the charge. A pending, partial or inconclusive result retains the block and prevents another charge. |
+| Direct repair | Preserve the failed Attempt and its diagnostics. Record one resolution on it and clear only its matching block. A rollback leaves the block in place. |
+| Repeated interruption at one version | Resolve the newly expired Attempt separately. Preserve the original retry evidence. Only a committed retry StepRun consumes a Step retry. |
+| Reconciliation Ticket | Automatic and owner requests for the same block produce one T2. A late T2 result cannot release a replacement block. A crash after applying a result cannot duplicate T1's outputs. |
+| Verified completion history | A completed Step selecting a failed run requires the matching resolution and verified T2 evidence. T1's output belongs to its original run. No new T1 Attempt or StepRun is created by reconciliation. |
+| Uncertain claim commit | Reload the exact Attempt and verify live ownership before continuing. A rolled-back claim leaves no new Attempt. A committed claim cannot create another owner. |
+| Concurrent Workers/events | Two Workers observe the same ready wait. Only one claims it, even if the State version has not changed. Duplicate events cannot repeat a Step or charge. |
+| State history | A stale write cannot append a conflicting version. A failed transaction leaves the prior snapshot current and rolls back its associated execution changes. |
 | Booking conflict | Two simultaneous requests cannot reserve overlapping capacity; owner can resolve alternative slots. |
 | Recurring setup | Accepted terms produce one Service and initial Revision, and expected eligible appointments with correct revision references. |
 | Recurring generation rerun | Same occurrences create no duplicate appointments, including after restart and concurrent scheduler execution. |
@@ -660,10 +888,10 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 
 | Topic | Decision needed |
 | --- | --- |
-| Initial Job planning | Where ordered Jobs and pinned Workflow versions come from (code or versioned configuration); who creates them; how their order persists before initial State exists; whether Jobs can be appended later. |
+| Initial Job planning | Whether an initialised plan can ever be extended. Current execution uses the saved plan unchanged. |
 | Final schema | Reconcile all 22 entities against latest ERD, including optional links, generic output target validation, Complaint/Feedback relationships, Appointment/Quote references, constraints and indexes. |
 | State and execution | Exact status enums, claim/lease design, work discovery, retry limits, version checks, outcome recording and unsuccessful Ticket endings. |
-| Provisioning and outputs | Context selection/versioning, exact resolver keys and validation, multiple expected outputs and output key namespaces. |
+| Provisioning and outputs | Exact resolver keys and validation, multiple expected outputs and output key namespaces. |
 | Approval and input requests | Expiry, reminders, repeated requests, decision authority, quote revisions, and what happens when a quote is declined or amended. |
 | Appointment and payment | Service duration, travel buffers, cancellation notice/fees, hold expiry, deposit/full/after-service payment, refunds and reconciliation. |
 | Recurring generation | Source of scheduled triggers, rolling horizon, exact occurrence identity, system Ticket granularity and conflict/exception handling. |
@@ -680,7 +908,7 @@ Before launch, test with an isolated PostgreSQL/Supabase environment matching pr
 ## 14. Suggested build order (proposed)
 
 1. **Foundation:** settle initial Job planning and the latest ERD; establish Docker Compose/local Supabase development, Next.js/TypeScript, Flask, shared SQLAlchemy/psycopg repositories, Alembic migrations, Zod/Pydantic contracts and repeatable tests. Define authorised backend operations and minimal website/owner interface.
-2. **Execution prototype:** implement the single State row, Workflow interpreter, context loading, execution records, conditional outcome routing, claims and safe pause/resume. Pass the CrewAI tests.
+2. Implement immutable State snapshots, Workflow interpretation, context loading, execution records, conditional routing, claims and safe pause/resume in the execution prototype. Pass the CrewAI tests.
 3. **One-off booking:** deliver the request → quote → acceptance → appointment → payment path through Joy with hosted payment collection, completion, owner exception handling, notifications and reliable recovery. Start passwordless email sign-in in Joy and show booking records in MyCleaning.
 4. **Recurring MVP:** finalise generation, revision and lifecycle rules. Implement setup, automatic generation, duplicate prevention, single-visit and future changes, cancellation and pause/resume. Show recurring arrangements in MyCleaning and handle customer actions through Joy. Test calendar and payment behaviour before enabling recurring bookings publicly.
 5. **Launch readiness:** validate cancellation/refund/complaint cases, security, backup/recovery, operational policies and real service delivery. Verify reviewed migrations, Railway service deployment, connection limits, secrets, verified webhook configuration and the Vitest/pytest/Playwright checks. Release only the tested features.
@@ -690,6 +918,6 @@ The phases are an implementation recommendation, not an agreed calendar or estim
 
 ## 15. Cross-channel design contract
 
-When starting another discussion, use this file together with the latest approved ERD if available. Preserve the following decisions: one State per Ticket, built once and updated in place; Workflow linked to Job; JSONB Step definitions with registered handlers, inputs, outputs and optional transitions; hybrid provisioning; JobOutput references including Approval; sequential Job execution; sequential default Step execution with conditional outcomes; CrewAI TicketFlow/JobFlow backed by our database; 22-entity baseline including separate RecurringService and RecurringServiceRevision; distinct Creates and Targets relationships; applicable revision on each recurring Appointment.
+When starting another discussion, use this file together with the latest approved ERD if available. Follow section 9.5 for simplified recovery and its migration dependencies. Preserve immutable State snapshots per Ticket with one current version, a pinned Workflow per Job, JSONB Step definitions, registered handlers, inputs, outputs, optional transitions, hybrid provisioning and JobOutput references including Approval. Preserve sequential Jobs, sequential default Step execution with conditional outcomes and database-backed CrewAI TicketFlow/JobFlow. Retain the 22-entity baseline including separate RecurringService and RecurringServiceRevision, distinct Creates and Targets relationships, and the applicable revision on each recurring Appointment.
 
 Use the intended technology stack in section 4.1 for development and the conversational architecture in section 4.3 for expansion. Preserve ElevenAgents Custom mode, the separation between conversational AI and CrewAI business execution, and NeatJoy-controlled knowledge retrieval when needed. Keep exact model selections and expansion-only features separate from the MVP. The selected tools do not replace our agreed execution design. Discuss changes before adopting them. Do not infer new tables, final payment policy, exact recurrence algorithm or a production-ready CrewAI implementation from illustrative examples. Keep the initial design simple, measurable and recoverable. Update this specification whenever new decisions are explicitly agreed.
