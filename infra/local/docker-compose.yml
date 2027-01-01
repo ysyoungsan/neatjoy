@@ -45,6 +45,7 @@ services:
       retries: 10
 
   worker:
+    scale: ${WORKER_REPLICAS:-1}
     build: &worker-build
       context: ../..
       dockerfile: services/worker/Dockerfile
