@@ -99,7 +99,7 @@ def test_settings_are_private_and_local_to_each_app(configured, monkeypatch):
     assert other.extensions["joy_client"].config.booking_history_page_size == 3
     assert client.config.timeout_seconds == 30
     assert client.config.max_output_tokens == 1024
-    assert client.config.max_turns == 5
+    assert client.config.max_turns == 8
     assert client.config.max_retries == 0
     assert client.config.tracing_disabled is True
     assert client.config.trace_include_sensitive_data is False

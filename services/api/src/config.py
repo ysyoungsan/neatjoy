@@ -57,7 +57,7 @@ class JoyConfig(BaseModel):
             "booking_history_page_size": os.getenv("JOY_BOOKING_HISTORY_PAGE_SIZE", "5"),
             "timeout_seconds": os.getenv("JOY_TIMEOUT_SECONDS", "30"),
             "max_output_tokens": os.getenv("JOY_MAX_OUTPUT_TOKENS", "1024"),
-            "max_turns": os.getenv("JOY_MAX_TURNS", "5"),
+            "max_turns": os.getenv("JOY_MAX_TURNS", "8"),
             "max_retries": os.getenv("JOY_MAX_RETRIES", "0"),
             "tracing_disabled": os.getenv("JOY_TRACING_DISABLED", "true"),
             "trace_include_sensitive_data": os.getenv("JOY_TRACE_INCLUDE_SENSITIVE_DATA", "false"),

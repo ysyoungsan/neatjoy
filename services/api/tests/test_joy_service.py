@@ -115,14 +115,15 @@ def test_failed_booking_edits_preserve_conflicts_and_do_not_auto_retry(conversat
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, OpenAIError, ModelBehaviorError, ValueError])
-def test_generation_failure_leaves_the_message_pending_for_an_explicit_retry(conversations, agent, failure):
+def test_generation_failure_leaves_the_message_pending_for_an_explicit_retry(conversations, agent, failure, caplog):
     service = JoyService(conversations, agent)
     request = dict(SUBMISSION, customer_id=uuid4())
     agent.reply.side_effect = [failure("private details"), agent.reply.return_value]
 
     with pytest.raises(JoyUnavailable) as error:
         service.submit_message(CHAT_ID, **request)
-    assert "private details" not in str(error.value)
+    assert failure.__name__ in caplog.text
+    assert "private details" not in str(error.value) + caplog.text
     agent.reply.assert_awaited_once()
     conversations.save_assistant_reply.assert_not_called()
 

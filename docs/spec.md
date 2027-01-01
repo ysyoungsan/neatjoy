@@ -683,6 +683,12 @@ If ownership is lost or execution raises, the manager stops renewal and propagat
 
 The [entry point](../services/worker/src/app.py) supports continuous polling and a single sweep. Both modes build the [central handler registry](../services/worker/src/handlers/registration.py) once at startup. Each entry uses a pinned Workflow handler key and can include a reconciliation handler paired with an independent evidence verifier. The registry includes `validate_request`, [request_owner_approval](../services/worker/README.md#owner-review), [generate_quote](../services/worker/README.md#draft-quote-generation) and [request_quote_approval](../services/worker/README.md#customer-quote-approval). Errors, new manual holds, a missing reconciliation Ticket type, `failed` and `recovery_required` mark a sweep unsuccessful while unrelated Tickets continue. Delayed retries and stale recovery candidates are normal. Without business handlers the Worker can still release expired ownership, initialise Tickets and finish pending closures.
 
+#### Planned Worker change after end-to-end testing
+
+Use PGMQ and PostgreSQL `LISTEN`/`NOTIFY` so an idle Worker can resume a Ticket as soon as a customer or owner decision commits. In the same transaction as the [approval decision](../packages/backend_core/services/approval_service.py), enqueue the Ticket ID in PGMQ and signal the Worker. On notification or startup, drain the queue and recheck eligibility through the existing [Worker](../services/worker/src/worker.py) execution path. Keep periodic polling for missed signals, delayed retries and recovery.
+
+Verify that a committed decision wakes an idle Worker before its next scheduled poll, a rollback publishes nothing, and a restart or duplicate delivery cannot repeat a completed Step. Also test a decision arriving before the Worker saves the waiting State.
+
 ### 9.2 Consistency and recovery requirements
 
 - Initialise all planned Jobs and State version 1 together once per Ticket. An empty Job list cannot establish successful completion.

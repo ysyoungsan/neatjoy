@@ -60,7 +60,7 @@ With Joy and the database configured, Flask registers [JoyService](src/services/
 | `JOY_BOOKING_HISTORY_PAGE_SIZE` | 5 | Submitted requests or issued quotes per lookup, from 1 to 100. |
 | `JOY_TIMEOUT_SECONDS` | 30 | Time limit for the whole run in seconds. |
 | `JOY_MAX_OUTPUT_TOKENS` | 1024 | Output token limit per model call. |
-| `JOY_MAX_TURNS` | 5 | Maximum model calls per run. Minimum 2 so Joy can read a tool result and reply. |
+| `JOY_MAX_TURNS` | 8 | Maximum model calls per run, including the final reply. Minimum 2. |
 | `JOY_MAX_RETRIES` | 0 | Automatic HTTP retries per OpenAI request. Zero disables retries. |
 | `JOY_TRACING_DISABLED` | `true` | Set to `false` to enable SDK tracing. |
 | `JOY_TRACE_INCLUDE_SENSITIVE_DATA` | `false` | Allow model and tool inputs and outputs in enabled traces. |
@@ -80,6 +80,8 @@ When Joy is enabled, Flask [validates these settings](src/config.py) at startup.
 | `estimate_price` | Returns an indicative amount and currency for a complete, eligible draft that needs no owner review. |
 
 Guests and customers can request estimates. A selected property supplies the postcode. Otherwise Joy uses a postcode the visitor supplied in recent messages. It is used for the estimate only. Property selection, registration and formal confirmation remain separate customer actions. The tools cannot create a Ticket or issue a Quote.
+
+An estimate from a single message can take seven model calls when Joy checks services and progress, updates the draft in three stages as conditional questions appear, requests the estimate and replies. If the turn limit is reached, the message stays pending for retry with its original key.
 
 Signed-in customers also get two read-only tools backed by [BookingHistoryService](../../packages/backend_core/services/booking_history_service.py). Guests receive a sign-in invitation for private enquiries.
 

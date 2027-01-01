@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Callable
 from functools import partial
 from uuid import UUID
@@ -12,6 +13,8 @@ from backend_core.schemas.conversation import ConversationTurn
 from backend_core.services.conversation_service import ConversationService
 from src.agents.joy import JoyAgent
 from src.agents.tools.booking import BookingHistoryTools, BookingTools
+
+logger = logging.getLogger(__name__)
 
 
 class JoyUnavailable(Exception):
@@ -61,6 +64,7 @@ class JoyService:
                 error.__cause__, (BookingRevisionConflict, ConversationClosed, PermissionError),
             ):
                 raise error.__cause__ from None
+            logger.warning("Joy reply generation failed (%s).", type(error).__name__)
             raise JoyUnavailable("Joy could not generate a reply") from None
 
         try:

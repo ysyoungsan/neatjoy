@@ -186,10 +186,11 @@ def test_no_estimate_for_review_even_when_there_is_an_exact_rate(turn, context):
 
 
 def _call(name, **arguments):
+    call_id = uuid4().hex
     tool = ResponseFunctionToolCall(
-        type="function_call", name=name, arguments=json.dumps(arguments), call_id=f"call_{name}",
+        type="function_call", name=name, arguments=json.dumps(arguments), call_id=f"call_{call_id}",
     )
-    return Response.model_construct(id=f"resp_{name}", status="completed", output=[tool])
+    return Response.model_construct(id=f"resp_{call_id}", status="completed", output=[tool])
 
 
 def _answer(text="The indicative estimate is AUD 98.76.", action="none"):
@@ -205,7 +206,7 @@ def _answer(text="The indicative estimate is AUD 98.76.", action="none"):
 def agent(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("JOY_MODEL", "test-model")
-    monkeypatch.setenv("JOY_MAX_TURNS", "5")
+    monkeypatch.delenv("JOY_MAX_TURNS", raising=False)
     monkeypatch.setenv("JOY_TRACING_DISABLED", "true")
     return JoyAgent(JoyClient(JoyConfig.from_env()))
 
@@ -268,6 +269,34 @@ def test_real_sdk_runs_booking_tools_with_only_server_bound_identity(turn, conte
     payload = str(calls[-1].kwargs["input"])
     assert "98.76" in payload and "Private gate" not in payload
     assert str(chat) not in payload and str(owner["customer_id"] or owner["guest_session_id"]) not in payload
+
+
+def test_guest_estimate_with_conditional_answers_fits_default_turn_limit(turn, context, agent):
+    text = "One wash, with a clear screen, postcode 2000. How much?"
+    turn.customer_message.content_json["blocks"][0]["text"] = text
+    chats = Mock(spec=ConversationService)
+    chats.start_turn.return_value = turn
+    chats.get_booking_context.return_value = context
+    service, frequency, screen = _details(screen=True)
+    with patch("src.clients.joy_client.AsyncOpenAI") as provider:
+        api = provider.return_value.__aenter__.return_value
+        api.responses.create = AsyncMock(side_effect=[
+            _call("list_services"),
+            _call("get_booking_progress"),
+            _call("update_booking_draft", changes=[service.model_dump(), frequency.model_dump()]),
+            _call("update_booking_draft", changes=[screen.model_dump()]),
+            _call("update_booking_draft", changes=[_edit("condition", "clear", 0).model_dump()]),
+            _call("estimate_price", postcode="2000"),
+            _answer(),
+        ])
+        JoyService(chats, agent).submit_message(
+            turn.customer_message.conversation_id, text=text, client_message_key="price", guest_session_id=uuid4(),
+        )
+    assert "98.76" in str(api.responses.create.await_args.kwargs["input"])
+    chats.save_assistant_reply.assert_called_once()
+    saved = chats.save_assistant_reply.call_args.kwargs
+    assert saved["reply"].action == "none"
+    assert len(saved["booking_update"].changes) == 4
 
 
 def test_customer_enquiry_uses_saved_quote_and_only_public_details(turn, agent, history_tools, history):
