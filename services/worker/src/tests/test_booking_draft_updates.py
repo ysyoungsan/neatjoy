@@ -51,6 +51,21 @@ def test_update_requires_a_revision_and_unambiguous_changes():
             BookingDraftUpdate(booking_revision=0, changes=changes)
 
 
+def test_appended_bathrooms_allow_distinct_answers_per_index():
+    room = {"operation": "set", "scope": "bathroom", "bathroom_index": 0,
+            "value": {"label": "Main", "answers": {"screen": True}}}
+    answer = {"operation": "set", "scope": "bathroom", "bathroom_index": 0,
+              "key": "buildup", "value": "light"}
+    second = room | {"bathroom_index": 1, "value": {"answers": {}}}
+    BookingDraftUpdate(booking_revision=1, changes=[room, second, answer, answer | {"bathroom_index": 1}])
+
+    duplicate = answer | {"key": "screen", "value": False}
+    remove = {"operation": "clear", "scope": "bathroom", "bathroom_index": 0}
+    for changes in ([room, duplicate], [room, room], [room, remove], [remove, answer], [answer, room]):
+        with pytest.raises(ValidationError):
+            BookingDraftUpdate(booking_revision=1, changes=changes)
+
+
 def test_corrections_preserve_omitted_fields_and_prune_follow_ups(editor, configuration, draft_data):
     draft = BookingDraft.model_validate(draft_data)
     update = BookingDraftUpdate(booking_revision=4, changes=[

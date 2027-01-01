@@ -151,6 +151,49 @@ def test_whole_room_edits_and_clear_use_the_shared_draft_contract(turn, context)
     assert tools.update_booking_draft([]) == {"status": "invalid_changes"}
 
 
+@pytest.mark.parametrize("existing_room", [False, True])
+def test_customer_can_complete_a_new_or_partial_bathroom_in_one_turn(turn, context, existing_room):
+    selected = BookingContext(context.configuration, ("AU", "2000"))
+    tools = BookingTools(turn, lambda: selected)
+    service, frequency, screen = _details(screen=True)
+    if existing_room:
+        turn.booking_draft = BookingDraft.model_validate({
+            "service": "wash", "frequency": "visit", "preferred_time": "morning", "access_notes": "Private gate",
+            "assessment": {"bathrooms": [{"label": "Ensuite", "answers": {}}]},
+        })
+    else:
+        tools.update_booking_draft([
+            service, frequency, _edit(None, "Ensuite", 0), _edit("preferred_time", "morning"),
+        ])
+
+    progress = tools.update_booking_draft([_edit("bathroom_count", 1), screen])
+    assert [question["factor"] for question in progress["questions"]] == ["condition"]
+    progress = tools.update_booking_draft([_edit("condition", "clear", 0)])
+    assert progress["ready_for_confirmation"] and not progress["questions"]
+    assert tools.estimate_price(None) == {"status": "estimate", "currency": "AUD", "amount": "98.76"}
+
+    update = turn.booking_update
+    assert update.booking_revision == turn.booking_revision
+    draft = selected.evaluate(turn.booking_draft, update.booking_revision, update.changes).draft
+    assert draft.bathroom_count == 1 and draft.preferred_time == "morning"
+    assert draft.access_notes == "Private gate"
+    bathroom, = draft.assessment.bathrooms
+    assert bathroom.label == "Ensuite"
+    assert bathroom.answers == {"screen": True, "condition": "clear"}
+
+
+def test_conflicting_room_answer_does_not_overwrite_earlier_edits(turn, context):
+    tools = BookingTools(turn, lambda: context)
+    tools.update_booking_draft([_edit("service", "wash"), _edit(None, "Main", 0)])
+    tools.update_booking_draft([_edit("screen", True, 0)])
+    staged = turn.booking_update
+    assert tools.update_booking_draft([_edit("screen", False, 0)]) == {"status": "invalid_changes"}
+    assert turn.booking_update is staged
+    assert tools.estimate_price("2000") == {"status": "needs_correction"}
+    progress = tools.update_booking_draft([_edit("condition", "clear", 0)])
+    assert progress["assessment_complete"]
+
+
 def test_estimate_requires_a_visitor_supplied_postcode(turn, context):
     turn.history.insert(0, turn.customer_message.model_copy(update={
         "role": "assistant", "content_json": {"blocks": [{"type": "text", "text": "Is it 2001?"}]},

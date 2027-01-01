@@ -49,11 +49,19 @@ class BookingDraftUpdate(Contract):
     def validate_targets(self) -> Self:
         targets = {}
         for change in self.changes:
-            keys = targets.setdefault((change.scope, change.bathroom_index), set())
+            target = (change.scope, change.bathroom_index)
+            if change.key is MISSING:
+                if target in targets:
+                    raise ValueError("Cannot replace or remove a bathroom already edited in this update")
+                # A new bathroom can receive more answers. A removed one cannot.
+                targets[target] = set(change.value.answers) if isinstance(change.value, BathroomAssessment) else None
+                continue
+
+            keys = targets.setdefault(target, set())
+            if keys is None:
+                raise ValueError("Cannot edit a removed bathroom")
             if change.key in keys:
                 raise ValueError("Duplicate booking change")
-            if keys and (change.key is MISSING or MISSING in keys):
-                raise ValueError("Cannot edit individual answers and the whole bathroom together")
             keys.add(change.key)
         return self
 
