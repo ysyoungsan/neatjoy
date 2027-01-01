@@ -1,7 +1,7 @@
 FROM python:3.13-slim
 
 WORKDIR /app/services/worker
-ENV PYTHONPATH=/app/packages
+ENV PYTHONPATH=/app/packages:/app/services/worker/src
 
 COPY packages/backend_core/requirements.txt /app/packages/backend_core/requirements.txt
 COPY services/worker/requirements.txt ./

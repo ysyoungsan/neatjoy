@@ -1,3 +1,6 @@
 -r ../../packages/backend_core/requirements.txt
 flask==3.1.3
+httpx==0.28.1
+openai==3.76.1
+openai-agents==0.30.0
 pydantic==2.14.4

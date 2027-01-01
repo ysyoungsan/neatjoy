@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "service_area": {
+    "country_code": "AU",
+    "postcodes": ["2154", "2155"]
+  },
+  "frequencies": [
+    {"key": "one_off", "name": "One-off", "type": "once"}
+  ],
+  "services": [
+    {
+      "key": "bathroom_cleaning",
+      "name": "Bathroom Cleaning",
+      "description": "A comprehensive bathroom clean with the same checklist for every visit.",
+      "inclusions": [
+        "Shower glass, fittings, tiles and grout inside the shower",
+        "Bath, basin and taps",
+        "Vanity exterior and mirrors",
+        "Toilet",
+        "Bathroom floor",
+        "Final inspection"
+      ],
+      "exclusions": [
+        "Dedicated tile and grout cleaning outside the shower",
+        "Surface restoration or repairs",
+        "Hazardous material removal"
+      ],
+      "frequencies": ["one_off"],
+      "assessment_profile": "bathroom_assessment",
+      "pricing_plan": "bathroom_workload",
+      "eligibility": {
+        "owner_review_required": false,
+        "max_bathrooms_for_auto_quote": 3
+      }
+    }
+  ]
+}

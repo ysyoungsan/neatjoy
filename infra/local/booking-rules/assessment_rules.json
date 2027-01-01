@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "key": "bathroom_assessment",
+      "factors": ["concerns", "size", "buildup", "shower", "glass_screen"]
+    }
+  ],
+  "factors": [
+    {
+      "key": "concerns",
+      "scope": "booking",
+      "label": "Special considerations",
+      "question": "Are there any fragile surfaces, potential hazards or requests outside the cleaning checklist?",
+      "type": "multi_choice",
+      "options": ["fragile_surfaces", "hazards", "outside_scope"],
+      "required": true,
+      "review_on": ["fragile_surfaces", "hazards", "outside_scope"]
+    },
+    {
+      "key": "size",
+      "scope": "bathroom",
+      "label": "Bathroom size",
+      "question": "Is this bathroom compact, standard, large or unusually large?",
+      "type": "choice",
+      "options": ["compact", "standard", "large", "extra_large"],
+      "required": true,
+      "review_on": ["extra_large"]
+    },
+    {
+      "key": "buildup",
+      "scope": "bathroom",
+      "label": "Buildup",
+      "question": "How much soap scum or other buildup is there in this bathroom — light, moderate or heavy?",
+      "type": "choice",
+      "options": ["light", "moderate", "heavy"],
+      "required": true,
+      "review_on": ["heavy"]
+    },
+    {
+      "key": "shower",
+      "scope": "bathroom",
+      "label": "Shower",
+      "question": "Does this bathroom have a shower?",
+      "type": "boolean",
+      "required": true
+    },
+    {
+      "key": "glass_screen",
+      "scope": "bathroom",
+      "label": "Glass shower screen",
+      "question": "Does the shower have a glass screen?",
+      "type": "boolean",
+      "required": true,
+      "when": {"factor": "shower", "operator": "equals", "value": true}
+    }
+  ]
+}
