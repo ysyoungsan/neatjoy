@@ -808,6 +808,8 @@ The polling loop supplies `HandlerRegistry.supports_retry` to `JobRecoveryServic
 
 ## 10. Website and dashboard requirements
 
+See the [frontend coding conventions](frontend-conventions.md) for component structure, state management and separation of code from data.
+
 ### Customer-facing MVP
 
 - Home, services/pricing, service area, FAQ, contact and published policies.
