@@ -39,22 +39,17 @@ export function Hero() {
               </span>
             ))}
           </h1>
-          <a
-            href="#hero-details"
+          <p
             data-explore
             className={cn(
-              "group flex min-h-11 items-center gap-[0.75em] text-link tracking-[-0.02em] text-shadow-explore",
+              "flex min-h-11 cursor-default items-center gap-[0.75em] text-link tracking-[-0.02em] text-shadow-explore",
               "max-desktop:min-w-11 desktop:absolute desktop:top-[calc(100svh-var(--spacing-header)-2.25rem)]",
               "desktop:right-[calc(var(--spacing-header)-var(--spacing-gutter))]",
             )}
           >
             <span className="sr-only desktop:not-sr-only">{hero.explore}</span>
-            <ArrowDown
-              aria-hidden="true"
-              strokeWidth={1.5}
-              className="size-[1.2em] group-hover:translate-y-[22%] motion-safe:transition-transform motion-safe:duration-350 motion-safe:ease-reveal"
-            />
-          </a>
+            <ArrowDown aria-hidden="true" strokeWidth={1.5} className="size-[1.2em]" />
+          </p>
         </div>
         <div
           id="hero-details"

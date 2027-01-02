@@ -1,20 +1,164 @@
-import { useState } from "react";
-import { X } from "lucide-react";
+import { useRef, useState, type MouseEvent } from "react";
+import Image from "next/image";
+import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 
 import { JoyLauncher } from "@/components/joy/joy-launcher";
-import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogClose, DialogPortal, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { navigation } from "@/content/navigation";
+import { useMenuAnimation, useMenuIconHover, useMenuPreview } from "@/hooks/use-menu-animation";
 import { cn } from "@/lib/utils";
 
 import styles from "./header.module.css";
 
-export function MobileMenu() {
-  const [isOpen, setIsOpen] = useState(false);
-  const close = () => setIsOpen(false);
+const menuItems = [...navigation.links, navigation.account];
+const menuLinkClass = cn(
+  "relative leading-[1.2] after:absolute after:inset-x-0 after:-bottom-1 after:h-0.5 after:bg-current",
+  "after:origin-right after:scale-x-0 hover:after:origin-left hover:after:scale-x-100",
+  "focus-visible:after:origin-left focus-visible:after:scale-x-100",
+  "motion-safe:after:transition-transform motion-safe:after:duration-500 motion-safe:after:ease-underline",
+);
+
+type MenuPhase = "closed" | "open" | "closing";
+
+type MenuPanelProps = Pick<ReturnType<typeof useMenuIconHover>, "buttonProps" | "attachCloseIcon"> & {
+  closing: boolean;
+  onExit: () => void;
+  closeThen: (action: () => void) => void;
+};
+
+function MenuIcon() {
+  return (
+    <span className="flex h-3 w-[1.125rem] flex-col justify-between" aria-hidden="true" data-menu-bars>
+      <span className="h-px bg-current" />
+      <span className="h-px bg-current" />
+      <span className="h-px bg-current" />
+    </span>
+  );
+}
+
+function MenuPanel({ closing, buttonProps, attachCloseIcon, onExit, closeThen }: MenuPanelProps) {
+  const panel = useMenuAnimation(closing, onExit);
+  const { frame, showPreview } = useMenuPreview();
+
+  function handleLink(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const href = event.currentTarget.href;
+    closeThen(() => window.location.assign(href));
+  }
 
   return (
-    <Dialog open={isOpen} onOpenChange={setIsOpen}>
+    <BaseDialog.Popup
+      ref={panel}
+      className={cn(
+        "fixed inset-0 z-50 overflow-clip text-on-forest outline-none",
+        "**:focus-visible:outline-solid **:focus-visible:outline-2 **:focus-visible:outline-offset-4 **:focus-visible:outline-current",
+      )}
+    >
+      <DialogTitle className="sr-only">{navigation.primary}</DialogTitle>
+      <DialogClose
+        {...buttonProps}
+        aria-label={navigation.close}
+        className="absolute top-header-top right-header z-10 flex min-h-11 cursor-pointer items-center gap-[0.85em] text-link"
+      >
+        <span className="grid justify-items-end" aria-hidden="true">
+          <span data-menu-label className="col-start-1 row-start-1 opacity-0">{navigation.menu}</span>
+          <span data-close-label className="col-start-1 row-start-1">{navigation.close}</span>
+        </span>
+        <span ref={attachCloseIcon} className="grid size-[1.125rem] place-items-center" aria-hidden="true">
+          <span className="col-start-1 row-start-1 opacity-0" data-menu-icon><MenuIcon /></span>
+          <span data-close-icon className="col-start-1 row-start-1 grid w-full">
+            <span className="col-start-1 row-start-1 h-px rotate-45 bg-current" />
+            <span className="col-start-1 row-start-1 h-px -rotate-45 bg-current" />
+          </span>
+        </span>
+      </DialogClose>
+
+      <div data-menu-panel className="absolute inset-0 overflow-clip bg-forest">
+        <div data-menu-body className="h-full overflow-y-auto overscroll-contain">
+          <div
+            className={cn(
+              "grid min-h-full items-center py-24 pr-gutter pl-[16.4vw]",
+              "desktop:grid-cols-[21.333vw_1fr] desktop:gap-[17vw] desktop:pl-[19.8vw]",
+            )}
+          >
+            <div ref={frame} className="relative hidden aspect-[1/1.414] max-h-[60svh] overflow-hidden desktop:block">
+              {menuItems.map(({ image }) => (
+                <Image
+                  key={image}
+                  src={image}
+                  alt=""
+                  fill
+                  sizes="21.333vw"
+                  className="object-cover opacity-0 first:opacity-100"
+                />
+              ))}
+            </div>
+            <nav
+              aria-label={navigation.primary}
+              className="flex min-w-0 flex-col items-start text-menu tracking-menu desktop:text-menu-desktop"
+            >
+              {menuItems.map((item, index) => (
+                <div
+                  key={item.image}
+                  className="-mb-1 overflow-clip pb-1 focus-within:overflow-visible"
+                  onMouseEnter={() => showPreview(index)}
+                  onFocus={() => showPreview(index)}
+                >
+                  <div data-menu-line className="flex">
+                    {"href" in item ? (
+                      <a href={item.href} onClick={handleLink} className={menuLinkClass}>{item.label}</a>
+                    ) : (
+                      <JoyLauncher
+                        {...item}
+                        deferLaunch={closeThen}
+                        className={cn("cursor-pointer text-[1em] tracking-[inherit] [&_svg]:size-[0.7em]!", menuLinkClass)}
+                      />
+                    )}
+                  </div>
+                </div>
+              ))}
+            </nav>
+          </div>
+        </div>
+      </div>
+    </BaseDialog.Popup>
+  );
+}
+
+export function MobileMenu() {
+  const [phase, setPhase] = useState<MenuPhase>("closed");
+  const { menuIcon, attachCloseIcon, buttonProps } = useMenuIconHover();
+  const pendingAction = useRef<(() => void) | null>(null);
+
+  function closeThen(action?: () => void) {
+    if (phase !== "open") return;
+    pendingAction.current = action ?? null;
+    setPhase("closing");
+  }
+
+  return (
+    <Dialog
+      open={phase !== "closed"}
+      onOpenChange={(open, event) => {
+        if (open) setPhase("open");
+        else {
+          // Keep the focus trap and scroll lock until the closing animation finishes.
+          event.cancel();
+          closeThen();
+        }
+      }}
+      onOpenChangeComplete={(open) => {
+        if (open) return;
+        const action = pendingAction.current;
+        pendingAction.current = null;
+        // Let the dialog restore focus before a hash link scrolls or Joy takes focus.
+        if (action) requestAnimationFrame(action);
+      }}
+    >
       <DialogTrigger
+        {...buttonProps}
+        data-closing={phase === "closing" || undefined}
         className={cn(
           styles.menuButton,
           "pointer-events-auto flex min-h-11 cursor-pointer items-center gap-[0.85em]",
@@ -22,42 +166,19 @@ export function MobileMenu() {
         )}
       >
         {navigation.menu}
-        <span className="h-2 w-5 border-y border-current" aria-hidden="true" />
+        <span ref={menuIcon} className="grid size-[1.125rem] place-items-center" aria-hidden="true">
+          <MenuIcon />
+        </span>
       </DialogTrigger>
-      <DialogContent
-        showCloseButton={false}
-        className={cn(
-          "h-dvh max-w-none grid-rows-[auto_1fr] overflow-y-auto rounded-none sm:max-w-none",
-          "bg-forest px-header pt-header-top pb-[8vh] text-on-forest",
-          "**:focus-visible:outline-solid **:focus-visible:outline-2 **:focus-visible:outline-offset-4 **:focus-visible:outline-current",
-        )}
-      >
-        <div className="flex items-center justify-between">
-          <DialogTitle className="inline-grid min-h-11 items-center">
-            <span className="text-brand">{navigation.brand}</span>
-          </DialogTitle>
-          <DialogClose className="flex min-h-11 items-center gap-2">
-            {navigation.close}
-            <X className="size-5" strokeWidth={1.5} aria-hidden="true" />
-          </DialogClose>
-        </div>
-        <nav
-          aria-label={navigation.primary}
-          className={cn(
-            "flex flex-col items-start justify-center gap-[0.2em] text-menu *:hover:text-lime-leaf",
-            "pl-[max(0px,var(--spacing-gutter)-var(--spacing-header))]",
-          )}
-        >
-          {navigation.links.map(({ label, href }) => (
-            <a key={href} href={href} onClick={close}>{label}</a>
-          ))}
-          <JoyLauncher
-            {...navigation.account}
-            onLaunch={close}
-            className="cursor-pointer text-[1em] leading-[inherit] tracking-[inherit] [&_svg]:size-[0.7em]!"
-          />
-        </nav>
-      </DialogContent>
+      <DialogPortal>
+        <MenuPanel
+          closing={phase !== "open"}
+          buttonProps={buttonProps}
+          attachCloseIcon={attachCloseIcon}
+          onExit={() => setPhase("closed")}
+          closeThen={closeThen}
+        />
+      </DialogPortal>
     </Dialog>
   );
 }

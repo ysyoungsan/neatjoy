@@ -1,7 +1,8 @@
+import { images } from "@/content/images";
 import type { JoyAction } from "@/content/joy";
 
 export const hero = {
-  image: "/images/hero.jpg", // Garden light by Alexander Mass, unsplash.com/photos/Tw_sCzSKi0s
+  image: images.gardenLight,
   introduction:
     "We clean bathrooms for busy households across north‑west Sydney, so your weekends are yours again.",
   headline: ["Clean", "feels", "different."],

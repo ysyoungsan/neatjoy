@@ -31,6 +31,46 @@
   width: 1.2em;
 }
 
+/* Keep the real wordmark above the portal while the dialog owns the controls. */
+.header:has(.menuButton[aria-expanded="true"]) {
+  z-index: 51;
+}
+
+/* The rotated page must not enlarge the mobile layout viewport. */
+.header:has(.menuButton[aria-expanded="true"]) ~ main {
+  overflow: clip;
+}
+
+/* ScrollSmoother saves and restores inline viewport styles at breakpoints. */
+.header:has(.menuButton[aria-expanded="true"]) ~ main [data-page-viewport] {
+  transform: var(--menu-page-transform, none);
+  transform-origin: 50% var(--menu-page-center, 50%);
+}
+
+.header:has(.menuButton[aria-expanded="true"]) :is(.brand, .links, .menuButton) {
+  pointer-events: none;
+}
+
+.header:has(.menuButton[aria-expanded="true"]) .links {
+  opacity: 0;
+  transition: none;
+}
+
+.menuButton[aria-expanded="true"] {
+  color: transparent;
+  text-shadow: none;
+}
+
+.header:has(.menuButton[aria-expanded="true"]:not([data-closing])) :is(.brand, .wordmark) {
+  width: auto;
+  opacity: 1;
+  visibility: visible;
+}
+
+.header:has(.menuButton[aria-expanded="true"]:not([data-closing])) .monogram {
+  opacity: 0;
+}
+
 @variant desktop {
   .header:not([data-mode="compact"]) .menuButton {
     opacity: 0;
@@ -47,7 +87,7 @@
   background: currentColor;
   transform-origin: right;
   transform: scaleX(0);
-  transition: transform 450ms var(--ease-reveal);
+  transition: transform 500ms var(--ease-underline);
 }
 
 .link:is(:hover, :focus-visible)::after {

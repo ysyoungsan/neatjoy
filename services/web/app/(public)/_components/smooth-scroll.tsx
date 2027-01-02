@@ -27,6 +27,8 @@ export function SmoothScroll({ children }: { children: ReactNode }) {
         wrapper: viewport,
         content: content.current,
         smooth: SCROLL_SETTLE_SECONDS,
+        // Focus inside a portalled dialog should never move the page behind it.
+        onFocusIn: (_, event) => event.target instanceof Node && viewport.contains(event.target),
         // ScrollTrigger handles viewport changes. A second resize refresh replays restored scroll.
         autoResize: false,
       });
@@ -47,7 +49,7 @@ export function SmoothScroll({ children }: { children: ReactNode }) {
   }, { scope: wrapper });
 
   return (
-    <div ref={wrapper}>
+    <div ref={wrapper} data-page-viewport>
       <div ref={content}>{children}</div>
     </div>
   );

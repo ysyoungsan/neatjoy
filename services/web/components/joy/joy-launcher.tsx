@@ -9,15 +9,16 @@ import { cn } from "@/lib/utils";
 
 type JoyLauncherProps = JoyAction & {
   className?: string;
-  onLaunch?: () => void;
+  deferLaunch?: (launch: () => void) => void;
 };
 
-export function JoyLauncher({ label, intent, className, onLaunch }: JoyLauncherProps) {
+export function JoyLauncher({ label, intent, className, deferLaunch }: JoyLauncherProps) {
   const openJoy = useJoyStore((state) => state.openJoy);
 
   function handleClick() {
-    onLaunch?.();
-    openJoy(intent);
+    const launch = () => openJoy(intent);
+    if (deferLaunch) deferLaunch(launch);
+    else launch();
   }
 
   return (

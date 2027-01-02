@@ -17,9 +17,9 @@
   --text-brand--font-weight: 630;
   --text-brand--letter-spacing: -0.085em;
   --text-link: clamp(0.875rem, 0.98vw, 1.25rem);
-  --text-menu: clamp(2.5rem, 10vw, 12vh);
-  --text-menu--line-height: 1.05;
-  --text-menu--letter-spacing: -0.065em;
+  --text-menu: clamp(1.875rem, 12.5vw, 4.5rem);
+  --text-menu-desktop: clamp(2rem, 3.75vw, 5.5rem);
+  --tracking-menu: -0.055em;
   --text-hero-copy: clamp(1.125rem, 1.667vw, 2.75rem);
   --text-hero-copy--line-height: 1.33;
   --text-hero-copy--letter-spacing: -0.025em;
@@ -30,6 +30,7 @@
   --text-shadow-hero: 0 1px 8px rgb(var(--forest-shade) / 45%);
   --text-shadow-explore: 0 1px 5px var(--forest);
   --ease-reveal: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-underline: cubic-bezier(1, 0, 0, 1);
 }
 
 @theme inline {
