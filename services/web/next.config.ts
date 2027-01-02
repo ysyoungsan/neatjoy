@@ -4,6 +4,7 @@ import { createSecurityHeaders } from "./lib/security/headers";
 
 const nextConfig: NextConfig = {
   agentRules: false,
+  devIndicators: false,
   poweredByHeader: false,
   experimental: {
     agentUpgrade: false,

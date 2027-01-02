@@ -1,10 +1,15 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "@fontsource-variable/inter";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
+  --font-sans: "Inter Variable", Arial, sans-serif;
+  --color-forest: var(--forest);
+  --color-on-forest: var(--on-forest);
+  --color-lime-leaf: var(--lime-leaf);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -46,6 +51,17 @@
 }
 
 :root {
+  --forest: #101e18;
+  --on-forest: #fff;
+  --forest-shade: 9 30 22;
+  --lime-leaf: #e0fa91;
+  --page-gutter: 8.333333vw;
+  --header-inset: clamp(1.75rem, 3.47vw, 5rem);
+  --link-size: clamp(0.875rem, 0.98vw, 1.25rem);
+  --hero-text: clamp(1.125rem, 1.667vw, 2.75rem);
+  --hero-display: 17.36vw;
+  --hero-tracking: -0.064em;
+  --ease-reveal: cubic-bezier(0.22, 1, 0.36, 1);
   --radius: 0.625rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
@@ -120,6 +136,12 @@
   }
 
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background font-sans text-foreground;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
   }
 }

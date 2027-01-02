@@ -1,0 +1,259 @@
+.scene {
+  position: relative;
+  isolation: isolate;
+  /* Keep the scroll position stable when the animated lines reflow on resize. */
+  overflow-anchor: none;
+  display: grid;
+  min-height: max(136.667vw, 150svh);
+  color: var(--on-forest);
+  background: var(--forest);
+}
+
+.background {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.frame {
+  position: absolute;
+  inset: 0;
+}
+
+@media (min-width: 641px) and (prefers-reduced-motion: no-preference) {
+  .frame {
+    /* Start on the bath and keep enough image below it for the half-speed scroll. */
+    transform: translateY(max(-25%, 50svh - 50%));
+  }
+}
+
+.photo {
+  object-fit: cover;
+  object-position: 59% top;
+  will-change: transform;
+}
+
+.background::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(to bottom, rgb(var(--forest-shade) / 48%), transparent 16%, transparent 48%, rgb(var(--forest-shade) / 45%)),
+    linear-gradient(105deg, rgb(var(--forest-shade) / 58%), rgb(var(--forest-shade) / 10%) 80%);
+}
+
+.content {
+  position: relative;
+  margin-inline: var(--page-gutter);
+  padding-bottom: max(9vw, 6rem);
+  font-size: var(--hero-text);
+  line-height: 1.33;
+  letter-spacing: -0.025em;
+}
+
+.opening {
+  padding-top: clamp(9rem, 100svh - 31vw, 30.56vw);
+}
+
+.intro {
+  max-width: max(19em, 36.8vw);
+  text-wrap: balance;
+  text-shadow: 0 1px 8px rgb(var(--forest-shade) / 45%);
+}
+
+.headline {
+  display: flex;
+  flex-direction: column;
+  margin: min(8.055vw, 13svh) 0 0 -0.055em;
+  font-weight: 370;
+  font-size: var(--hero-display);
+  line-height: 0.92;
+  letter-spacing: var(--hero-tracking);
+  scroll-margin-top: 8vh;
+}
+
+.mask {
+  display: block;
+  overflow: clip;
+  padding-block: 0.09em 0.16em;
+  margin-block: -0.09em -0.16em;
+}
+
+.explore {
+  position: absolute;
+  top: calc(100svh - var(--header-inset) - 2.25rem);
+  right: calc(var(--header-inset) - var(--page-gutter));
+  display: flex;
+  gap: 0.75em;
+  align-items: center;
+  min-height: 2.75rem;
+  font-size: var(--link-size);
+  letter-spacing: -0.02em;
+  text-shadow: 0 1px 5px var(--forest);
+}
+
+.explore svg {
+  width: 1.2em;
+  height: 1.2em;
+}
+
+.details {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 2.22vw;
+  margin-top: max(4rem, 7.5vw);
+}
+
+.detail {
+  grid-column: span 5;
+  display: flex;
+  align-items: start;
+  flex-direction: column;
+  gap: max(1.5rem, 4.5vw);
+  scroll-margin-top: var(--header-inset);
+  text-wrap: pretty;
+  text-shadow: 0 1px 8px rgb(var(--forest-shade) / 45%);
+}
+
+.detail + .detail {
+  grid-column: 9 / -1;
+}
+
+.detail:target .action {
+  color: var(--lime-leaf);
+}
+
+.action {
+  position: relative;
+  display: inline-flex;
+  gap: 0.65em;
+  margin-top: auto;
+  min-height: 2.75rem;
+  font-size: var(--link-size);
+  letter-spacing: -0.02em;
+  cursor: pointer;
+}
+
+.action::before {
+  content: "";
+  position: absolute;
+  height: 2.7em;
+  width: 2.7em;
+  border-radius: 50%;
+  left: -1.25em;
+  border: 1px solid currentColor;
+  clip-path: inset(0 63% 0 0);
+  transition: transform 450ms var(--ease-reveal);
+}
+
+.action:hover::before {
+  transform: translateX(-0.25em);
+}
+
+.action svg,
+.explore svg {
+  transition: transform 350ms var(--ease-reveal);
+}
+
+.action:hover svg {
+  transform: translate(15%, -15%);
+}
+
+.explore:hover svg {
+  transform: translateY(22%);
+}
+
+.scene :focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 5px;
+}
+
+@media (forced-colors: none) {
+  :global(html):has(.scene) {
+    scrollbar-width: none;
+  }
+}
+
+@media (min-width: 641px) and (max-aspect-ratio: 1/1) {
+  .opening {
+    padding-top: calc(100svh - 66vw);
+  }
+}
+
+@media (max-width: 640px) {
+  .scene {
+    min-height: 175svh;
+  }
+
+  .background,
+  .content {
+    grid-area: 1 / 1;
+  }
+
+  .background {
+    position: sticky;
+    align-self: start;
+    height: 100svh;
+  }
+
+  .photo {
+    object-position: 59% center;
+  }
+
+  .background::after {
+    background: linear-gradient(to bottom, rgb(var(--forest-shade) / 50%), rgb(var(--forest-shade) / 7%) 22%, rgb(var(--forest-shade) / 54%) 56%, rgb(var(--forest-shade) / 65%) 78%);
+  }
+
+  .opening {
+    min-height: 100svh;
+    padding-block: 8rem 1.25rem;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: flex-start;
+  }
+
+  .headline {
+    font-size: 17vw;
+    margin-block: 6.667vw;
+  }
+
+  .explore {
+    position: static;
+    min-width: 2.75rem;
+  }
+
+  .exploreLabel {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .details {
+    margin-top: 0;
+    padding-block: 7svh 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 3rem;
+  }
+
+  .detail {
+    gap: 1.25rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .photo {
+    object-position: 59% center;
+    will-change: auto;
+  }
+
+  .action::before,
+  .action svg,
+  .explore svg {
+    transition: none;
+  }
+}

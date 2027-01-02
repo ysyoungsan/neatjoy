@@ -1,0 +1,35 @@
+"use client";
+
+import { ArrowUpRight } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import type { JoyAction } from "@/content/joy";
+import { useJoyStore } from "@/lib/joy/joy-store";
+import { cn } from "@/lib/utils";
+
+type JoyLauncherProps = JoyAction & {
+  className?: string;
+  onLaunch?: () => void;
+};
+
+export function JoyLauncher({ label, intent, className, onLaunch }: JoyLauncherProps) {
+  const openJoy = useJoyStore((state) => state.openJoy);
+
+  function handleClick() {
+    onLaunch?.();
+    openJoy(intent);
+  }
+
+  return (
+    <Button
+      type="button"
+      variant="link"
+      aria-haspopup="dialog"
+      className={cn("h-auto rounded-none border-0 p-0 font-normal text-inherit hover:no-underline", className)}
+      onClick={handleClick}
+    >
+      {label}
+      <ArrowUpRight aria-hidden="true" strokeWidth={1.6} />
+    </Button>
+  );
+}
