@@ -1,4 +1,6 @@
 import os
+import signal
+from contextlib import nullcontext
 from functools import partial
 
 from backend_core.config import BookingConfig, MessagingConfig
@@ -11,7 +13,7 @@ from backend_core.services.guest_session_service import GuestSessionService
 from flask import Flask
 
 from src.clients.supabase_auth_client import SupabaseAuthClient
-from src.config import Config, GuestSessionConfig, JoyConfig, SupabaseAuthConfig
+from src.config import Config, GuestSessionConfig, JoyConfig, SupabaseAuthConfig, TicketEventConfig
 from src.resources.approval import blp as ApprovalBlueprint
 from src.resources.authentication import blp as AuthenticationBlueprint
 from src.resources.booking_history import blp as BookingHistoryBlueprint
@@ -19,6 +21,7 @@ from src.resources.conversation import blp as ConversationBlueprint
 from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
 from src.responses import ApiResponse
+from src.services.ticket_events import TicketEventConsumer, ticket_updated
 
 
 def create_app() -> Flask:
@@ -26,6 +29,7 @@ def create_app() -> Flask:
     app.config.from_object(Config)
     app.config["BOOKING_TICKET_TYPE_KEY"] = BookingConfig.ticket_type_key()
     app.config["MESSAGING"] = MessagingConfig.from_env()
+    event_config = TicketEventConfig.from_env()
     ApiResponse.register(app)
 
     auth_config = SupabaseAuthConfig.from_env()
@@ -37,6 +41,9 @@ def create_app() -> Flask:
     if database is not None:
         app.extensions["database_engine"] = database.engine
         messaging = app.config["MESSAGING"]
+        app.extensions["ticket_events"] = TicketEventConsumer(
+            database, messaging, event_config, notify=partial(ticket_updated.send, app),
+        )
         app.extensions["approval_service"] = ApprovalService(database.session, messaging=messaging)
         app.extensions["booking_history_service"] = BookingHistoryService(database.session)
         app.extensions["conversation_service"] = ConversationService(database.session, messaging=messaging)
@@ -84,10 +91,19 @@ def create_app() -> Flask:
 app = create_app()
 
 
-if __name__ == "__main__":
+def run_api(app: Flask) -> None:
     debug = os.getenv("FLASK_DEBUG", "0") == "1"
-    app.run(
-        host="127.0.0.1" if debug else "0.0.0.0",
-        port=8000,
-        debug=debug,
-    )
+    events = app.extensions.get("ticket_events")
+    with events.running() if events else nullcontext():
+        app.run(
+            host="127.0.0.1" if debug else "0.0.0.0",
+            port=8000,
+            debug=debug,
+            use_reloader=False,
+        )
+
+
+if __name__ == "__main__":
+    # Let Docker shutdown follow the same cleanup path as Ctrl+C.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    run_api(app)

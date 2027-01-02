@@ -44,6 +44,22 @@ After generating the [local credentials](../../infra/local/README.md), run this 
 docker compose -f infra/local/docker-compose.yml up --build --detach api
 ```
 
+## Ticket events
+
+[Set up the queues](../../infra/local/README.md#set-up-pgmq) before starting the API with database access. Docker runs `python -m src.app`. With `DATABASE_URL` set, this starts the [event consumer](src/services/ticket_events.py) alongside the HTTP server. The `flask run` commands above serve HTTP only. Importing the app or creating a test client leaves the queue alone.
+
+Flask listens on `ticket_updated` and reads `ticket_events` after connecting, reconnecting or receiving a signal. It also checks every 30 seconds for missed signals and retries. See the [messaging settings](../../infra/local/README.md#shared-messaging-settings).
+
+| Event | Who gets the internal update |
+| --- | --- |
+| Ticket status changed | The customer linked to the Ticket |
+| Approval requested | Active business owners for an owner review, or the customer for a current Quote |
+| Input requested | The customer linked to the Ticket that requested the input |
+
+Flask [checks the saved IDs](../../packages/backend_core/repositories/ticket_event.py) without reading Worker State. It emits the internal `ticket_updated` signal with the app as sender, a recipient and the original message. A subscriber can receive the same update again. It should refresh the current record and check access before showing it.
+
+Flask deletes handled and stale events, archives invalid messages and leaves failed deliveries for retry. It acknowledges an event even when nobody is listening. The signal stays in this process. Live browser updates and delivery across API processes are pending.
+
 ## Joy settings
 
 Joy is optional. For local Compose, set both `OPENAI_API_KEY` and `JOY_MODEL` in the existing `infra/local/.env`. See the [local template](../../infra/local/.env.example) and [setup guide](../../infra/local/README.md#local-settings). Run `docker compose up -d api` from `infra/local` after changes. For a host-run API, set the same variables in the server process environment. Keep the key out of browser code and Git.

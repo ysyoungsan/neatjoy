@@ -691,7 +691,9 @@ The [Worker](../services/worker/src/worker.py) listens on `ticket_ready` and che
 
 Notifications between sweeps trigger only queue reads. Periodic sweeps still cover missed signals, delayed retries, recovery and decisions received before the Step saved its wait. The `--once` command runs a single sweep without starting the listener.
 
-The Worker sends [events for Flask](../packages/backend_core/schemas/queue_message.py) through `ticket_events`. Each event and the corresponding change commit together. PostgreSQL sends an empty `ticket_updated` notification on commit. The event includes the Ticket ID and, where relevant, the Approval or InputRequest ID. Flask can look up the request directly and check who can see it. The Flask consumer is planned.
+The Worker sends [events for Flask](../packages/backend_core/schemas/queue_message.py) through `ticket_events`. Each event and the corresponding change commit together. PostgreSQL sends an empty `ticket_updated` notification on commit. The event includes the Ticket ID and, where relevant, the Approval or InputRequest ID.
+
+The [Flask consumer](../services/api/README.md#ticket-events) checks the queue on startup, after reconnecting, when notified and at regular intervals. It checks the linked customer or active owners using the saved records, without reading Worker State. It signals the local API process, deletes handled or stale events and archives invalid messages. Failed deliveries become available again after the visibility timeout. Live browser updates are planned.
 
 Verify that a committed decision wakes an idle Worker before its next scheduled poll, a rollback publishes nothing, and a restart or duplicate delivery cannot repeat a completed Step. Also test a decision arriving before the Worker saves the waiting State.
 

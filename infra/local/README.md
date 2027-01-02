@@ -28,7 +28,7 @@ Flask and the Worker check the [same settings](../../packages/backend_core/confi
 
 The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `ticket_execution` on startup, after reconnecting and when notified. It also checks periodically for missed work.
 
-The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `ticket_events` and signals `ticket_updated`. Events stay in the queue until Flask consumption is enabled.
+The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `ticket_events` and signals `ticket_updated`. [Flask](../../services/api/README.md#ticket-events) checks the queue on startup, after reconnecting, when notified and at regular intervals.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -40,6 +40,8 @@ The Worker writes [Ticket status changes and new requests](../../services/worker
 | `PGMQ_VISIBILITY_TIMEOUT_SECONDS` | `60` | How long a message stays hidden after a read |
 | `LISTEN_RECONNECT_DELAY_SECONDS` | `5` | How long to wait before reconnecting a listener |
 | `LISTEN_DATABASE_URL` | Unset | Optional direct or session-mode connection to the same database |
+| `API_EVENT_POLL_INTERVAL_SECONDS` | `30` | How often Flask checks for missed events and retries |
+| `API_EVENT_DATABASE_TIMEOUT_SECONDS` | `5` | Time limit for each database statement in the Flask consumer |
 
 Use different names for the two queues and different names for the two channels. Start with a lowercase letter or underscore. Use lowercase letters, digits and underscores only. Queue names can have up to 47 characters and channel names up to 63. [Queue setup](#set-up-pgmq) uses the same names as Flask and the Worker.
 

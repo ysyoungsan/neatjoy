@@ -15,10 +15,13 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from backend_core.config import MessagingConfig
-from backend_core.db.models import InputRequest
+from backend_core.db.models import InputRequest, Ticket
 from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.repositories.step_run import StepRunRepository
-from backend_core.schemas.queue_message import ApprovalDecided, InputResponded, TicketCreated, TicketStatusChanged
+from backend_core.repositories.ticket_event import TicketEventRepository, TicketRecipient
+from backend_core.schemas.queue_message import (
+    ApprovalDecided, InputRequestMessage, InputResponded, TicketCreated, TicketStatusChanged,
+)
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.booking_service import BookingService
@@ -31,6 +34,7 @@ from .test_booking_draft import draft_data
 from .test_booking_lifecycle import _customer_offer
 from .test_booking_request import booking_request
 from .test_booking_workflow import _prepare
+from .test_input_registration import _customer_property
 from .test_job_attempt_integration import _claim, _end, _expire_lease, _validation_result
 from .test_job_resumption import _finish, _start
 from .test_pricing_rules import pricing_data
@@ -186,6 +190,10 @@ def test_rejected_input_request_does_not_save_a_question_or_event(postgres_engin
 
 def test_only_the_current_input_response_can_resume_a_wait_from_the_queue(postgres_engine, build, queue_config):
     case = _seed(postgres_engine, wait=True)
+    with Session(postgres_engine) as session, session.begin():
+        link = _customer_property(session, case.suffix)
+        customer_id = link.customer_id
+        session.get(Ticket, case.ticket_id).customer_property_id = link.id
 
     def ask(inputs, identity):
         if inputs:
@@ -210,13 +218,16 @@ def test_only_the_current_input_response_can_resume_a_wait_from_the_queue(postgr
         request = session.scalars(select(InputRequest)).one()
         assert request.step_run_id == waiting["step_runs"][0]["id"] and request.status == "pending"
         request_id = request.id
-        assert _ticket_events(session, case.ticket_id) == [{
-            "schema_version": 1, "message_type": "input_request",
-            "ticket_id": str(case.ticket_id), "input_request_id": str(request_id),
-        }]
+        event = InputRequestMessage(**common, message_type="input_request", input_request_id=request_id)
+        assert _ticket_events(session, case.ticket_id) == [event.model_dump(mode="json")]
+        events = TicketEventRepository(session)
+        assert events.recipients(event) == [TicketRecipient("customer", customer_id)]
+        assert events.recipients(event.model_copy(update={"input_request_id": uuid4()})) == []
+        assert events.recipients(event.model_copy(update={"ticket_id": uuid4()})) == []
         request.status = "responded"
         request.response_json = {"answer": "Yes"}
         request.responded_at = session.scalar(select(func.clock_timestamp()))
+        assert events.recipients(event) == []
         response = InputResponded(**common, message_type="input_responded", input_request_id=request_id)
         repo = PgmqRepository(session, queue_config)
         repo.send(queue_config.execution_queue, response.model_copy(update={"input_request_id": uuid4()}))

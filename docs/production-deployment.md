@@ -4,7 +4,7 @@ Start with sections 1 and 2 for the first deployment. Repeat sections 3 and 5 fo
 
 Flask saves booking requests. The Worker listens for new work and also checks PostgreSQL every 30 seconds by default. The current booking Workflow covers Quotes and approvals. Accepting a Quote does not book an appointment or take payment.
 
-Complete the database setup in section 4 before starting the Worker or accepting bookings or Approval decisions. Flask consumption of Ticket events and live website updates are still planned.
+Complete the database setup in section 4 before starting Flask and the Worker. Flask consumes Ticket events. Live website updates are still planned.
 
 ## 1. Set up Supabase Cloud once
 
@@ -78,13 +78,15 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 - [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
 - [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.
 - [ ] Check that each new Ticket publishes one `ticket_created` message. Each first owner or customer decision publishes one `approval_decided` message with the Ticket and Approval IDs. Retrying a request must not publish a second message. Check that the notification payload is empty.
-- [ ] Check the [Worker events](../services/worker/README.md#events-for-flask) in `ticket_events`. Expect one event for each Ticket status change and one for each new request. Verify that a rollback leaves no event or notification. Until Flask consumes events, monitor the queue as it grows.
+- [ ] Check the [Worker events](../services/worker/README.md#events-for-flask) in `ticket_events`. Expect one event for each Ticket status change and one for each new request. Verify that a rollback leaves no event or notification.
+- [ ] Start the [Flask consumer](../services/api/README.md#ticket-events) after the server creates its process. Keep `app.extensions["ticket_events"].running()` open for the life of that process and close it on shutdown. Importing `src.app:app` alone does not start it.
+- [ ] Check that Flask reads the queue after subscribing, reconnecting and receiving a notification. Check periodic retries and confirm that only the intended customer or active owners receive an internal update.
 - [ ] Confirm that the Worker reads the execution queue on startup and after reconnecting. Create a booking and approve its Quote while the Worker is idle. Check that each change wakes it before the next sweep. Check that periodic sweeps still find missed updates, delayed retries and expired leases.
 
 ### Flask live updates (planned)
 
-- [ ] On startup or reconnect, subscribe to the updates channel before reading the events queue. Check periodically for missed updates.
-- [ ] Have Flask look up the record by ID and check who can see it. Send live updates through the Next.js server using server-sent events (SSE). Send the latest result on reconnect. Test delivery when a different Flask instance holds the browser connection.
+- [ ] Recheck access before sending live updates through the Next.js server using server-sent events (SSE). Send the latest result on reconnect.
+- [ ] Share updates between API processes before serving live connections from multiple processes. Only the process that consumes the queue message receives the internal signal. Test delivery when a different Flask instance holds the browser connection.
 
 ## 5. Verify the release and recover from failures
 

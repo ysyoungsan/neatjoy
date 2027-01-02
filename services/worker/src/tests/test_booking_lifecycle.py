@@ -9,13 +9,14 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from backend_core.config import MessagingConfig
 from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
 from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.repositories.pgmq import PgmqRepository
+from backend_core.repositories.ticket_event import TicketEventRepository, TicketRecipient
 from backend_core.schemas.queue_message import ApprovalRequest, TicketStatusChanged
 from backend_core.schemas.state import StateData
 from backend_core.services.approval_service import ApprovalService
@@ -28,6 +29,7 @@ from .test_booking_configuration import booking_configuration
 from .test_booking_draft import draft_data
 from .test_booking_rules import _prepare_quote
 from .test_booking_workflow import _prepare, _publish
+from .test_input_registration import _customer_property
 from .test_pricing_rules import pricing_data
 from .test_service_rules import catalogue
 from .test_ticket import _configure
@@ -135,7 +137,7 @@ class BookingApi:
         self.customer = uuid4()
         self.owner = uuid4()
         self.root = Path(__file__).resolve().parents[3] / "api"
-        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_", "PGMQ_", "TICKET_", "LISTEN_")
+        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_", "PGMQ_", "TICKET_", "LISTEN_", "API_EVENT_")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(exclude)}
         self.env.update(
             PYTHONPATH=os.pathsep.join([str(self.root), str(self.root.parents[1] / "packages")]),
@@ -144,9 +146,9 @@ class BookingApi:
             JOY_TRACING_DISABLED="true", PYTHONIOENCODING="utf-8",
         )
 
-    def run(self, **scenario):
+    def run(self, *, script="tests/booking_journey.py", **scenario):
         process = subprocess.run(
-            [os.environ["NEATJOY_API_PYTHON"], "-B", "tests/booking_journey.py"],
+            [os.environ["NEATJOY_API_PYTHON"], "-B", script],
             cwd=self.root, env=self.env, capture_output=True, encoding="utf-8", timeout=60,
             input=json.dumps(dict(customer=str(self.customer), owner=str(self.owner), **scenario)),
         )
@@ -155,6 +157,63 @@ class BookingApi:
 
     def decide(self, booking, actor, decision, *, previous=None):
         return self.run(approval=dict(actor=actor, booking=booking, decision=decision, previous=previous))
+
+
+@pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")
+@pytest.mark.parametrize("queue_config", [
+    MessagingConfig(events_queue="booking_events", updated_channel="booking_updates", batch_size=2),
+])
+def test_flask_consumes_worker_events(
+    postgres_engine, build, owner_admin, booking_configuration, draft_data, queue_config,
+):
+    case, args = _confirm(postgres_engine, booking_configuration, draft_data, "heavy")
+    assert build().poll_once()
+    owner_id, review_id = _pending_review(postgres_engine, owner_admin, case, uuid4())
+    with owner_admin.begin():
+        owner_admin.add(BusinessOwner(auth_user_id=uuid4(), is_active=False))
+    review = ApprovalRequest(
+        schema_version=1, message_type="approval_request", ticket_id=case.ticket_id, approval_id=review_id,
+    )
+    with Session(postgres_engine) as session:
+        events = TicketEventRepository(session)
+        assert events.recipients(review) == [TicketRecipient("owner", owner_id)]
+        # A second customer's real Ticket cannot be paired with the first Approval.
+        other = _customer_property(session, uuid4().hex)
+        ticket = BookingService(session).confirm_booking(
+            customer_id=other.customer_id, customer_property_id=other.id, draft=args["draft"],
+            ticket_type_key=args["ticket_type_key"], request_key=f"booking:{uuid4()}",
+        )
+        assert events.recipients(review.model_copy(update={"ticket_id": ticket.id})) == []
+        status = TicketStatusChanged(schema_version=1, message_type="ticket_status_changed", ticket_id=ticket.id)
+        assert events.recipients(status) == [TicketRecipient("customer", other.customer_id)]
+        session.rollback()
+    ApprovalService(partial(Session, postgres_engine)).record_owner_decision(
+        ticket_id=case.ticket_id, approval_id=review_id, owner_id=owner_id,
+        verify_owner=BusinessOwnerRepository.can_review_ticket, decision="approved",
+    )
+    assert build().poll_once()
+    offer = _customer_offer(postgres_engine, case)
+    before = _rows(postgres_engine, case)
+    with Session(postgres_engine) as session, session.begin():
+        # The old review must be ignored. A bad body must not block a valid update.
+        assert TicketEventRepository(session).recipients(review) == []
+        bad_id = session.scalar(text("SELECT pgmq.send('booking_events', '{}'::jsonb)"))
+        session.execute(text("SELECT pgmq.send('ticket_execution', '{}'::jsonb)"))
+
+    api = BookingApi(postgres_engine, args["ticket_type_key"])
+    api.env.update(
+        PGMQ_EVENTS_QUEUE=queue_config.events_queue, TICKET_UPDATED_CHANNEL=queue_config.updated_channel,
+        PGMQ_BATCH_SIZE="2", API_EVENT_POLL_INTERVAL_SECONDS="60",
+    )
+    assert api.run(
+        script="tests/ticket_event_journey.py", customer_id=str(args["customer_id"]),
+        ticket_id=str(case.ticket_id), approval_id=str(offer.Approval.id),
+    ) == "ok"
+    with Session(postgres_engine) as session:
+        assert session.scalar(text("SELECT count(*) FROM pgmq.q_booking_events")) == 0
+        assert session.scalars(text("SELECT msg_id FROM pgmq.a_booking_events")).all() == [bad_id]
+        assert session.scalars(text("SELECT read_ct FROM pgmq.q_ticket_execution")).all() == [0]
+    assert _rows(postgres_engine, case) == before
 
 
 @pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")

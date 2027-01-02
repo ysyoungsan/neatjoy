@@ -30,6 +30,8 @@ services:
     environment:
       <<: *messaging
       DATABASE_URL: *app-database-url
+      API_EVENT_POLL_INTERVAL_SECONDS:
+      API_EVENT_DATABASE_TIMEOUT_SECONDS:
       SUPABASE_URL: *supabase-internal-url
       SUPABASE_JWT_ISSUER: *supabase-auth-issuer
       SUPABASE_ANON_KEY: ${LOCAL_SUPABASE_ANON_KEY:?Run python init-supabase-env.py from infra/local}

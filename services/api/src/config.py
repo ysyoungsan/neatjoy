@@ -1,4 +1,5 @@
 import os
+from threading import TIMEOUT_MAX
 from typing import Self
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, SecretStr, field_validator
@@ -10,6 +11,21 @@ class Config:
     APPROVAL_MAX_REQUEST_BYTES = 4 * 1024
     SIGN_IN_MAX_REQUEST_BYTES = 4 * 1024
     CONVERSATION_MAX_REQUEST_BYTES = 64 * 1024
+
+
+class TicketEventConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    poll_interval_seconds: int = Field(30, alias="API_EVENT_POLL_INTERVAL_SECONDS", ge=1, le=int(TIMEOUT_MAX))
+    # PostgreSQL accepts timeouts in signed 32-bit milliseconds.
+    database_timeout_seconds: int = Field(5, alias="API_EVENT_DATABASE_TIMEOUT_SECONDS", ge=1, le=2_147_483)
+
+    @classmethod
+    def from_env(cls) -> Self:
+        return cls.model_validate({
+            field.alias: os.environ[field.alias]
+            for field in cls.model_fields.values() if field.alias in os.environ
+        })
 
 
 class GuestSessionConfig(BaseModel):

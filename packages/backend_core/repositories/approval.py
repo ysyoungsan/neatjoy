@@ -6,7 +6,7 @@ from typing import get_args
 from uuid import UUID, uuid5
 
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from backend_core.db.models import (
@@ -83,15 +83,18 @@ class ApprovalRepository:
             )
         )
 
+    @staticmethod
+    def offered_quote_filter():
+        return and_(
+            Approval.target_id == Quote.id, Quote.status == "offered",
+            or_(Quote.expires_at.is_(None), Quote.expires_at > func.statement_timestamp()),
+        )
+
     def pending_quotes(self, customer_id: UUID, **page):
         query = (
             self._pending_requests(owner=False).add_columns(Quote)
             .join_from(Approval, Quote, Quote.id == self.current_quote_id())
-            .where(
-                CustomerProperty.customer_id == customer_id,
-                Approval.target_id == Quote.id, Quote.status == "offered",
-                or_(Quote.expires_at.is_(None), Quote.expires_at > func.statement_timestamp()),
-            )
+            .where(CustomerProperty.customer_id == customer_id, self.offered_quote_filter())
         )
         return self._pending_page(query, **page)
 
@@ -100,23 +103,29 @@ class ApprovalRepository:
         query = self._pending_requests(owner=True).where(active, Approval.target_id == Approval.ticket_id)
         return self._pending_page(query, **page)
 
-    @classmethod
-    def _pending_requests(cls, *, owner: bool):
-        latest = StateRepository.latest_id_for_ticket()
+    @staticmethod
+    def pending_filter():
         other = aliased(Approval)
         duplicate = select(other.id).where(
             other.ticket_id == Approval.ticket_id, other.decision_maker == Approval.decision_maker,
             other.target_type == Approval.target_type, other.target_id == Approval.target_id, other.id != Approval.id,
         ).exists()
         now = func.statement_timestamp()
+        return and_(
+            Approval.decision == "pending", Approval.requested_at <= now, ~duplicate,
+            or_(Approval.expires_at.is_(None), Approval.expires_at > now),
+        )
+
+    @classmethod
+    def _pending_requests(cls, *, owner: bool):
+        latest = StateRepository.latest_id_for_ticket()
         return (
             cls._requests(owner=owner).add_columns(Ticket, State, *CustomerRepository.PROPERTY_COLUMNS)
             .join_from(Approval, Ticket).join_from(Ticket, CustomerProperty).join_from(CustomerProperty, Property)
             .join_from(Ticket, State, State.id == latest)
             .where(
                 Ticket.execution_block.is_(None), State.data["ticket"]["status"].as_string() == "in_progress",
-                Approval.decision == "pending", Approval.requested_at <= now, ~duplicate,
-                or_(Approval.expires_at.is_(None), Approval.expires_at > now),
+                cls.pending_filter(),
             )
         )
 
