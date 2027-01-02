@@ -71,6 +71,9 @@ class TicketEventRepository:
             return []
         if row.decision_maker == "customer":
             return [TicketRecipient("customer", row.customer_id)]
+        return self.active_owners()
+
+    def active_owners(self) -> list[TicketRecipient]:
         # NeatJoy has one business. Only its active owners can review requests.
         owners = self._session.scalars(select(BusinessOwner.id).where(BusinessOwner.is_active))
         return [TicketRecipient("owner", owner_id) for owner_id in owners]

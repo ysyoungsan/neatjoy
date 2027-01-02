@@ -42,6 +42,11 @@ The Worker writes [Ticket status changes and new requests](../../services/worker
 | `LISTEN_DATABASE_URL` | Unset | Optional direct or session-mode connection to the same database |
 | `API_EVENT_POLL_INTERVAL_SECONDS` | `30` | How often Flask checks for missed events and retries |
 | `API_EVENT_DATABASE_TIMEOUT_SECONDS` | `5` | Time limit for each database statement in the Flask consumer |
+| `SSE_HEARTBEAT_SECONDS` | `15` | How long an idle Flask stream waits before sending a heartbeat |
+| `SSE_CONNECTION_TIMEOUT_SECONDS` | `300` | Maximum lifetime of a stream before reconnecting |
+| `SSE_QUEUE_SIZE` | `50` | Pending events per tab before Flask replaces the backlog with a refresh request |
+
+The three [SSE settings](../../services/api/README.md#server-sent-events) apply to Flask only. Use positive whole numbers and keep the heartbeat interval shorter than the connection lifetime.
 
 Use different names for the two queues and different names for the two channels. Start with a lowercase letter or underscore. Use lowercase letters, digits and underscores only. Queue names can have up to 47 characters and channel names up to 63. [Queue setup](#set-up-pgmq) uses the same names as Flask and the Worker.
 

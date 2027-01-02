@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from contextlib import closing
 from queue import Queue
 from threading import Event
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.repositories.ticket_event import TicketRecipient
 from backend_core.schemas.queue_message import ApprovalRequest, TicketStatusChanged
 from src.app import app, create_app
+from src.schemas import SSE_EVENT, SyncEvent
 from src.services.ticket_events import ticket_updated
 
 
@@ -40,6 +42,7 @@ def verify(scenario):
     with (
         patch.object(PgmqRepository, "read", observe_read),
         ticket_updated.connected_to(record, app),
+        closing(app.extensions["ticket_event_service"].subscribe(customer)) as stream,
         app.extensions["ticket_events"].running(),
     ):
         assert idle.wait(5), "Startup must drain every batch"
@@ -48,6 +51,7 @@ def verify(scenario):
         ]
         assert received.empty()
         idle.clear()
+        assert next(stream) == SyncEvent(schema_version=1).encode()
         with Session(engine) as session, session.begin():
             repo = PgmqRepository(session, config)
             repo.send(config.events_queue, status)
@@ -56,6 +60,8 @@ def verify(scenario):
         assert received.get(timeout=1) == (customer, status)
         assert received.get(timeout=1) == (customer, approval)
         assert received.empty()
+        assert next(stream) == SSE_EVENT.validate_python(status.model_dump()).encode()
+        assert next(stream) == SSE_EVENT.validate_python(approval.model_dump()).encode()
 
     # A failed subscriber leaves the delivery hidden until the visibility timeout.
     os.environ.update(API_EVENT_POLL_INTERVAL_SECONDS="1", PGMQ_VISIBILITY_TIMEOUT_SECONDS="1")

@@ -8,15 +8,16 @@ import pytest
 from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from src.app import create_app, run_api
 from src.config import TicketEventConfig
+from src.services.ticket_event_service import TicketEventService
 from src.services.ticket_events import TicketEventConsumer
 
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    for field in MessagingConfig.model_fields.values():
-        monkeypatch.delenv(field.alias, raising=False)
-    for name in ("DATABASE_URL", "OPENAI_API_KEY", "JOY_MODEL", "API_EVENT_POLL_INTERVAL_SECONDS",
-                 "API_EVENT_DATABASE_TIMEOUT_SECONDS"):
+    for config in (MessagingConfig, TicketEventConfig):
+        for field in config.model_fields.values():
+            monkeypatch.delenv(field.alias, raising=False)
+    for name in ("DATABASE_URL", "OPENAI_API_KEY", "JOY_MODEL"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -32,6 +33,17 @@ def test_messaging_settings_are_local_to_each_app(monkeypatch):
     )
     assert "database_engine" not in second.extensions
     assert "ticket_events" not in second.extensions
+    assert "ticket_event_service" not in second.extensions
+
+
+def test_sse_settings(monkeypatch):
+    config = TicketEventConfig.from_env()
+    assert (config.heartbeat_seconds, config.connection_timeout_seconds, config.queue_size) == (15, 300, 50)
+    monkeypatch.setenv("SSE_HEARTBEAT_SECONDS", "3")
+    monkeypatch.setenv("SSE_CONNECTION_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("SSE_QUEUE_SIZE", "12")
+    config = TicketEventConfig.from_env()
+    assert (config.heartbeat_seconds, config.connection_timeout_seconds, config.queue_size) == (3, 90, 12)
 
 
 @pytest.mark.parametrize("name, value", [
@@ -41,6 +53,13 @@ def test_messaging_settings_are_local_to_each_app(monkeypatch):
     ("LISTEN_DATABASE_URL", "invalid-private-url"),
     ("API_EVENT_POLL_INTERVAL_SECONDS", "0"),
     ("API_EVENT_DATABASE_TIMEOUT_SECONDS", "-1"),
+    ("SSE_HEARTBEAT_SECONDS", "0"),
+    ("SSE_HEARTBEAT_SECONDS", "300"),
+    ("SSE_CONNECTION_TIMEOUT_SECONDS", "12"),
+    ("SSE_CONNECTION_TIMEOUT_SECONDS", "invalid"),
+    ("SSE_QUEUE_SIZE", "-1"),
+    ("SSE_QUEUE_SIZE", "0"),
+    ("SSE_QUEUE_SIZE", str(2**64)),
 ])
 def test_invalid_messaging_settings_stop_startup(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
@@ -66,6 +85,7 @@ def test_only_the_serving_process_starts_the_consumer(monkeypatch):
     monkeypatch.setenv("API_EVENT_DATABASE_TIMEOUT_SECONDS", "3")
     app = create_app()
     assert isinstance(app.extensions["ticket_events"], TicketEventConsumer)
+    assert isinstance(app.extensions["ticket_event_service"], TicketEventService)
     config = TicketEventConfig.from_env()
     assert (config.poll_interval_seconds, config.database_timeout_seconds) == (9, 3)
     assert calls == []

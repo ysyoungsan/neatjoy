@@ -7,11 +7,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend_core.repositories.approval import ApprovalConflict, ApprovalNotFound
 from backend_core.repositories.business_owner import BusinessOwnerRepository
+from backend_core.repositories.ticket_event import TicketRecipient
 from backend_core.schemas.approval import PendingOwnerReviews, PendingQuotes
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
 from backend_core.services.authentication_service import AuthenticationService
 from src.app import create_app
 from src.clients.supabase_auth_client import InvalidAccessToken
+from src.services.ticket_event_service import TicketEventService
 
 
 TICKET_ID, APPROVAL_ID, QUOTE_ID = uuid4(), uuid4(), uuid4()
@@ -34,6 +36,7 @@ def client(monkeypatch):
     auth.require_business_owner.return_value = uuid4()
     auth.require_customer.return_value = uuid4()
     app.extensions.update(authentication_service=auth, approval_service=Mock(spec=ApprovalService))
+    app.extensions["ticket_event_service"] = Mock(spec=TicketEventService)
     client = app.test_client()
     client.set_cookie("__Host-neatjoy_guest", token_urlsafe(32))
     return client
@@ -110,16 +113,18 @@ def test_pending_list_dependency_errors_are_safe(client, path, caplog):
 def test_decision_and_replay_use_verified_identity_and_exact_target(client, path, decision):
     auth = client.application.extensions["authentication_service"]
     approvals = client.application.extensions["approval_service"]
-    result = ApprovalResult(APPROVAL_ID, decision)
+    results = [ApprovalResult(APPROVAL_ID, decision, new_decision=True), ApprovalResult(APPROVAL_ID, decision)]
     if path == OWNER:
-        approvals.record_owner_decision.return_value = result
+        approvals.record_owner_decision.side_effect = results
+        recipient = TicketRecipient("owner", auth.require_business_owner.return_value)
         verify = call.require_business_owner("verified-token")
         record = call.record_owner_decision(
             ticket_id=TICKET_ID, approval_id=APPROVAL_ID, decision=decision,
             owner_id=auth.require_business_owner.return_value, verify_owner=BusinessOwnerRepository.can_review_ticket,
         )
     else:
-        approvals.record_quote_decision.return_value = result
+        approvals.record_quote_decision.side_effect = results
+        recipient = TicketRecipient("customer", auth.require_customer.return_value)
         verify = call.require_customer("verified-token")
         record = call.record_quote_decision(
             ticket_id=TICKET_ID, approval_id=APPROVAL_ID, decision=decision,
@@ -135,6 +140,20 @@ def test_decision_and_replay_use_verified_identity_and_exact_target(client, path
         assert "Set-Cookie" not in response.headers
     assert auth.mock_calls == [verify, verify]
     assert approvals.mock_calls == [record, record]
+    client.application.extensions["ticket_event_service"].sync_after_decision.assert_called_once_with(recipient)
+
+
+def test_notification_failure_does_not_change_a_committed_decision(client, caplog):
+    services = client.application.extensions
+    services["approval_service"].record_quote_decision.return_value = ApprovalResult(
+        APPROVAL_ID, "approved", new_decision=True,
+    )
+    services["ticket_event_service"].sync_after_decision.side_effect = RuntimeError("sensitive details")
+    response = client.post(CUSTOMER, json=BODY, headers=AUTH)
+    assert response.status_code == 200
+    assert response.json == {"approval_id": str(APPROVAL_ID), "decision": "approved"}
+    assert "Approval sync failed" in caplog.text
+    assert "sensitive details" not in caplog.text + response.text
 
 
 @pytest.mark.parametrize("path", [OWNER, CUSTOMER])
@@ -183,6 +202,7 @@ def test_failures_do_not_disclose_approval_details(client, path, error, status, 
     record = approvals.record_owner_decision if path == OWNER else approvals.record_quote_decision
     record.side_effect = error("private approval details")
     response = client.post(path, json=BODY, headers=AUTH)
+    client.application.extensions["ticket_event_service"].sync_after_decision.assert_not_called()
     assert response.status_code == status and response.json["code"] == code
     assert "private approval details" not in response.text + caplog.text
 

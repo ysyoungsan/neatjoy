@@ -137,13 +137,13 @@ class BookingApi:
         self.customer = uuid4()
         self.owner = uuid4()
         self.root = Path(__file__).resolve().parents[3] / "api"
-        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_", "PGMQ_", "TICKET_", "LISTEN_", "API_EVENT_")
+        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_", "PGMQ_", "TICKET_", "LISTEN_", "API_EVENT_", "SSE_")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(exclude)}
         self.env.update(
             PYTHONPATH=os.pathsep.join([str(self.root), str(self.root.parents[1] / "packages")]),
             DATABASE_URL=engine.url.render_as_string(hide_password=False),
             BOOKING_TICKET_TYPE_KEY=ticket_type_key, OPENAI_API_KEY="offline-test", JOY_MODEL="test-model",
-            JOY_TRACING_DISABLED="true", PYTHONIOENCODING="utf-8",
+            JOY_TRACING_DISABLED="true", PYTHONIOENCODING="utf-8", SSE_HEARTBEAT_SECONDS="1",
         )
 
     def run(self, *, script="tests/booking_journey.py", **scenario):

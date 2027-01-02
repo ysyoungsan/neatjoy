@@ -45,6 +45,7 @@ def test_only_the_first_decision_writes_and_retries_recheck_access(db_session, r
     before = _snapshot(db_session, case)
     response = record(**args, decision="approved")
     assert response == ApprovalResult(args["approval_id"], "approved")
+    assert response.new_decision
     with db_session.begin():
         row = db_session.get(Approval, response.id)
         decided_at = row.decided_at
@@ -54,7 +55,8 @@ def test_only_the_first_decision_writes_and_retries_recheck_access(db_session, r
         else:
             args["verify_owner"].assert_called_once_with(ANY, args["owner_id"], case.ticket_id)
 
-    assert record(**args, decision="approved") == response
+    replay = record(**args, decision="approved")
+    assert replay == response and not replay.new_decision
     with pytest.raises(ApprovalConflict, match="different decision"):
         record(**args, decision="declined")
     if role == "owner":
@@ -230,6 +232,7 @@ def test_concurrent_conflicting_decisions_have_one_winner(fresh_postgres_engine,
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(submit, ("approved", "declined")))
     assert results.count(None) == 1
+    assert sum(result.new_decision for result in results if result is not None) == 1
     with sessions() as session:
         saved = session.get(Approval, args["approval_id"])
         assert saved.decided_at is not None

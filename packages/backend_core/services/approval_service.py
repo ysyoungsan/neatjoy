@@ -1,7 +1,7 @@
 """Request, record and resume owner assessments and customer Quote decisions."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import get_args
 from uuid import UUID
 
@@ -28,6 +28,8 @@ from backend_core.schemas.statuses import ApprovalDecision, ApprovalStatus
 class ApprovalResult:
     id: UUID
     decision: ApprovalStatus
+    # A replay returns the same decision, but must not trigger another notification.
+    new_decision: bool = field(default=False, compare=False)
 
 
 class ApprovalService:
@@ -244,4 +246,4 @@ class ApprovalService:
                 ticket_id=request.ticket_id, approval_id=request.id,
             ),
         )
-        return ApprovalResult(request.id, decision)
+        return ApprovalResult(request.id, decision, new_decision=True)

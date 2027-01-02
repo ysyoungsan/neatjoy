@@ -2,15 +2,19 @@
 
 import json
 import sys
+from contextlib import closing
 from functools import partial
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from backend_core.db.models import Approval
+from backend_core.repositories.ticket_event import TicketRecipient
 from backend_core.schemas.authentication import VerifiedIdentity
 from backend_core.services.authentication_service import AuthenticationService
 from src.app import app
+from src.schemas import SyncEvent
 from test_booking_tools import _answer, _call, _edit
 
 
@@ -166,14 +170,32 @@ class BookingJourney:
         target = f"quotes/{item['quote_id']}/approvals" if customer else "owner-reviews"
         path = f"/tickets/{ticket_id}/{target}/{item['approval_id']}/decision"
         body = {"decision": decision}
-        result = self._request(path, actor=actor, body=body)
-        assert result == {"approval_id": item["approval_id"], "decision": decision}
+        events = app.extensions["ticket_event_service"]
+        auth = app.extensions["authentication_service"]
+        recipient = TicketRecipient(actor, auth.require_customer(actor) if customer else auth.require_business_owner(actor))
+        sync = SyncEvent(schema_version=1).encode()
+        notify = events.sync_after_decision
+        observed = []
+
+        def check_commit(target):
+            # A different connection must already see the decision when Flask sends the update.
+            with Session(app.extensions["database_engine"]) as session:
+                observed.append((target, session.get(Approval, UUID(item["approval_id"])).decision))
+            notify(target)
+
+        with closing(events.subscribe(recipient)) as stream, patch.object(events, "sync_after_decision", check_commit):
+            assert next(stream) == sync
+            result = self._request(path, actor=actor, body=body)
+            assert result == {"approval_id": item["approval_id"], "decision": decision}
+            if previous is None:
+                assert next(stream) == sync
+            assert self._request(path, actor=actor, body=body) == result
+            opposite = "declined" if decision == "approved" else "approved"
+            self._request(path, actor=actor, body={"decision": opposite}, status=409)
+            assert observed == ([(recipient, decision)] if previous is None else [])
         assert self._request(listing, method="GET", actor=actor) == empty
         if previous is None and customer:
             self._check_history(booking, "in_progress", offer=item, decision=decision)
-        assert self._request(path, actor=actor, body=body) == result
-        opposite = "declined" if decision == "approved" else "approved"
-        self._request(path, actor=actor, body={"decision": opposite}, status=409)
         confirm = f"/conversations/{booking['conversation_id']}/booking/confirm"
         receipt = self._request(confirm, actor="customer", body=booking["confirmation"])
         assert receipt == {"ticket_id": booking["ticket_id"]}

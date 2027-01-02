@@ -50,15 +50,26 @@ docker compose -f infra/local/docker-compose.yml up --build --detach api
 
 Flask listens on `notify_to_api` and reads `pgmq_to_api` after connecting, reconnecting or receiving a signal. It also checks every 30 seconds for missed signals and retries. See the [messaging settings](../../infra/local/README.md#shared-messaging-settings).
 
-| Event | Who gets the internal update |
-| --- | --- |
-| Ticket status changed | The customer linked to the Ticket |
-| Approval requested | Active business owners for an owner review, or the customer for a current Quote |
-| Input requested | The customer linked to the Ticket that requested the input |
-
 Flask [checks the saved IDs](../../packages/backend_core/repositories/ticket_event.py) without reading Worker State. It emits the internal `ticket_updated` signal with the app as sender, a recipient and the original message. A subscriber can receive the same update again. It should refresh the current record and check access before showing it.
 
-Flask deletes handled and stale events, archives invalid messages and leaves failed deliveries for retry. It acknowledges an event even when nobody is listening. The signal stays in this process. Live browser updates and delivery across API processes are pending.
+Flask deletes handled and stale events, archives invalid messages and leaves failed deliveries for retry. It acknowledges an event even when nobody is listening.
+
+### Server-sent events
+
+[TicketEventService](src/services/ticket_event_service.py) prepares updates for each connected tab in one Flask process. The authenticated HTTP stream and the browser connection are still planned.
+
+Each [Flask event](src/schemas.py) has an `event` line with its name and a `data` line with JSON. The [website contract](../web/lib/contracts/ticket-event.ts) expects `schema_version` to be `1` in every event.
+
+| Event | Other JSON fields | Who should refresh |
+| --- | --- | --- |
+| `ticket_status_changed` | `ticket_id` | The customer linked to the Ticket |
+| `approval_request` | `ticket_id`, `approval_id` | Active owners for an owner review, or the customer for a current Quote |
+| `input_request` | `ticket_id`, `input_request_id` | The customer linked to the Ticket |
+| `sync` | None | The recipient should reload their current lists and any open details |
+
+After a new Approval decision commits, Flask sends `sync` to all tabs for the deciding customer or, for an owner review, to all active owners. A retry or failed decision sends nothing. The Worker receives `approval_decided` through `pgmq_to_worker`. A failed live update does not undo the saved decision.
+
+Each connection starts with `sync`, including on reconnect. If a tab falls behind and its queue fills, a single `sync` replaces the backlog. An idle connection gets a `: heartbeat` comment. The stream ends at the connection time limit or earlier if the supplied access token expires. See the [local settings](../../infra/local/README.md#shared-messaging-settings).
 
 ## Joy settings
 

@@ -3,6 +3,7 @@ from uuid import UUID
 
 from backend_core.repositories.approval import ApprovalConflict, ApprovalNotFound
 from backend_core.repositories.business_owner import BusinessOwnerRepository
+from backend_core.repositories.ticket_event import TicketRecipient
 from backend_core.schemas.statuses import ApprovalDecision
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
 from flask import Blueprint, Response, abort, current_app, request
@@ -39,7 +40,13 @@ class ApprovalResource:
             abort(HTTPStatus.BAD_REQUEST)
 
     @staticmethod
-    def _result(result: ApprovalResult) -> Response:
+    def _result(result: ApprovalResult, actor: TicketRecipient) -> Response:
+        # ApprovalService has committed both the decision and the Worker's message.
+        if result.new_decision:
+            try:
+                current_app.extensions["ticket_event_service"].sync_after_decision(actor)
+            except Exception as error:
+                current_app.logger.warning("Approval sync failed (%s)", type(error).__name__)
         return ApiResponse.json(ApprovalDecisionResult(approval_id=result.id, decision=result.decision))
 
     @staticmethod
@@ -68,7 +75,7 @@ class ApprovalResource:
             ticket_id=ticket_id, approval_id=approval_id, owner_id=business_owner_id,
             verify_owner=BusinessOwnerRepository.can_review_ticket, decision=ApprovalResource._decision(),
         )
-        return ApprovalResource._result(result)
+        return ApprovalResource._result(result, TicketRecipient("owner", business_owner_id))
 
     @staticmethod
     @blp.post("/tickets/<uuid:ticket_id>/quotes/<uuid:quote_id>/approvals/<uuid:approval_id>/decision")
@@ -78,7 +85,7 @@ class ApprovalResource:
             ticket_id=ticket_id, approval_id=approval_id, quote_id=quote_id,
             customer_id=customer_id, decision=ApprovalResource._decision(),
         )
-        return ApprovalResource._result(result)
+        return ApprovalResource._result(result, TicketRecipient("customer", customer_id))
 
     @staticmethod
     @blp.errorhandler(PermissionError)

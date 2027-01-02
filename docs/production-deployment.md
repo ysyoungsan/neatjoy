@@ -86,7 +86,9 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 
 ### Flask live updates (planned)
 
-- [ ] Recheck access before sending live updates through the Next.js server using server-sent events (SSE). Send the latest result on reconnect.
+- [ ] Review the [Flask stream settings](../infra/local/README.md#shared-messaging-settings). Keep the heartbeat interval shorter than the proxy's idle timeout and the stream lifetime.
+- [ ] Verify access on every connection through Next.js. Check that each tab receives [`sync`](../services/api/README.md#server-sent-events) on reconnect and refreshes current data.
+- [ ] Submit an Approval decision from one tab. Check that the other tabs for that customer or the active owners refresh. A retry should send no extra update.
 - [ ] Share updates between API processes before serving live connections from multiple processes. Only the process that consumes the queue message receives the internal signal. Test delivery when a different Flask instance holds the browser connection.
 
 ## 5. Verify the release and recover from failures

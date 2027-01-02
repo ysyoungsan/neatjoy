@@ -1,5 +1,5 @@
 from http import HTTPStatus
-from typing import Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE
@@ -7,7 +7,7 @@ from backend_core.schemas.booking_draft import BookingRevision
 from backend_core.schemas.conversation import ConversationSummary
 from backend_core.schemas.property import PropertyRegistration
 from backend_core.schemas.statuses import ApprovalDecision
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 
 class ErrorResponse(BaseModel):
@@ -35,6 +35,46 @@ class ApprovalDecisionResult(BaseModel):
 
     approval_id: UUID
     decision: ApprovalDecision
+
+
+class ServerEvent(BaseModel):
+    """Only the event name goes on the event line. The remaining fields form the JSON data."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    message_type: str
+    schema_version: int = Field(ge=1, le=1)
+
+    def encode(self) -> str:
+        data = self.model_dump_json(exclude={"message_type"})
+        return f"event: {self.message_type}\ndata: {data}\n\n"
+
+
+class TicketStatusChangedEvent(ServerEvent):
+    message_type: Literal["ticket_status_changed"]
+    ticket_id: UUID
+
+
+class ApprovalRequestEvent(ServerEvent):
+    message_type: Literal["approval_request"]
+    ticket_id: UUID
+    approval_id: UUID
+
+
+class InputRequestEvent(ServerEvent):
+    message_type: Literal["input_request"]
+    ticket_id: UUID
+    input_request_id: UUID
+
+
+class SyncEvent(ServerEvent):
+    message_type: Literal["sync"] = "sync"
+
+
+SSE_EVENT = TypeAdapter(Annotated[
+    TicketStatusChangedEvent | ApprovalRequestEvent | InputRequestEvent | SyncEvent,
+    Field(discriminator="message_type"),
+])
 
 
 class ConversationList(BaseModel):

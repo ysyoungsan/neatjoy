@@ -21,6 +21,7 @@ from src.resources.conversation import blp as ConversationBlueprint
 from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
 from src.responses import ApiResponse
+from src.services.ticket_event_service import TicketEventService
 from src.services.ticket_events import TicketEventConsumer, ticket_updated
 
 
@@ -41,6 +42,9 @@ def create_app() -> Flask:
     if database is not None:
         app.extensions["database_engine"] = database.engine
         messaging = app.config["MESSAGING"]
+        updates = TicketEventService(event_config, database.session)
+        app.extensions["ticket_event_service"] = updates
+        ticket_updated.connect(updates.on_ticket_updated, sender=app)
         app.extensions["ticket_events"] = TicketEventConsumer(
             database, messaging, event_config, notify=partial(ticket_updated.send, app),
         )

@@ -1,8 +1,9 @@
 import os
+from sys import maxsize
 from threading import TIMEOUT_MAX
 from typing import Self
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, SecretStr, field_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, SecretStr, field_validator, model_validator
 
 
 class Config:
@@ -19,6 +20,15 @@ class TicketEventConfig(BaseModel):
     poll_interval_seconds: int = Field(30, alias="API_EVENT_POLL_INTERVAL_SECONDS", ge=1, le=int(TIMEOUT_MAX))
     # PostgreSQL accepts timeouts in signed 32-bit milliseconds.
     database_timeout_seconds: int = Field(5, alias="API_EVENT_DATABASE_TIMEOUT_SECONDS", ge=1, le=2_147_483)
+    heartbeat_seconds: int = Field(15, alias="SSE_HEARTBEAT_SECONDS", ge=1, le=int(TIMEOUT_MAX))
+    connection_timeout_seconds: int = Field(300, alias="SSE_CONNECTION_TIMEOUT_SECONDS", ge=1, le=int(TIMEOUT_MAX))
+    queue_size: PositiveInt = Field(50, alias="SSE_QUEUE_SIZE", le=maxsize)
+
+    @model_validator(mode="after")
+    def check_heartbeat(self) -> Self:
+        if self.heartbeat_seconds >= self.connection_timeout_seconds:
+            raise ValueError("SSE_HEARTBEAT_SECONDS must be less than SSE_CONNECTION_TIMEOUT_SECONDS")
+        return self
 
     @classmethod
     def from_env(cls) -> Self:
