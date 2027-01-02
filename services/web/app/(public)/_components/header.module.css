@@ -100,4 +100,11 @@
   .link::after {
     transition: none;
   }
+
+  /* The Hero text stays visible as it scrolls behind the fixed header. */
+  @variant max-desktop {
+    .header[data-mode]:not([data-mode="top"], :has(.menuButton[aria-expanded="true"])) {
+      @apply bg-forest pb-3;
+    }
+  }
 }

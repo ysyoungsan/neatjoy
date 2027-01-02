@@ -22,18 +22,24 @@ export function Header() {
       ref={header}
       className={cn(
         styles.header,
-        "pointer-events-none fixed inset-x-0 top-0 z-10 flex items-center justify-between",
-        "px-header pt-header-top text-(length:--text-link) text-on-forest text-shadow-header",
+        "pointer-events-none fixed inset-x-0 top-0 z-10 flex justify-between",
+        "max-desktop:items-start max-desktop:pl-header-mobile",
+        "desktop:items-center desktop:px-header desktop:pt-header-top",
+        "text-(length:--text-link) text-on-forest text-shadow-header",
         "**:focus-visible:outline-solid **:focus-visible:outline-2 **:focus-visible:outline-offset-4 **:focus-visible:outline-current",
       )}
     >
       <a
-        className={cn(styles.brand, "pointer-events-auto inline-grid min-h-11 items-center text-brand")}
+        className={cn(
+          styles.brand,
+          "pointer-events-auto inline-grid min-h-11 text-brand desktop:items-center",
+          "max-desktop:mt-[6.5vw] max-desktop:min-w-11 max-desktop:items-start max-desktop:text-brand-mobile",
+        )}
         aria-label={navigation.home}
         href="#top"
       >
         <span className={cn(styles.wordmark, "col-start-1 row-start-1")}>{navigation.brand}</span>
-        <span className={cn(styles.monogram, "col-start-1 row-start-1 w-max text-[1.25em]")}>
+        <span className={cn(styles.monogram, "col-start-1 row-start-1 w-max text-[1.5em] desktop:text-[1.25em]")}>
           {navigation.monogram}
         </span>
       </a>

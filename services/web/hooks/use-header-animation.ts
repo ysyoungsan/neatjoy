@@ -2,6 +2,8 @@ import { useRef } from "react";
 import { useGSAP } from "@gsap/react";
 import gsap from "gsap";
 
+import { MOBILE } from "./scroll-media";
+
 gsap.registerPlugin(useGSAP);
 
 export function useHeaderAnimation() {
@@ -24,10 +26,20 @@ export function useHeaderAnimation() {
       });
     }, element);
 
-    // Start the header fade while ScrollSmoother is still easing the Hero into place.
+    const mobile = window.matchMedia(MOBILE);
+    let previousPosition = window.scrollY;
+    let scrollingUp = false;
+
     const updateMode = () => {
       const position = window.scrollY;
-      const mode = position < 1 ? "top" : position < window.innerHeight / 2 ? "leaving" : "compact";
+      // A resize at the same scroll position should preserve the last direction.
+      if (position !== previousPosition) {
+        scrollingUp = position < previousPosition;
+        previousPosition = position;
+      }
+
+      const showMonogram = position >= window.innerHeight / 2 && (!mobile.matches || scrollingUp);
+      const mode = position < 1 ? "top" : showMonogram ? "compact" : "leaving";
       if (element.dataset.mode !== mode) element.dataset.mode = mode;
     };
 

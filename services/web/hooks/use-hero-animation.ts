@@ -4,6 +4,7 @@ import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { SplitText } from "gsap/SplitText";
 
+import { reveal } from "./animation-ease";
 import { DESKTOP, MOBILE, SMOOTH_SCROLL } from "./scroll-media";
 
 gsap.registerPlugin(useGSAP, ScrollTrigger, SplitText);
@@ -17,6 +18,42 @@ const entrance = {
   stagger: 0.1,
   ease: "power4.out",
 };
+
+function animateMobileOpening(root: HTMLElement) {
+  // A short swipe should finish the exit. Only returning to the top plays it back.
+  const scrollTrigger = {
+    trigger: root,
+    start: "top top",
+    end: "bottom top",
+    toggleActions: "play none none reverse",
+  };
+
+  // Separate layers let the first swipe overlap the initial entrance without jumping.
+  const title = gsap.to("[data-title-exit]", {
+    autoAlpha: 0,
+    yPercent: -100,
+    rotation: -entrance.rotation,
+    transformOrigin: entrance.transformOrigin,
+    duration: entrance.duration,
+    stagger: entrance.stagger,
+    ease: reveal,
+    easeReverse: true,
+    scrollTrigger,
+  });
+  const cues = gsap.to("[data-intro], [data-explore]", {
+    autoAlpha: 0,
+    duration: 0.5,
+    stagger: entrance.stagger,
+    ease: "power1.out",
+    easeReverse: true,
+    scrollTrigger,
+  });
+
+  if (window.scrollY > 0) {
+    title.progress(1);
+    cues.progress(1);
+  }
+}
 
 export function useHeroAnimation() {
   const scene = useRef<HTMLElement>(null);
@@ -76,19 +113,7 @@ export function useHeroAnimation() {
         },
       });
 
-      if (mobile) {
-        gsap.to("[data-opening]", {
-          autoAlpha: 0,
-          yPercent: -6,
-          ease: "none",
-          scrollTrigger: {
-            trigger: root,
-            start: "top top",
-            end: "top -25%",
-            scrub: true,
-          },
-        });
-      }
+      if (mobile) animateMobileOpening(root);
     }, root);
   }, { scope: scene });
 

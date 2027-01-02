@@ -1,13 +1,12 @@
 import { useCallback, useRef, type PointerEvent } from "react";
 import { useGSAP } from "@gsap/react";
 import gsap from "gsap";
-import { CustomEase } from "gsap/CustomEase";
 
-import { sweep } from "./animation-ease";
+import { reveal, sweep } from "./animation-ease";
+import { DESKTOP, MOBILE } from "./scroll-media";
 
 gsap.registerPlugin(useGSAP);
 
-const reveal = CustomEase.create("menuReveal", "0.04,0.4,0.32,1");
 const collapsed = "polygon(0% 0%, 100% 0%, 100% 0%, 0% 0%)";
 const expanded = "polygon(0% 0%, 100% 0%, 100% 110%, 0% 100%)";
 const tilt = 7;
@@ -30,7 +29,7 @@ export function useMenuIconHover() {
     const icon = menuIcon.current;
     if (!icon) return;
 
-    gsap.matchMedia().add("(hover: hover) and (prefers-reduced-motion: no-preference)", () => {
+    gsap.matchMedia().add(`${DESKTOP} and (hover: hover) and (prefers-reduced-motion: no-preference)`, () => {
       rotate.current = gsap.quickTo(icon, "rotation", {
         duration: 0.5,
         ease: sweep,
@@ -139,17 +138,39 @@ function animatePanel(timeline: gsap.core.Timeline, closing: boolean) {
   }
 }
 
+const bars = "[data-menu-bars] > span";
+const cross = "[data-close-icon] > span";
+
+function animateMobileIcon(timeline: gsap.core.Timeline, closing: boolean) {
+  // Clip each stroke from one end so the bars and diagonals stay stationary.
+  const drawn = { clipPath: "inset(-100% 0% -100% 0%)", opacity: 1 };
+  const erased = { clipPath: "inset(-100% 0% -100% 100%)", opacity: 0 };
+  const motion = {
+    duration: 0.5,
+    ease: closing ? (progress: number) => 1 - sweep(1 - progress) : sweep,
+  };
+
+  if (!closing) {
+    timeline.set(bars, { ...drawn }, 0);
+    timeline.set(cross, { ...erased }, 0);
+  } else {
+    // The menu may have opened at desktop width, with the bars rotated and scaled.
+    timeline.set("[data-menu-icon]", { rotation: 0 }, 0);
+    timeline.set(bars, { scaleX: 1 }, 0);
+  }
+
+  timeline.to(closing ? cross : bars, { ...motion, ...erased, stagger: 0.1 }, 0);
+  timeline.to(closing ? bars : cross, { ...motion, ...drawn, stagger: -0.1 }, closing ? 0.4 : 0.5);
+}
+
 function animateToggle(timeline: gsap.core.Timeline, closing: boolean) {
   const menu = "[data-menu-label]";
   const close = "[data-close-label]";
-  const bars = "[data-menu-bars] > span";
-  const cross = "[data-close-icon] > span";
   const offset = { yPercent: 25, rotation: tilt, opacity: 0 };
 
   if (!closing) {
     timeline.set([menu, "[data-menu-icon]"], { opacity: 1 }, 0);
     timeline.set(close, offset, 0);
-    timeline.set(cross, { scaleX: 0, opacity: 0 }, 0);
   }
 
   timeline.to(closing ? close : menu, {
@@ -162,6 +183,14 @@ function animateToggle(timeline: gsap.core.Timeline, closing: boolean) {
   timeline.to(closing ? menu : close, {
     yPercent: 0, rotation: 0, opacity: 1, duration: 0.5, ease: "power2.out",
   }, 0.5);
+
+  if (window.matchMedia(MOBILE).matches) {
+    animateMobileIcon(timeline, closing);
+    return;
+  }
+
+  if (!closing) timeline.set(cross, { scaleX: 0, opacity: 0 }, 0);
+  else timeline.set(bars, { clearProps: "clipPath" }, 0);
   timeline.to("[data-menu-icon]", {
     rotation: closing ? 0 : 90, duration: 0.4, ease: "power2.inOut",
   }, closing ? 0.5 : 0);

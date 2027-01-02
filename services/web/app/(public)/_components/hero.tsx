@@ -17,7 +17,7 @@ export function Hero() {
           data-opening
           className={cn(
             "max-desktop:flex max-desktop:min-h-svh max-desktop:flex-col max-desktop:items-start",
-            "max-desktop:justify-end max-desktop:pt-32 max-desktop:pb-5",
+            "max-desktop:justify-end max-desktop:pt-32 max-desktop:pb-[10.5vw]",
             "desktop:pt-[clamp(9rem,100svh-31vw,30.56vw)] desktop:portrait:pt-[calc(100svh-66vw)]",
           )}
         >
@@ -35,15 +35,17 @@ export function Hero() {
           >
             {hero.headline.map((line) => (
               <span className={styles.mask} key={line} aria-hidden="true">
-                <span className="block" data-title-line>{line}</span>
+                <span className="block" data-title-line>
+                  <span className="block" data-title-exit>{line}</span>
+                </span>
               </span>
             ))}
           </h1>
           <p
             data-explore
             className={cn(
-              "flex min-h-11 cursor-default items-center gap-[0.75em] text-link tracking-[-0.02em] text-shadow-explore",
-              "max-desktop:min-w-11 desktop:absolute desktop:top-[calc(100svh-var(--spacing-header)-2.25rem)]",
+              "flex cursor-default items-center gap-[0.75em] text-link tracking-[-0.02em] text-shadow-explore",
+              "max-desktop:min-w-11 desktop:absolute desktop:top-[calc(100svh-var(--spacing-header)-2.25rem)] desktop:min-h-11",
               "desktop:right-[calc(var(--spacing-header)-var(--spacing-gutter))]",
             )}
           >
@@ -54,7 +56,7 @@ export function Hero() {
         <div
           id="hero-details"
           className={cn(
-            "flex flex-col gap-12 pt-[7svh] pb-4",
+            "flex flex-col gap-12 pb-4 max-desktop:mb-[7svh]",
             "desktop:mt-[max(4rem,7.5vw)] desktop:grid desktop:grid-cols-12 desktop:gap-[2.22vw] desktop:py-0",
           )}
         >
@@ -64,7 +66,7 @@ export function Hero() {
               id={id}
               className={cn(
                 "group/detail flex scroll-mt-header flex-col items-start gap-5 text-pretty text-shadow-hero",
-                "desktop:col-span-5 desktop:gap-[max(1.5rem,4.5vw)] desktop:last:col-[9/-1]",
+                "desktop:col-span-5 desktop:gap-[max(1.5rem,5.3vw)] desktop:last:col-[9/-1]",
               )}
             >
               <p>{text}</p>

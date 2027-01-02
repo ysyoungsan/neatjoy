@@ -11,13 +11,20 @@
   --spacing-gutter: 8.333333vw;
   --spacing-header: clamp(1.75rem, 3.47vw, 5rem);
   --spacing-header-top: calc(var(--spacing-header) - 1rem);
+  --spacing-header-mobile: 8vw;
+  /* Centre the mobile links higher on the page while leaving room for the header. */
+  --spacing-menu-top: max(6rem, 22vw, 57.5svh - 58vw);
 
   --text-brand: clamp(1.875rem, 2.35vw, 3.5rem);
   --text-brand--line-height: 1;
   --text-brand--font-weight: 630;
   --text-brand--letter-spacing: -0.085em;
+  --text-brand-mobile: clamp(1.875rem, 8.85vw, 3.5rem);
+  --text-header-mobile: clamp(0.875rem, 3.733vw, 1.5rem);
+  --text-header-mobile--line-height: 1;
   --text-link: clamp(0.875rem, 0.98vw, 1.25rem);
-  --text-menu: clamp(1.875rem, 12.5vw, 4.5rem);
+  --text-menu: clamp(2.25rem, min(16vw, 9svh), 4.5rem);
+  --text-menu-account: calc(var(--text-menu) * 2 / 3);
   --text-menu-desktop: clamp(2rem, 3.75vw, 5.5rem);
   --tracking-menu: -0.055em;
   --text-hero-action: clamp(0.875rem, 1.111vw, 1.5rem);

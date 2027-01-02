@@ -11,8 +11,14 @@ import { cn } from "@/lib/utils";
 import styles from "./header.module.css";
 
 const menuItems = [...navigation.links, navigation.account];
+const menuToggleClass = cn(
+  "flex min-h-11 cursor-pointer items-center gap-[0.85em]",
+  "max-desktop:py-header-mobile max-desktop:pr-header-mobile max-desktop:text-header-mobile",
+);
+const menuIconClass = "grid size-[1.286em] place-items-center desktop:size-[1.125rem]";
 const menuLinkClass = cn(
-  "relative leading-[1.2] after:absolute after:inset-x-0 after:-bottom-1 after:h-0.5 after:bg-current",
+  "relative leading-[1.08333] max-desktop:flex max-desktop:min-h-11 max-desktop:items-center desktop:leading-[1.2]",
+  "after:absolute after:inset-x-0 after:-bottom-1 after:h-0.5 after:bg-current",
   "after:origin-right after:scale-x-0 hover:after:origin-left hover:after:scale-x-100",
   "focus-visible:after:origin-left focus-visible:after:scale-x-100",
   "motion-safe:after:transition-transform motion-safe:after:duration-500 motion-safe:after:ease-underline",
@@ -28,7 +34,7 @@ type MenuPanelProps = Pick<ReturnType<typeof useMenuIconHover>, "buttonProps" | 
 
 function MenuIcon() {
   return (
-    <span className="flex h-3 w-[1.125rem] flex-col justify-between" aria-hidden="true" data-menu-bars>
+    <span className="flex aspect-[3/2] w-full flex-col justify-between" aria-hidden="true" data-menu-bars>
       <span className="h-px bg-current" />
       <span className="h-px bg-current" />
       <span className="h-px bg-current" />
@@ -59,14 +65,17 @@ function MenuPanel({ closing, buttonProps, attachCloseIcon, onExit, closeThen }:
       <DialogClose
         {...buttonProps}
         aria-label={navigation.close}
-        className="absolute top-header-top right-header z-10 flex min-h-11 cursor-pointer items-center gap-[0.85em] text-link"
+        className={cn(
+          menuToggleClass,
+          "absolute top-0 right-0 z-10 desktop:top-header-top desktop:right-header desktop:text-link",
+        )}
       >
         <span className="grid justify-items-end" aria-hidden="true">
           <span data-menu-label className="col-start-1 row-start-1 opacity-0">{navigation.menu}</span>
           <span data-close-label className="col-start-1 row-start-1">{navigation.close}</span>
         </span>
-        <span ref={attachCloseIcon} className="grid size-[1.125rem] place-items-center" aria-hidden="true">
-          <span className="col-start-1 row-start-1 opacity-0" data-menu-icon><MenuIcon /></span>
+        <span ref={attachCloseIcon} className={menuIconClass} aria-hidden="true">
+          <span className="col-start-1 row-start-1 w-full opacity-0" data-menu-icon><MenuIcon /></span>
           <span data-close-icon className="col-start-1 row-start-1 grid w-full">
             <span className="col-start-1 row-start-1 h-px rotate-45 bg-current" />
             <span className="col-start-1 row-start-1 h-px -rotate-45 bg-current" />
@@ -78,8 +87,9 @@ function MenuPanel({ closing, buttonProps, attachCloseIcon, onExit, closeThen }:
         <div data-menu-body className="h-full overflow-y-auto overscroll-contain">
           <div
             className={cn(
-              "grid min-h-full items-center py-24 pr-gutter pl-[16.4vw]",
-              "desktop:grid-cols-[21.333vw_1fr] desktop:gap-[17vw] desktop:pl-[19.8vw]",
+              "grid min-h-full pr-gutter pl-[16.4vw]",
+              "max-desktop:items-start max-desktop:pt-menu-top max-desktop:pb-[min(3rem,6svh)]",
+              "desktop:grid-cols-[21.333vw_1fr] desktop:items-center desktop:gap-[17vw] desktop:py-24 desktop:pl-[19.8vw]",
             )}
           >
             <div ref={frame} className="relative hidden aspect-[1/1.414] max-h-[60svh] overflow-hidden desktop:block">
@@ -96,12 +106,15 @@ function MenuPanel({ closing, buttonProps, attachCloseIcon, onExit, closeThen }:
             </div>
             <nav
               aria-label={navigation.primary}
-              className="flex min-w-0 flex-col items-start text-menu tracking-menu desktop:text-menu-desktop"
+              className="flex min-w-0 flex-col items-start text-menu tracking-tight desktop:text-menu-desktop desktop:tracking-menu"
             >
               {menuItems.map((item, index) => (
                 <div
                   key={item.image}
-                  className="-mb-1 overflow-clip pb-1 focus-within:overflow-visible"
+                  className={cn(
+                    "-mb-1 overflow-clip pb-1 focus-within:overflow-visible",
+                    !("href" in item) && "max-desktop:mt-[min(7vw,4svh)]",
+                  )}
                   onMouseEnter={() => showPreview(index)}
                   onFocus={() => showPreview(index)}
                 >
@@ -112,7 +125,11 @@ function MenuPanel({ closing, buttonProps, attachCloseIcon, onExit, closeThen }:
                       <JoyLauncher
                         {...item}
                         deferLaunch={closeThen}
-                        className={cn("cursor-pointer text-[1em] tracking-[inherit] [&_svg]:size-[0.7em]!", menuLinkClass)}
+                        className={cn(
+                          "cursor-pointer text-[1em] tracking-[inherit] [&_svg]:size-[0.7em]!",
+                          "max-desktop:text-menu-account max-desktop:tracking-tight",
+                          menuLinkClass,
+                        )}
                       />
                     )}
                   </div>
@@ -161,12 +178,12 @@ export function MobileMenu() {
         data-closing={phase === "closing" || undefined}
         className={cn(
           styles.menuButton,
-          "pointer-events-auto flex min-h-11 cursor-pointer items-center gap-[0.85em]",
-          "desktop:absolute desktop:right-header",
+          menuToggleClass,
+          "pointer-events-auto desktop:absolute desktop:right-header",
         )}
       >
         {navigation.menu}
-        <span ref={menuIcon} className="grid size-[1.125rem] place-items-center" aria-hidden="true">
+        <span ref={menuIcon} className={menuIconClass} aria-hidden="true">
           <MenuIcon />
         </span>
       </DialogTrigger>
