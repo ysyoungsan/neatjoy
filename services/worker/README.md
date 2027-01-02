@@ -218,7 +218,9 @@ Pytest starts a separate database on a random localhost port. It uses a temporar
 
 The [tests](src/tests/test_pgmq_integration.py) run the [setup command](../../migrations/database/setup_pgmq.py) as `postgres` and use the [shared PGMQ repository](../../packages/backend_core/repositories/pgmq.py) as `neatjoy_app`. They check both queues, custom names, repeated setup, permissions, rollback and redelivery. The same image setting works for the full Worker suite. If the selected image lacks PGMQ, the queue tests fail.
 
-The caller controls the transaction. Send a message in the same transaction as the business change. Commit a read before processing the batch. Pass the delivery to `delete` or `archive` so the message ID stays paired with its queue. If a message fails validation, its delivery has `message=None`. The caller can archive it and process the rest of the batch.
+The caller controls the transaction. Send a message in the same transaction as the business change. The repository also sends an empty notification when that transaction commits. A rollback cancels both. Commit a read before processing the batch. Pass the delivery to `delete` or `archive` so the message ID stays paired with its queue. If a message fails validation, its delivery has `message=None`. The caller can archive it and process the rest of the batch.
+
+The tests also run the [shared listener](../../packages/backend_core/notifications.py) on both channels and force a disconnect in the temporary database. The listener signals the consumer after it subscribes, after it reconnects and when a notification arrives. The consumer should clear the signal before reading and drain the queue until it is empty. One signal can cover several messages. Keep periodic checks for missed signals.
 
 To switch back to installed PostgreSQL, run `Remove-Item Env:NEATJOY_TEST_POSTGRES_IMAGE`. Keep `NEATJOY_RUN_CONCURRENCY_TESTS` set to `1` for isolated tests. If the installed server lacks PGMQ, only the queue tests are skipped.
 

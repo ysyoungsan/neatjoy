@@ -2,11 +2,15 @@
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
+import psycopg
 import pytest
 from psycopg.errors import InsufficientPrivilege
 from pydantic import ValidationError
@@ -15,6 +19,7 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import sessionmaker
 
 from backend_core.config import MessagingConfig
+from backend_core.notifications import PostgresListener
 from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.schemas.queue_message import (
     ApprovalDecided, ApprovalRequest, InputRequestMessage, InputResponded, TicketCreated, TicketStatusChanged,
@@ -64,6 +69,98 @@ def queue_sessions(admin, fresh_postgres_engine):
     result = _setup(admin)
     assert result.returncode == 0, result.stderr
     return sessionmaker(fresh_postgres_engine)
+
+
+@contextmanager
+def _listening(engine, config, channel):
+    listener = PostgresListener(engine, config, channel=channel)
+    wake, stop = Event(), Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = executor.submit(listener.run, wake=wake, stop=stop)
+        try:
+            assert wake.wait(5), "The consumer must check the queue immediately after LISTEN"
+            wake.clear()
+            yield wake
+        finally:
+            stop.set()
+            task.result(timeout=3)
+
+
+def test_send_notifies_only_on_commit_and_keeps_the_payload_empty(queue_sessions, fresh_postgres_engine):
+    config = MessagingConfig(batch_size=2)
+    queue = config.execution_queue
+    message = TicketCreated(schema_version=1, message_type="ticket_created", ticket_id=uuid4())
+    url = fresh_postgres_engine.url.set(drivername="postgresql")
+    with psycopg.connect(url.render_as_string(hide_password=False), autocommit=True) as observer:
+        observer.execute("LISTEN ticket_ready")
+        with queue_sessions() as session:
+            repo = PgmqRepository(session, config)
+            repo.send(queue, message)
+            assert not list(observer.notifies(timeout=0.1))
+            session.rollback()
+            assert not list(observer.notifies(timeout=0.1))
+
+            # Identical signals can be folded together. Both queue entries must survive.
+            ids = {repo.send(queue, message) for _ in range(config.batch_size)}
+            session.commit()
+        notice, = observer.notifies(timeout=3, stop_after=1)
+        assert notice.channel == config.ready_channel and notice.payload == ""
+        with queue_sessions.begin() as session:
+            deliveries = PgmqRepository(session, config).read(queue)
+            assert len(deliveries) == 2
+            assert {item.message_id for item in deliveries} == ids
+
+
+def test_each_listener_wakes_for_its_own_queue(queue_sessions, fresh_postgres_engine):
+    config = MessagingConfig(ready_channel="select", updated_channel="custom_updates")
+    ticket = {"schema_version": 1, "ticket_id": uuid4(), "approval_id": uuid4()}
+    request = ApprovalRequest(**ticket, message_type="approval_request")
+    decision = ApprovalDecided(**ticket, message_type="approval_decided")
+    with (
+        _listening(fresh_postgres_engine, config, config.ready_channel) as worker,
+        _listening(fresh_postgres_engine, config, config.updated_channel) as flask,
+    ):
+        for queue, body, target, other in (
+            (config.events_queue, request, flask, worker),
+            (config.execution_queue, decision, worker, flask),
+        ):
+            with queue_sessions.begin() as session:
+                PgmqRepository(session, config).send(queue, body)
+            assert target.wait(3)
+            target.clear()
+            assert not other.is_set()
+            with queue_sessions.begin() as session:
+                delivery, = PgmqRepository(session, config).read(queue)
+                assert delivery.message == body
+
+
+def test_listener_reconnects_and_requests_a_queue_check_after_disconnect(queue_sessions, fresh_postgres_engine):
+    url = fresh_postgres_engine.url.update_query_dict({"application_name": "test_listener"})
+    config = MessagingConfig(listen_database_url=url.render_as_string(hide_password=False), reconnect_delay_seconds=1)
+    queue = config.execution_queue
+    message = TicketCreated(schema_version=1, message_type="ticket_created", ticket_id=uuid4())
+    listener_pid = text("""
+        SELECT pid FROM pg_stat_activity
+        WHERE application_name = 'test_listener' AND usename = current_user AND xact_start IS NULL
+    """)
+    with _listening(fresh_postgres_engine, config, config.ready_channel) as wake:
+        with queue_sessions.begin() as session:
+            pid = session.execute(listener_pid).scalar_one()
+            assert session.scalar(text("SELECT pg_terminate_backend(:pid, 2000)"), {"pid": pid})
+            PgmqRepository(session, config).send(queue, message)
+
+        assert wake.wait(5)
+        wake.clear()
+        with queue_sessions.begin() as session:
+            assert session.execute(listener_pid).scalar_one() != pid
+            repo = PgmqRepository(session, config)
+            delivery, = repo.read(queue)
+            assert delivery.message == message
+            repo.send(queue, message)
+        assert wake.wait(3), "The new connection must subscribe again"
+
+    with queue_sessions.begin() as session:
+        assert session.scalar(listener_pid) is None
 
 
 def test_setup_creates_durable_queues_and_allows_message_delivery(admin, queue_sessions):

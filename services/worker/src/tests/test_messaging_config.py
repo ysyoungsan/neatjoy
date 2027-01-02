@@ -1,9 +1,15 @@
 """Shared Flask and Worker settings, independent of a running database."""
 
+from threading import Event
+from unittest.mock import Mock
+
+import psycopg
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import create_engine
 
 from backend_core.config import MessagingConfig
+from backend_core.notifications import PostgresListener
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +28,30 @@ def test_default_settings():
     assert config.visibility_timeout_seconds == 60
     assert config.reconnect_delay_seconds == 5
     assert config.listen_database_url is None
+
+
+def test_listener_rejects_an_unconfigured_channel():
+    engine = create_engine("postgresql+psycopg://localhost/postgres")
+    with pytest.raises(ValueError, match="channel"):
+        PostgresListener(engine, MessagingConfig(), channel="unrelated")
+
+
+def test_listener_retries_without_logging_credentials_and_stops_during_backoff(monkeypatch, caplog):
+    config = MessagingConfig(reconnect_delay_seconds=19)
+    engine = create_engine("postgresql+psycopg://app:private-password@db/postgres")
+    listener = PostgresListener(engine, config, channel=config.updated_channel)
+    connect = Mock(side_effect=psycopg.OperationalError("private-password"))
+    monkeypatch.setattr(psycopg, "connect", connect)
+    wake, stop = Event(), Event()
+    wait = Mock(side_effect=lambda seconds: stop.set())
+    monkeypatch.setattr(stop, "wait", wait)
+
+    listener.run(wake=wake, stop=stop)
+
+    connect.assert_called_once()
+    wait.assert_called_once_with(config.reconnect_delay_seconds)
+    assert not wake.is_set()
+    assert "OperationalError" in caplog.text and "private-password" not in caplog.text
 
 
 def test_overrides_are_immutable_and_keep_credentials_private(monkeypatch):

@@ -24,7 +24,7 @@ After editing, run `docker compose config --quiet` to validate without printing 
 
 ### Shared messaging settings
 
-Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. Both still use the existing request and polling paths. These settings do not create queues or start listeners.
+Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends a notification with each queue message. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The services still use the existing request and polling paths and do not start listeners automatically.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

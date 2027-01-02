@@ -8,6 +8,9 @@ from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
 
+CONNECT_TIMEOUT_SECONDS = 5
+
+
 @dataclass(frozen=True)
 class Database:
     """Share an Engine across operations and open a fresh Session for each."""
@@ -30,7 +33,7 @@ class Database:
     def create_engine(url: str) -> Engine:
         return create_engine(
             Database.parse_url(url),
-            connect_args={"connect_timeout": 5},
+            connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS},
             hide_parameters=True,
             pool_pre_ping=True,
         )
