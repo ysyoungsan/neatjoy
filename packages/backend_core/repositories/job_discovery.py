@@ -18,7 +18,7 @@ from backend_core.db.models.workflow import Workflow
 from backend_core.schemas.reconciliation import RECONCILIATION_STEP, RECONCILIATION_TYPE, ReconciliationRequest
 from backend_core.schemas.state import StateData
 from backend_core.schemas.statuses import TicketClosureReason
-from backend_core.schemas.workflow import StepDefinition, WorkflowDefinition
+from backend_core.schemas.workflow import StepDefinition, StepType, WorkflowDefinition
 
 from .claim import ClaimRepository, ClaimRules, PendingWait, VerifyReconciliation
 from .job_context import JobContextRepository
@@ -48,6 +48,7 @@ class TicketCandidate:
     expected_state_version: int | None = None
     job: JobCandidate | None = None
     closure_reason: TicketClosureReason | None = None
+    wait_type: StepType | None = None
 
 
 @dataclass(frozen=True)
@@ -179,7 +180,9 @@ class JobDiscoveryRepository:
                 ticket_id=ticket, job_id=job.id, expected_state_version=evidence.version,
                 expected_previous_attempt_id=previous.id if previous else None, wait_response_id=None,
             )
-            candidates[ticket] = TicketCandidate(ticket, "execute", evidence.version, job=candidate)
+            candidates[ticket] = TicketCandidate(
+                ticket, "execute", evidence.version, job=candidate, wait_type=step.type if wait_id else None,
+            )
 
         eligible = JobContextRepository(session).select_contexts(context_jobs.values())
         for ticket, (job, _) in context_jobs.items():

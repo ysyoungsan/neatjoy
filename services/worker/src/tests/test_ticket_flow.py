@@ -1,5 +1,6 @@
 """TicketFlow routing boundaries. Only JobFlowManager can claim work."""
 
+from dataclasses import replace
 from unittest.mock import Mock, call
 from uuid import uuid4
 
@@ -62,6 +63,36 @@ def test_rechecks_same_ticket_after_each_job_and_forwards_exact_claim(route):
         call.discover_ticket(case.ticket_id), call.run_job(**second.job),
         call.discover_ticket(case.ticket_id),
     ]
+
+
+@pytest.mark.parametrize("mismatch", ["type", "id", "initialise", "finalise", "no_wait"])
+def test_response_only_resumes_the_matching_wait(route, mismatch):
+    case, manager = route
+    response = uuid4()
+    candidate = replace(_execute(case, response=response), wait_type="approval")
+    manager.discover_ticket.return_value = {
+        "type": replace(candidate, wait_type="input_request"),
+        "id": replace(_execute(case, response=uuid4()), wait_type="approval"),
+        "initialise": TicketCandidate(case.ticket_id, "initialise"),
+        "finalise": TicketCandidate(case.ticket_id, "finalise", 9, closure_reason="completed"),
+        "no_wait": _execute(case),
+    }[mismatch]
+    result = TicketFlow(case.ticket_id, manager, expected_wait=("approval", response)).kickoff()
+    assert result.disposition == "no_work"
+    manager.run_job.assert_not_called()
+
+
+def test_matching_response_does_not_restrict_successor_jobs(route):
+    case, manager = route
+    response = uuid4()
+    other = case.next_job()
+    resumed = replace(_execute(case, 4, uuid4(), response), wait_type="input_request")
+    successor = _execute(other, 9)
+    manager.discover_ticket.side_effect = [resumed, successor]
+    manager.run_job.side_effect = [_result(case, 9), _result(other, 14, status="waiting")]
+    result = TicketFlow(case.ticket_id, manager, expected_wait=("input_request", response)).kickoff()
+    assert result.disposition == "waiting"
+    assert manager.run_job.call_args_list == [call(**resumed.job), call(**successor.job)]
 
 
 @pytest.mark.parametrize("status", ["waiting", "failed", "recovery_required"])

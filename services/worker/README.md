@@ -1,13 +1,18 @@
 # NeatJoy Worker
 
-The [Worker](src/worker.py) polls PostgreSQL for Tickets ready for initialisation, execution, resumption or closure. It starts immediately and runs until you press Ctrl+C or send SIGTERM. Shutdown wakes an idle Worker or lets the active recovery transaction or Job finish before stopping.
+The [Worker](src/worker.py) listens for `ticket_ready` and reads the [execution queue](src/services/execution_queue.py) on startup, after reconnecting and when a notification arrives. One notification can cover several messages. The Worker also checks PostgreSQL periodically, even if the listener is offline. Press Ctrl+C or send SIGTERM to let the current Job or repair finish and stop the listener.
 
 ## Polling and dispatch
 
-Each sweep has two passes. Both follow all discovery pages, including empty pages with a continuation cursor.
+Between sweeps, a notification wakes the Worker to check only the queue. It commits each batch read before running any Jobs. A message identifies one Ticket. An Approval or InputRequest response must match the type and ID of the current wait. The Worker checks the saved response again when claiming the Job.
+
+The Worker deletes handled and stale messages and archives invalid ones. If execution or acknowledgement fails, the message can be read again after the [visibility timeout](../../infra/local/README.md#shared-messaging-settings). Each delivery goes through the same eligibility and claim checks.
+
+Each full sweep has three parts.
 
 1. [Recovery](src/services/job_recovery.py) checks expired JobAttempts, due Step retries and reconciliation requests. Each repair commits or rolls back independently.
-2. [Normal discovery](../../docs/spec.md#claim-and-continuation) starts from the beginning and can pick up a repaired Ticket immediately. [TicketFlowManager](src/managers/ticket_flow_manager.py) rechecks progress and handles initialisation and closure. [TicketFlow](src/flows/ticket_flow.py) can run several Jobs in order. [JobFlowManager](src/managers/job_flow_manager.py) owns each claim and lease.
+2. The Worker reads batches until the queue is empty or the polling interval has elapsed. It finishes the current batch before switching to discovery.
+3. [Normal discovery](../../docs/spec.md#claim-and-continuation) checks all pages for remaining eligible work, including repaired Tickets. [TicketFlowManager](src/managers/ticket_flow_manager.py) rechecks progress and handles initialisation and closure. [TicketFlow](src/flows/ticket_flow.py) can run several Jobs in order. [JobFlowManager](src/managers/job_flow_manager.py) owns each claim and lease.
 
 A failure on one Ticket leaves unrelated Tickets eligible. Recovery never invokes business handlers. A delayed retry waits for a sweep at or after its `not_before` time.
 
@@ -70,7 +75,7 @@ For customer consent, Flask can call `ApprovalService.record_quote_decision()` w
 
 Both operations require a Ticket ID, an Approval ID and either `approved` or `declined`. The backend supplies the verified identity. Each operation opens a short transaction, locks the Ticket and Approval, and records the first valid decision using PostgreSQL time. An authorised repeat of the same decision returns the saved result without changing its timestamp. A conflicting answer is rejected.
 
-The service changes only the Approval. A response can arrive before the Step publishes its wait. Normal Worker polling resumes the Step once the wait is saved and the Job is eligible.
+The service saves the decision and queues `approval_decided` in one transaction. If the Worker reads the message before the Step saves its wait, a later sweep finds the saved decision and resumes the eligible Job.
 
 ## Step inputs
 
@@ -146,7 +151,7 @@ All four values must be positive whole seconds. The lease duration must exceed t
 
 Use Python 3.13 to match the [Docker image](Dockerfile). Run these commands from the repository root.
 
-Apply the [local migrations](../../infra/local/README.md#apply-application-migrations) before polling. For direct Python runs, set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file.
+Apply the [local migrations](../../infra/local/README.md#apply-application-migrations) and [set up PGMQ](../../infra/local/README.md#set-up-pgmq) before starting the Worker. For direct Python runs, set `DATABASE_URL` to `postgresql+psycopg://neatjoy_app:<runtime-password>@127.0.0.1:55322/postgres`. Use `LOCAL_SUPABASE_APP_PASSWORD` from the ignored `infra/local/.env` file.
 
 ### Windows PowerShell
 
@@ -180,7 +185,7 @@ docker compose -f infra/local/docker-compose.yml run --build --rm worker
 
 ## Run once
 
-Append `--once` for one recovery pass followed by one normal Ticket pass. The command exits with code `1` on a discovery, recovery or execution error, a new manual hold, a missing reconciliation Ticket type, or a Job that fails or needs recovery. A successful reconciliation request, scheduled delays, existing manual holds, stale candidates, business waits and declines count as success.
+Append `--once` for a single sweep including recovery, queued work and normal discovery. This mode starts no listener. The command exits with code `1` on a queue, discovery, recovery or execution error, a new manual hold, a missing reconciliation Ticket type, or a Job that fails or needs recovery. A successful reconciliation request, scheduled delays, existing manual holds, stale candidates, business waits and declines count as success.
 
 ```sh
 docker compose -f infra/local/docker-compose.yml run --build --rm worker python -m src.app --once
@@ -210,7 +215,7 @@ Without this opt-in, pytest skips the concurrency and PGMQ tests. Rollback tests
 With the settings above, run just the queue and listener tests from the repository root.
 
 ```powershell
-python -m pytest -q services/worker/src/tests/test_pgmq_integration.py
+python -m pytest -q services/worker/src/tests/test_pgmq_integration.py services/worker/src/tests/test_execution_queue.py
 ```
 
 Pytest starts a separate database on a random localhost port. It uses a temporary password, keeps the data in memory and removes the container afterwards. It does not use the running Supabase database or its volumes.

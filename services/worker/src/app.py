@@ -49,6 +49,7 @@ class WorkerFactory:
     def build(self) -> Worker:
         from managers.job_flow_manager import JobFlowManager
         from managers.ticket_flow_manager import TicketFlowManager
+        from services.execution_queue import ExecutionQueue
         from services.input_registration import InputResolverFactory
         from worker import Worker
 
@@ -61,7 +62,10 @@ class WorkerFactory:
             self._database.session, self._handlers, worker_id=str(uuid4()), config=self._config,
             input_resolvers=InputResolverFactory(self._database.session).build(self._input_resolvers),
         )
-        return Worker(TicketFlowManager(jobs), self._config, recovery=self._recovery)
+        return Worker(
+            TicketFlowManager(jobs), self._config, recovery=self._recovery,
+            queue=ExecutionQueue(self._database, self._config),
+        )
 
     @contextmanager
     def _recovery(self) -> Iterator[JobRecoveryService]:
@@ -78,10 +82,10 @@ class WorkerFactory:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Poll NeatJoy Tickets")
+    parser = argparse.ArgumentParser(description="Process NeatJoy Tickets")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-config", action="store_true", help="Validate settings and exit")
-    mode.add_argument("--once", action="store_true", help="Run one complete discovery sweep and exit")
+    mode.add_argument("--once", action="store_true", help="Check the queue and run one discovery sweep")
     args = parser.parse_args(argv)
     try:
         config = WorkerConfig.from_env(require_openai_key=False)
@@ -113,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
             previous[signum] = signal.signal(signum, request_stop)
         if args.once:
             return 0 if worker.poll_once() else 1
-        logging.info("Worker polling started")
+        logging.info("Worker listening for Ticket execution and checking periodically")
         worker.run()
         return 0
     finally:

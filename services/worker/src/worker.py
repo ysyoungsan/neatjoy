@@ -1,16 +1,21 @@
-"""Repair interrupted work before normal Ticket polling in each sweep."""
+"""Run queued Tickets promptly and sweep for missed work and recovery."""
 
 import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from threading import Event
+from threading import Event, Thread
+from time import monotonic
 from uuid import UUID
 
-from backend_core.repositories.job_discovery import TicketCandidate
+from backend_core.database import CONNECT_TIMEOUT_SECONDS
+from backend_core.repositories.pgmq import QueueDelivery
 from backend_core.repositories.recovery import RecoveryCandidate, RecoveryDiscoveryPage
+from backend_core.schemas.queue_message import ApprovalDecided, InputResponded
+from backend_core.schemas.workflow import StepType
 from config import WorkerConfig
 from managers.job_flow_manager import JobAttemptCommitError
 from managers.ticket_flow_manager import TicketFlowManager
+from services.execution_queue import ExecutionQueue
 from services.job_recovery import JobRecoveryService
 
 
@@ -20,28 +25,94 @@ logger = logging.getLogger(__name__)
 class Worker:
     def __init__(
         self, manager: TicketFlowManager, config: WorkerConfig,
-        *, recovery: Callable[[], AbstractContextManager[JobRecoveryService]],
+        *, recovery: Callable[[], AbstractContextManager[JobRecoveryService]], queue: ExecutionQueue,
     ):
         self._manager = manager
         self._recovery = recovery
+        self._queue = queue
         self._config = config
         self._stop = Event()
+        self._wake = Event()
 
     def stop(self) -> None:
         """Wake an idle Worker or drain the current Job before taking more work."""
         self._stop.set()
+        self._wake.set()
 
     def run(self) -> None:
-        """Start immediately, then wait between sweeps, including after discovery errors."""
-        while not self._stop.is_set():
-            self.poll_once()
-            self._stop.wait(self._config.poll_interval_seconds)
+        """Notifications trigger targeted reads without postponing periodic sweeps."""
+        if self._stop.is_set():
+            return
+        listener = Thread(
+            target=self._queue.listen, kwargs={"wake": self._wake, "stop": self._stop},
+            name="ticket-ready-listener", daemon=True,
+        )
+        listener.start()
+        try:
+            # LISTEN signals once subscribed. Keep polling even if it cannot connect.
+            self._wake.wait(min(CONNECT_TIMEOUT_SECONDS, self._config.poll_interval_seconds))
+            next_sweep = 0
+            while not self._stop.is_set():
+                self._wake.clear()
+                if monotonic() >= next_sweep:
+                    self.poll_once()
+                    next_sweep = monotonic() + self._config.poll_interval_seconds
+                else:
+                    self._drain_queue(next_sweep)
+                if not self._stop.is_set():
+                    self._wake.wait(max(0, next_sweep - monotonic()))
+        finally:
+            self.stop()
+            listener.join()
 
     def poll_once(self) -> bool:
-        """Commit repairs first. Normal discovery decides which Tickets can run."""
+        """Commit repairs first, then check queued work and any remaining eligible Tickets."""
         recovered = self._poll_pages("Recovery", self._discover_recovery, self._recover)
-        executed = self._poll_pages("Ticket", self._manager.discover_tickets, self._run_ticket)
-        return recovered and executed
+        consumed = self._drain_queue(monotonic() + self._config.poll_interval_seconds)
+        executed = self._poll_pages(
+            "Ticket", self._manager.discover_tickets, lambda candidate: self._run_ticket(candidate.ticket_id),
+        )
+        return recovered and consumed and executed
+
+    def _drain_queue(self, deadline: float) -> bool:
+        success = True
+        while not self._stop.is_set():
+            try:
+                deliveries = self._queue.read()
+            except Exception as error:
+                logger.error("Execution queue read failed (%s)", type(error).__name__)
+                return False
+            if not deliveries:
+                break
+            for delivery in deliveries:
+                if self._stop.is_set():
+                    return success
+                if not self._process_delivery(delivery):
+                    success = False
+            # A busy queue must still give recovery and delayed retries a turn.
+            if monotonic() >= deadline:
+                self._wake.set()
+                break
+        return success
+
+    def _process_delivery(self, delivery: QueueDelivery) -> bool:
+        message = delivery.message
+        if message is None:
+            logger.warning("Invalid execution message %s", delivery.message_id)
+        else:
+            expected_wait = None
+            if isinstance(message, ApprovalDecided):
+                expected_wait = ("approval", message.approval_id)
+            elif isinstance(message, InputResponded):
+                expected_wait = ("input_request", message.input_request_id)
+            if not self._run_ticket(message.ticket_id, expected_wait=expected_wait):
+                return False
+        try:
+            self._queue.acknowledge(delivery)
+        except Exception as error:
+            logger.error("Execution message %s acknowledgement failed (%s)", delivery.message_id, type(error).__name__)
+            return False
+        return True
 
     def _poll_pages(self, name: str, discover: Callable, process: Callable) -> bool:
         cursor = None
@@ -93,10 +164,11 @@ class Worker:
             logger.info("Ticket %s recovery %s", candidate.ticket_id, outcome)
         return True
 
-    def _run_ticket(self, candidate: TicketCandidate) -> bool:
-        ticket_id = candidate.ticket_id
+    def _run_ticket(self, ticket_id: UUID, *, expected_wait: tuple[StepType, UUID] | None = None) -> bool:
         try:
-            result = self._manager.run_ticket(ticket_id, should_stop=self._stop.is_set)
+            result = self._manager.run_ticket(
+                ticket_id, should_stop=self._stop.is_set, expected_wait=expected_wait,
+            )
         except JobAttemptCommitError as error:
             logger.error("Unconfirmed commit for Ticket %s, JobAttempt %s", ticket_id, error.job_attempt_id)
             return False

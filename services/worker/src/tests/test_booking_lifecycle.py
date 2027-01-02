@@ -15,10 +15,10 @@ from sqlalchemy.orm import Session
 from backend_core.config import MessagingConfig
 from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
 from backend_core.repositories.business_owner import BusinessOwnerRepository
-from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.schemas.state import StateData
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.booking_service import BookingService
+from services.execution_queue import ExecutionQueue
 
 from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_assessment_rules import assessment_data
@@ -160,7 +160,16 @@ class BookingApi:
 @customer_decisions
 def test_joy_to_ticket_closure(
     postgres_engine, build, owner_admin, booking_configuration, buildup, decision, price, quote_status, reason, queue_config,
+    monkeypatch,
 ):
+    messages = []
+    acknowledge = ExecutionQueue.acknowledge
+
+    def record_delivery(queue, delivery):
+        acknowledge(queue, delivery)
+        messages.append(delivery.message)
+
+    monkeypatch.setattr(ExecutionQueue, "acknowledge", record_delivery)
     with Session(postgres_engine) as session, session.begin():
         case, target = _configure(session, count=1, workflow=_prepare_quote())
         configuration = _publish(session, booking_configuration)
@@ -196,12 +205,9 @@ def test_joy_to_ticket_closure(
 
     # The HTTP client retries both confirmation and decisions, including after closure.
     decisions.append(offer.Approval.id)
-    with Session(postgres_engine) as session:
-        deliveries = PgmqRepository(session, queue_config).read(queue_config.execution_queue)
-        messages = [item.message for item in sorted(deliveries, key=lambda item: item.message_id)]
-        assert all(message.ticket_id == case.ticket_id for message in messages)
-        assert messages[0].message_type == "ticket_created"
-        assert [message.approval_id for message in messages[1:]] == decisions
+    assert all(message.ticket_id == case.ticket_id for message in messages)
+    assert messages[0].message_type == "ticket_created"
+    assert [message.approval_id for message in messages[1:]] == decisions
 
 
 @customer_decisions

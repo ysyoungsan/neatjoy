@@ -26,7 +26,7 @@ After editing, run `docker compose config --quiet` to validate without printing 
 
 Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. [Set up PGMQ](#set-up-pgmq) before creating Tickets or recording Approval decisions. Each new Ticket or decision and its message commit together. A retry of the same request returns the original result without sending another message.
 
-The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker still polls for work. Messages will stay in the queue until consumers are enabled.
+The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `ticket_execution` on startup, after reconnecting and when notified. It also checks periodically for missed work. Flask consumption of `ticket_events` is still planned.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ docker compose run --build --rm alembic current
 
 Use `curl.exe` in Windows PowerShell. Flask returns HTTP 200 when PostgreSQL answers its readiness query. Alembic connects and checks the active revision. A fresh database prints no revision until the first application migration is applied.
 
-After [applying the migrations](#apply-application-migrations), run `docker compose run --build --rm worker python -m src.app --once` for one [Worker polling sweep](../../services/worker/README.md#run-once). This can initialise Tickets and finish pending closures even without business handlers. With handlers registered, a single sweep can run multiple eligible Jobs per Ticket. The default Worker command polls continuously.
+After [applying the migrations](#apply-application-migrations) and [setting up PGMQ](#set-up-pgmq), run `docker compose run --build --rm worker python -m src.app --once` for one [Worker sweep](../../services/worker/README.md#run-once). This checks the queue and can run multiple eligible Jobs per Ticket. The default Worker command also listens for new messages between sweeps.
 
 Compose passes `DATABASE_URL` to each service and uses `supabase-db:5432` on the Docker network. Flask and the Worker connect as `neatjoy_app` using `LOCAL_SUPABASE_APP_PASSWORD`. Alembic connects as `neatjoy_migrator` using `LOCAL_SUPABASE_MIGRATOR_PASSWORD` and runs explicitly when targeted. When running a Python service or Alembic directly on the host, set `DATABASE_URL` with the `postgresql+psycopg` dialect, the corresponding role and password from the local `.env`, and the host address `127.0.0.1:55322`.
 

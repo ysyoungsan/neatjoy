@@ -1,11 +1,11 @@
 """Exercise the polling loop with independent sessions on disposable PostgreSQL."""
-import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from threading import Barrier
+from time import monotonic
 from unittest.mock import ANY, Mock, call
 from uuid import uuid4
 
@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 from backend_core.db.models.context_item import ContextItem
 from backend_core.db.models.input_request import InputRequest
 from backend_core.db.models.step_run import StepRun
+from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.schemas.execution_block import ExecutionBlock
+from backend_core.schemas.queue_message import TicketCreated
 from backend_core.schemas.reconciliation import ReconciliationResult
 from backend_core.schemas.recovery import RecoveryConfig
 from backend_core.schemas.workflow import StepInput, StepResult
@@ -27,6 +29,7 @@ from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from services.job_recovery import JobRecoveryService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_job_attempt_integration import (
     _claim, _end, _expire_lease, _finish_steps, _new_claim_case, _read_execution_rows,
     _seed_ticket, _seed_unclaimed_job, _validation_result,
@@ -37,21 +40,20 @@ from .test_recovery_discovery import _discover
 from .test_step_retry_recovery import _make_due, _recover, _service
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
-    reason="Polling commits work and requires the disposable PostgreSQL cluster",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 WORKER_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
-def build(monkeypatch, postgres_engine):
+def build(monkeypatch, postgres_engine, queue_config):
     monkeypatch.syspath_prepend(str(WORKER_ROOT))
     from src.app import WorkerFactory
 
     def create(handlers=None, *, recovery_budget=RecoveryBudgetConfig(), **kwargs):
-        config = WorkerConfig(openai_api_key="", poll_batch_size=3, recovery_budget=recovery_budget)
+        config = WorkerConfig(
+            openai_api_key="", poll_batch_size=3, recovery_budget=recovery_budget, messaging=queue_config,
+        )
         return WorkerFactory(postgres_engine, config, handlers=handlers, **kwargs).build()
 
     return create
@@ -368,7 +370,6 @@ def _race_requests(engine, case, started):
     assert system_ticket == owner_ticket
 
 
-@pytest.mark.usefixtures("require_pgmq")
 @pytest.mark.parametrize("race", [False, True], ids=["same_sweep", "concurrent_owner"])
 def test_poll_runs_only_the_reconciliation_ticket(postgres_engine, build, race):
     case = _seed(postgres_engine, recovery=RecoveryConfig(policy="reconcile"))
@@ -437,8 +438,11 @@ def test_recovery_rolls_back_one_ticket_and_continues_the_sweep(postgres_engine,
     assert _rows(postgres_engine, interrupted)["job_attempts"][0]["status"] == "failed"
 
 
-@pytest.mark.parametrize("retry", [False, True], ids=["new", "interrupted"])
-def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, build, monkeypatch, retry):
+@pytest.mark.parametrize("source", ["new", "interrupted", "duplicate_messages"])
+def test_two_workers_discover_same_job_and_only_one_dispatches(
+    postgres_engine, build, monkeypatch, queue_config, source,
+):
+    retry = source == "interrupted"
     policy = RecoveryConfig(policy="retry", max_retries=1) if retry else None
     key = f"rules_{uuid4().hex}"
     _publish_rules(postgres_engine, key, 1)
@@ -446,6 +450,12 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, 
     first = Mock(return_value=_validation_result())
     second = Mock(return_value=StepResult(status="completed"))
     handlers = _registry(case, first, second, retry_safe=True)
+    if source == "duplicate_messages":
+        with Session(postgres_engine) as session, session.begin():
+            repo = PgmqRepository(session, queue_config)
+            message = TicketCreated(schema_version=1, message_type="ticket_created", ticket_id=case.ticket_id)
+            for _ in range(2):
+                repo.send(queue_config.execution_queue, message)
     if retry:
         _interrupt_step(postgres_engine, case)
         _publish_rules(postgres_engine, key, 2)
@@ -468,7 +478,10 @@ def test_two_pollers_discover_same_job_and_only_one_dispatches(postgres_engine, 
     monkeypatch.setattr(JobFlowManager, "run_job", race_claim)
     workers = [build(handlers), build(handlers)]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(lambda worker: worker.poll_once(), workers)) == [True, True]
+        if source == "duplicate_messages":
+            assert list(pool.map(lambda worker: worker._drain_queue(monotonic() + 30), workers)) == [True, True]
+        else:
+            assert list(pool.map(lambda worker: worker.poll_once(), workers)) == [True, True]
     first.assert_called_once_with({}, ANY)
     second.assert_called_once_with({key: {"version": 1}}, ANY)
     rows = _rows(postgres_engine, case)

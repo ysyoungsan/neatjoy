@@ -5,6 +5,7 @@ from uuid import UUID
 
 from crewai.flow.flow import Flow, start
 
+from backend_core.schemas.workflow import StepType
 from managers.job_flow_manager import JobClaimRejected, JobFlowManager
 from schemas import TicketResult
 
@@ -14,11 +15,13 @@ class TicketFlow(Flow):
 
     def __init__(
         self, ticket_id: UUID, manager: JobFlowManager, *, should_stop: Callable[[], bool] | None = None,
+        expected_wait: tuple[StepType, UUID] | None = None,
     ):
         super().__init__()
         self._ticket_id = ticket_id
         self._manager = manager
         self._should_stop = should_stop
+        self._expected_wait = expected_wait
 
     @start()
     def run_ticket(self) -> TicketResult:
@@ -32,6 +35,11 @@ class TicketFlow(Flow):
                 return TicketResult(ticket_id=ticket_id, disposition="no_work")
             if candidate.ticket_id != ticket_id:
                 raise ValueError("Unexpected Ticket in discovery result")
+            # A response can resume only its own wait. Successor Jobs run normally.
+            if not completed and self._expected_wait is not None:
+                response_id = candidate.job["wait_response_id"] if candidate.job else None
+                if (candidate.wait_type, response_id) != self._expected_wait:
+                    return TicketResult(ticket_id=ticket_id, disposition="no_work")
             version = candidate.expected_state_version
             if candidate.action == "initialise" and not completed:
                 return TicketResult(ticket_id=ticket_id, disposition="initialise")
