@@ -1,6 +1,6 @@
 # NeatJoy Worker
 
-The [Worker](src/worker.py) listens for `ticket_ready` and reads [`pgmq_to_worker`](src/services/execution_queue.py) on startup, after reconnecting and when a notification arrives. One notification can cover several messages. The Worker also checks PostgreSQL periodically, even if the listener is offline. Press Ctrl+C or send SIGTERM to let the current Job or repair finish and stop the listener.
+The [Worker](src/worker.py) listens for `notify_to_worker` and reads [`pgmq_to_worker`](src/services/execution_queue.py) on startup, after reconnecting and when a notification arrives. One notification can cover several messages. The Worker also checks PostgreSQL periodically, even if the listener is offline. Press Ctrl+C or send SIGTERM to let the current Job or repair finish and stop the listener.
 
 ## Polling and dispatch
 
@@ -29,7 +29,7 @@ The [Worker configuration](src/config.py) accepts two positive integers for poll
 
 ## Events for Flask
 
-The Worker saves each [event](../../packages/backend_core/schemas/queue_message.py) in `pgmq_to_api` in the same transaction as the change. PostgreSQL sends an empty `ticket_updated` notification on commit. If the transaction rolls back, neither the change nor the event is saved. The queue and channel names come from the [shared messaging settings](../../infra/local/README.md#shared-messaging-settings).
+The Worker saves each [event](../../packages/backend_core/schemas/queue_message.py) in `pgmq_to_api` in the same transaction as the change. PostgreSQL sends an empty `notify_to_api` notification on commit. If the transaction rolls back, neither the change nor the event is saved. The queue and channel names come from the [shared messaging settings](../../infra/local/README.md#shared-messaging-settings).
 
 | Event | When it is sent | IDs in the message |
 | --- | --- | --- |

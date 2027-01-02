@@ -26,16 +26,16 @@ After editing, run `docker compose config --quiet` to validate without printing 
 
 Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. [Set up PGMQ](#set-up-pgmq) before creating Tickets or recording Approval decisions. Each new Ticket or decision and its message commit together. A retry of the same request returns the original result without sending another message.
 
-The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `pgmq_to_worker` on startup, after reconnecting and when notified. It also checks periodically for missed work.
+The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker listens on `notify_to_worker` and reads `pgmq_to_worker` on startup, after reconnecting and when notified. It also checks periodically for missed work.
 
-The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `pgmq_to_api` and signals `ticket_updated`. [Flask](../../services/api/README.md#ticket-events) checks the queue on startup, after reconnecting, when notified and at regular intervals.
+The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `pgmq_to_api` and signals `notify_to_api`. [Flask](../../services/api/README.md#ticket-events) checks the queue on startup, after reconnecting, when notified and at regular intervals.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PGMQ_EXECUTION_QUEUE` | `pgmq_to_worker` | Messages for the Worker |
 | `PGMQ_EVENTS_QUEUE` | `pgmq_to_api` | Updates for Flask |
-| `TICKET_READY_CHANNEL` | `ticket_ready` | Wake the Worker |
-| `TICKET_UPDATED_CHANNEL` | `ticket_updated` | Wake Flask |
+| `TICKET_READY_CHANNEL` | `notify_to_worker` | Wake the Worker |
+| `TICKET_UPDATED_CHANNEL` | `notify_to_api` | Wake Flask |
 | `PGMQ_BATCH_SIZE` | `1` | Messages to read at a time |
 | `PGMQ_VISIBILITY_TIMEOUT_SECONDS` | `60` | How long a message stays hidden after a read |
 | `LISTEN_RECONNECT_DELAY_SECONDS` | `5` | How long to wait before reconnecting a listener |
@@ -44,6 +44,8 @@ The Worker writes [Ticket status changes and new requests](../../services/worker
 | `API_EVENT_DATABASE_TIMEOUT_SECONDS` | `5` | Time limit for each database statement in the Flask consumer |
 
 Use different names for the two queues and different names for the two channels. Start with a lowercase letter or underscore. Use lowercase letters, digits and underscores only. Queue names can have up to 47 characters and channel names up to 63. [Queue setup](#set-up-pgmq) uses the same names as Flask and the Worker.
+
+If only the notification channels change, keep the existing queues. Use the same channel settings for both services and run `docker compose up -d --build api worker` from `infra/local`. No migration or queue setup is needed. Leave `TICKET_READY_CHANNEL` and `TICKET_UPDATED_CHANNEL` unset to use the defaults.
 
 Use positive whole numbers for the batch size and timeouts. Queue visibility is independent of the Worker lease and polling interval. Leave `LISTEN_DATABASE_URL` unset locally to use the connection settings from `DATABASE_URL`. If you override it, use the same `postgresql+psycopg://` format.
 

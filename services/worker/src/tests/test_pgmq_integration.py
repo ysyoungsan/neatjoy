@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 from psycopg.errors import InsufficientPrivilege
 from pydantic import ValidationError
 from sqlalchemy import create_engine, text
@@ -84,7 +85,7 @@ def test_send_notifies_only_on_commit_and_keeps_the_payload_empty(queue_sessions
     message = TicketCreated(schema_version=1, message_type="ticket_created", ticket_id=uuid4())
     url = fresh_postgres_engine.url.set(drivername="postgresql")
     with psycopg.connect(url.render_as_string(hide_password=False), autocommit=True) as observer:
-        observer.execute("LISTEN ticket_ready")
+        observer.execute(sql.SQL("LISTEN {}").format(sql.Identifier(config.ready_channel)))
         with queue_sessions() as session:
             repo = PgmqRepository(session, config)
             repo.send(queue, message)
@@ -103,8 +104,11 @@ def test_send_notifies_only_on_commit_and_keeps_the_payload_empty(queue_sessions
             assert {item.message_id for item in deliveries} == ids
 
 
-def test_each_listener_wakes_for_its_own_queue(queue_sessions, fresh_postgres_engine):
-    config = MessagingConfig(ready_channel="select", updated_channel="custom_updates")
+@pytest.mark.parametrize("config", [
+    MessagingConfig(),
+    MessagingConfig(ready_channel="select", updated_channel="custom_updates"),
+])
+def test_each_listener_wakes_for_its_own_queue(queue_sessions, fresh_postgres_engine, config):
     ticket = {"schema_version": 1, "ticket_id": uuid4(), "approval_id": uuid4()}
     request = ApprovalRequest(**ticket, message_type="approval_request")
     decision = ApprovalDecided(**ticket, message_type="approval_decided")

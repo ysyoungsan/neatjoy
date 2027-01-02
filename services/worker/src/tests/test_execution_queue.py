@@ -52,7 +52,10 @@ def postgres_engine(fresh_postgres_engine):
     return fresh_postgres_engine
 
 
-@pytest.mark.parametrize("queue_config", [MessagingConfig(execution_queue="work", ready_channel="new_work")])
+@pytest.mark.parametrize("queue_config", [
+    MessagingConfig(),
+    MessagingConfig(execution_queue="work", ready_channel="new_work"),
+])
 def test_idle_worker_wakes_for_confirmation_and_approval_without_another_sweep(
     postgres_engine, build, queue_config, booking_configuration, draft_data, monkeypatch,
 ):

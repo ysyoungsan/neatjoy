@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend_core.config import MessagingConfig
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from config import WorkerConfig
 from handlers import registration
 from handlers.registry import HandlerRegistry
@@ -101,7 +101,7 @@ def test_one_second_margin_is_valid(monkeypatch):
     ({"WORKER_DATABASE_TIMEOUT_SECONDS": "0"}, "WORKER_DATABASE_TIMEOUT_SECONDS"),
     ({"WORKER_LIFECYCLE_TIMEOUT_SECONDS": "bad-value"}, "WORKER_LIFECYCLE_TIMEOUT_SECONDS"),
     ({"PGMQ_EXECUTION_QUEUE": "pgmq_to_api"}, "PGMQ_EXECUTION_QUEUE"),
-    ({"TICKET_UPDATED_CHANNEL": "ticket_ready"}, "TICKET_UPDATED_CHANNEL"),
+    ({"TICKET_UPDATED_CHANNEL": DEFAULT_MESSAGING.ready_channel}, "TICKET_UPDATED_CHANNEL"),
     ({"LISTEN_DATABASE_URL": "bad-value"}, "LISTEN_DATABASE_URL"),
     ({"PGMQ_BATCH_SIZE": "0"}, "PGMQ_BATCH_SIZE"),
 ])

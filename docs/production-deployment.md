@@ -62,8 +62,8 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 
 | Consumer | Durable PGMQ queue | Notification channel | Example |
 | --- | --- | --- | --- |
-| Worker | `pgmq_to_worker` | `ticket_ready` | Flask records a Quote decision or the Worker creates a reconciliation Ticket. |
-| Flask API | `pgmq_to_api` | `ticket_updated` | The Worker requests an Approval. |
+| Worker | `pgmq_to_worker` | `notify_to_worker` | Flask records a Quote decision or the Worker creates a reconciliation Ticket. |
+| Flask API | `pgmq_to_api` | `notify_to_api` | The Worker requests an Approval. |
 
 ### Database setup
 
@@ -76,7 +76,7 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 
 ### Flask and Worker
 
-- [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
+- [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created. When only channel names change, redeploy both services together and keep the existing queues.
 - [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.
 - [ ] Check that each new Ticket publishes one `ticket_created` message. Each first owner or customer decision publishes one `approval_decided` message with the Ticket and Approval IDs. Retrying a request must not publish a second message. Check that the notification payload is empty.
 - [ ] Check the [Worker events](../services/worker/README.md#events-for-flask) in `pgmq_to_api`. Expect one event for each Ticket status change and one for each new request. Verify that a rollback leaves no event or notification.

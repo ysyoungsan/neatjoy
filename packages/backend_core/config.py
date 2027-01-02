@@ -27,8 +27,8 @@ class MessagingConfig(BaseModel):
 
     execution_queue: QueueName = Field("pgmq_to_worker", alias="PGMQ_EXECUTION_QUEUE")
     events_queue: QueueName = Field("pgmq_to_api", alias="PGMQ_EVENTS_QUEUE")
-    ready_channel: ChannelName = Field("ticket_ready", alias="TICKET_READY_CHANNEL")
-    updated_channel: ChannelName = Field("ticket_updated", alias="TICKET_UPDATED_CHANNEL")
+    ready_channel: ChannelName = Field("notify_to_worker", alias="TICKET_READY_CHANNEL")
+    updated_channel: ChannelName = Field("notify_to_api", alias="TICKET_UPDATED_CHANNEL")
     batch_size: PositiveInteger = Field(1, alias="PGMQ_BATCH_SIZE")
     visibility_timeout_seconds: PositiveInteger = Field(60, alias="PGMQ_VISIBILITY_TIMEOUT_SECONDS")
     reconnect_delay_seconds: PositiveInteger = Field(5, alias="LISTEN_RECONNECT_DELAY_SECONDS")

@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 
-from backend_core.config import MessagingConfig
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.notifications import PostgresListener
 
 
@@ -22,8 +22,8 @@ def test_default_settings():
     config = MessagingConfig.from_env()
     assert config.execution_queue == "pgmq_to_worker"
     assert config.events_queue == "pgmq_to_api"
-    assert config.ready_channel == "ticket_ready"
-    assert config.updated_channel == "ticket_updated"
+    assert config.ready_channel == "notify_to_worker"
+    assert config.updated_channel == "notify_to_api"
     assert config.batch_size == 1
     assert config.visibility_timeout_seconds == 60
     assert config.reconnect_delay_seconds == 5
@@ -88,7 +88,7 @@ def test_overrides_are_immutable_and_keep_credentials_private(monkeypatch):
     ("PGMQ_EVENTS_QUEUE", "x" * 48),
     ("PGMQ_EXECUTION_QUEUE", "invalid name"),
     ("PGMQ_EVENTS_QUEUE", "MixedCase"),
-    ("TICKET_UPDATED_CHANNEL", "ticket_ready"),
+    ("TICKET_UPDATED_CHANNEL", DEFAULT_MESSAGING.ready_channel),
     ("TICKET_READY_CHANNEL", "x" * 64),
     ("TICKET_READY_CHANNEL", "1channel"),
     ("TICKET_UPDATED_CHANNEL", "channel;"),

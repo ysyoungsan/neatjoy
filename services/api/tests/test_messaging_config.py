@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend_core.config import MessagingConfig
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from src.app import create_app, run_api
 from src.config import TicketEventConfig
 from src.services.ticket_events import TicketEventConsumer
@@ -36,7 +36,7 @@ def test_messaging_settings_are_local_to_each_app(monkeypatch):
 
 @pytest.mark.parametrize("name, value", [
     ("PGMQ_EVENTS_QUEUE", "pgmq_to_worker"),
-    ("TICKET_READY_CHANNEL", "ticket_updated"),
+    ("TICKET_READY_CHANNEL", DEFAULT_MESSAGING.updated_channel),
     ("LISTEN_RECONNECT_DELAY_SECONDS", "0"),
     ("LISTEN_DATABASE_URL", "invalid-private-url"),
     ("API_EVENT_POLL_INTERVAL_SECONDS", "0"),
