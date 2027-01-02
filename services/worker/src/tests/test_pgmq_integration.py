@@ -162,8 +162,8 @@ def test_setup_creates_durable_queues_and_allows_message_delivery(admin, queue_s
             WHERE relnamespace = 'pgmq'::regnamespace AND relkind = 'r' AND relname <> 'meta'
         """)).all()
         assert {row.relname: row.relpersistence for row in tables} == {
-            "q_ticket_execution": "p", "a_ticket_execution": "p",
-            "q_ticket_events": "p", "a_ticket_events": "p",
+            "q_pgmq_to_worker": "p", "a_pgmq_to_worker": "p",
+            "q_pgmq_to_api": "p", "a_pgmq_to_api": "p",
         }
 
     config = MessagingConfig(batch_size=2)
@@ -237,7 +237,7 @@ def test_caller_controls_send_read_and_acknowledgement_transactions(queue_sessio
         session.rollback()
     with queue_sessions.begin() as session:
         # Expire visibility on this test row without sleeping or changing the read count.
-        session.execute(text("UPDATE pgmq.q_ticket_execution SET vt = clock_timestamp() WHERE msg_id = :id"),
+        session.execute(text("UPDATE pgmq.q_pgmq_to_worker SET vt = clock_timestamp() WHERE msg_id = :id"),
                         {"id": message_id})
         repeated, = PgmqRepository(session, config).read(queue)
         assert repeated.message_id == message_id and repeated.message == message
@@ -284,17 +284,17 @@ def test_invalid_messages_are_isolated_and_can_be_archived(queue_sessions):
             else:
                 assert item.message_id == valid_id
                 assert repo.delete(item)
-        assert set(session.scalars(text("SELECT msg_id FROM pgmq.a_ticket_events"))) == invalid_ids
+        assert set(session.scalars(text("SELECT msg_id FROM pgmq.a_pgmq_to_api"))) == invalid_ids
 
 
 def test_setup_limits_access_to_the_selected_queues(admin, fresh_postgres_engine):
     with admin.begin() as connection:
         connection.execute(text("CREATE EXTENSION pgmq"))
         connection.execute(text("SELECT pgmq.create('unrelated')"))
-        connection.execute(text("SELECT pgmq.create('ticket_events')"))
+        connection.execute(text("SELECT pgmq.create('pgmq_to_api')"))
         connection.execute(text("GRANT SELECT ON pgmq.q_unrelated TO neatjoy_migrator"))
-        connection.execute(text("GRANT SELECT ON pgmq.q_ticket_events TO PUBLIC"))
-        connection.execute(text("GRANT SELECT ON pgmq.a_ticket_events TO authenticated"))
+        connection.execute(text("GRANT SELECT ON pgmq.q_pgmq_to_api TO PUBLIC"))
+        connection.execute(text("GRANT SELECT ON pgmq.a_pgmq_to_api TO authenticated"))
     result = _setup(admin)
     assert result.returncode == 0, result.stderr
     with fresh_postgres_engine.connect() as app:
@@ -302,18 +302,18 @@ def test_setup_limits_access_to_the_selected_queues(admin, fresh_postgres_engine
         for role in ("anon", "authenticated", "service_role", "neatjoy_migrator"):
             assert not app.scalar(text("""
                 SELECT has_schema_privilege(:role, 'pgmq', 'USAGE')
-                    OR has_table_privilege(:role, 'pgmq.q_ticket_events', 'SELECT')
-                    OR has_table_privilege(:role, 'pgmq.a_ticket_events', 'SELECT')
+                    OR has_table_privilege(:role, 'pgmq.q_pgmq_to_api', 'SELECT')
+                    OR has_table_privilege(:role, 'pgmq.a_pgmq_to_api', 'SELECT')
             """), {"role": role})
         for statement in (
             "SELECT pgmq.create('forbidden')",
-            "SELECT pgmq.drop_queue('ticket_execution')",
-            "SELECT pgmq.purge_queue('ticket_events')",
+            "SELECT pgmq.drop_queue('pgmq_to_worker')",
+            "SELECT pgmq.purge_queue('pgmq_to_api')",
             "SELECT * FROM pgmq.meta",
             "SELECT pgmq.send('unrelated', '{}'::jsonb)",
             "SELECT * FROM pgmq.read('unrelated', 30, 1)",
-            "UPDATE pgmq.q_ticket_execution SET message = '{}'::jsonb",
-            "SELECT message FROM pgmq.a_ticket_events",
+            "UPDATE pgmq.q_pgmq_to_worker SET message = '{}'::jsonb",
+            "SELECT message FROM pgmq.a_pgmq_to_api",
         ):
             with pytest.raises(ProgrammingError) as error:
                 app.execute(text(statement))
@@ -356,16 +356,41 @@ def test_rerun_preserves_messages_and_restores_grants_on_custom_queues(admin, fr
         assert set(connection.scalars(text("SELECT queue_name FROM pgmq.meta"))) == set(names.values())
 
 
+def test_switching_to_new_defaults_preserves_existing_queues(admin, fresh_postgres_engine):
+    previous = MessagingConfig(execution_queue="ticket_execution", events_queue="ticket_events")
+    result = _setup(admin, PGMQ_EXECUTION_QUEUE=previous.execution_queue, PGMQ_EVENTS_QUEUE=previous.events_queue)
+    assert result.returncode == 0, result.stderr
+    sessions = sessionmaker(fresh_postgres_engine)
+    ticket = TicketCreated(schema_version=1, message_type="ticket_created", ticket_id=uuid4())
+    event = TicketStatusChanged(schema_version=1, message_type="ticket_status_changed", ticket_id=ticket.ticket_id)
+    with sessions.begin() as session:
+        repo = PgmqRepository(session, previous)
+        repo.send(previous.execution_queue, ticket)
+        repo.send(previous.events_queue, event)
+
+    result = _setup(admin)
+    assert result.returncode == 0, result.stderr
+    current = MessagingConfig()
+    with sessions.begin() as session:
+        repo = PgmqRepository(session, current)
+        assert repo.read(current.execution_queue) == []
+        assert repo.read(current.events_queue) == []
+        old = PgmqRepository(session, previous)
+        work, = old.read(previous.execution_queue)
+        update, = old.read(previous.events_queue)
+        assert work.message == ticket and update.message == event
+
+
 def test_incompatible_queue_rolls_back_setup_without_replacing_it(admin):
     with admin.begin() as connection:
         connection.execute(text("CREATE EXTENSION pgmq"))
-        connection.execute(text("SELECT pgmq.create_unlogged('ticket_events')"))
-        pending = connection.scalar(text("SELECT pgmq.send('ticket_events', '{}'::jsonb)"))
+        connection.execute(text("SELECT pgmq.create_unlogged('pgmq_to_api')"))
+        pending = connection.scalar(text("SELECT pgmq.send('pgmq_to_api', '{}'::jsonb)"))
 
     result = _setup(admin)
     assert result.returncode == 1
-    assert "ticket_events" in result.stderr and "Traceback" not in result.stderr
+    assert "pgmq_to_api" in result.stderr and "Traceback" not in result.stderr
     with admin.connect() as connection:
-        assert connection.scalars(text("SELECT queue_name FROM pgmq.meta")).all() == ["ticket_events"]
-        assert connection.scalar(text("SELECT msg_id FROM pgmq.q_ticket_events")) == pending
+        assert connection.scalars(text("SELECT queue_name FROM pgmq.meta")).all() == ["pgmq_to_api"]
+        assert connection.scalar(text("SELECT msg_id FROM pgmq.q_pgmq_to_api")) == pending
         assert not connection.scalar(text("SELECT has_schema_privilege('neatjoy_app', 'pgmq', 'USAGE')"))

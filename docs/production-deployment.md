@@ -60,15 +60,16 @@ Set each service's variables in Railway. Keep credentials out of Git, browser co
 
 PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed with `LISTEN`. The service reads its queue and checks the saved records before acting.
 
-| Direction | Durable PGMQ queue | Notification channel | Example |
+| Consumer | Durable PGMQ queue | Notification channel | Example |
 | --- | --- | --- | --- |
-| Flask to Worker | `ticket_execution` | `ticket_ready` | A customer decides on a Quote. |
-| Worker to Flask | `ticket_events` | `ticket_updated` | A new Approval needs a response. |
+| Worker | `pgmq_to_worker` | `ticket_ready` | Flask records a Quote decision or the Worker creates a reconciliation Ticket. |
+| Flask API | `pgmq_to_api` | `ticket_updated` | The Worker requests an Approval. |
 
 ### Database setup
 
 - [ ] Confirm that the project supports [Supabase Queues](https://supabase.com/docs/guides/queues/quickstart). Keep queue access through the Data API turned off.
 - [ ] Give the [queue setup command](../migrations/database/setup_pgmq.py) its own direct `DATABASE_URL` for the database administrator who owns or can install PGMQ. Keep these credentials out of Flask, the Worker and Alembic. Set `PGMQ_EXECUTION_QUEUE` and `PGMQ_EVENTS_QUEUE` to match both services. Reserve these two names for NeatJoy.
+- [ ] When changing queue names, pause submissions and let the existing services finish processing both queues. Stop the old services and check that both queues are empty, including messages waiting for retry. Switch all instances together. Review old grants and archives separately after the change.
 - [ ] From the repository root with the [migration dependencies](../migrations/database/requirements.txt) installed, run `PYTHONPATH=packages python -m migrations.database.setup_pgmq`. This enables PGMQ, creates both durable queues and sets permissions in one transaction. A rerun keeps messages and resets grants on the two queues and their archives. Changing names leaves the old queues and their grants in place.
 - [ ] Check the version and owner with `SELECT extversion, extowner::regrole FROM pg_extension WHERE extname = 'pgmq';`. Local tests use PGMQ 1.5.1 with `postgres` as owner. Repeat the [isolated setup tests](../services/worker/README.md#test-pgmq-setup) when changing the PostgreSQL image or PGMQ version.
 - [ ] Check that `neatjoy_app` can send, read, delete and archive messages on both queues. It should have no access to unrelated queues or archived message content. Verify that `anon`, `authenticated`, `service_role` and `neatjoy_migrator` have no queue access.
@@ -78,7 +79,7 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 - [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
 - [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.
 - [ ] Check that each new Ticket publishes one `ticket_created` message. Each first owner or customer decision publishes one `approval_decided` message with the Ticket and Approval IDs. Retrying a request must not publish a second message. Check that the notification payload is empty.
-- [ ] Check the [Worker events](../services/worker/README.md#events-for-flask) in `ticket_events`. Expect one event for each Ticket status change and one for each new request. Verify that a rollback leaves no event or notification.
+- [ ] Check the [Worker events](../services/worker/README.md#events-for-flask) in `pgmq_to_api`. Expect one event for each Ticket status change and one for each new request. Verify that a rollback leaves no event or notification.
 - [ ] Start the [Flask consumer](../services/api/README.md#ticket-events) after the server creates its process. Keep `app.extensions["ticket_events"].running()` open for the life of that process and close it on shutdown. Importing `src.app:app` alone does not start it.
 - [ ] Check that Flask reads the queue after subscribing, reconnecting and receiving a notification. Check periodic retries and confirm that only the intended customer or active owners receive an internal update.
 - [ ] Confirm that the Worker reads the execution queue on startup and after reconnecting. Create a booking and approve its Quote while the Worker is idle. Check that each change wakes it before the next sweep. Check that periodic sweeps still find missed updates, delayed retries and expired leases.

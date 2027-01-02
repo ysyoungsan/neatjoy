@@ -48,7 +48,7 @@ docker compose -f infra/local/docker-compose.yml up --build --detach api
 
 [Set up the queues](../../infra/local/README.md#set-up-pgmq) before starting the API with database access. Docker runs `python -m src.app`. With `DATABASE_URL` set, this starts the [event consumer](src/services/ticket_events.py) alongside the HTTP server. The `flask run` commands above serve HTTP only. Importing the app or creating a test client leaves the queue alone.
 
-Flask listens on `ticket_updated` and reads `ticket_events` after connecting, reconnecting or receiving a signal. It also checks every 30 seconds for missed signals and retries. See the [messaging settings](../../infra/local/README.md#shared-messaging-settings).
+Flask listens on `ticket_updated` and reads `pgmq_to_api` after connecting, reconnecting or receiving a signal. It also checks every 30 seconds for missed signals and retries. See the [messaging settings](../../infra/local/README.md#shared-messaging-settings).
 
 | Event | Who gets the internal update |
 | --- | --- |

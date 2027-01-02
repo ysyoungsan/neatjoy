@@ -44,14 +44,14 @@ disposable = pytest.mark.skipif(
 def _execution_messages(session, ticket_id):
     """Inspect just this Ticket's stored messages without reserving other work."""
     return session.scalars(text("""
-        SELECT message FROM pgmq.q_ticket_execution
+        SELECT message FROM pgmq.q_pgmq_to_worker
         WHERE message->>'ticket_id' = :ticket_id ORDER BY msg_id
     """), {"ticket_id": str(ticket_id)}).all()
 
 
 def _ticket_events(session, ticket_id):
     return session.scalars(text("""
-        SELECT message FROM pgmq.q_ticket_events
+        SELECT message FROM pgmq.q_pgmq_to_api
         WHERE message->>'ticket_id' = :ticket_id ORDER BY msg_id
     """), {"ticket_id": str(ticket_id)}).all()
 

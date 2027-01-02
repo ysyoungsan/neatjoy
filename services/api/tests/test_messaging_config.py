@@ -35,7 +35,7 @@ def test_messaging_settings_are_local_to_each_app(monkeypatch):
 
 
 @pytest.mark.parametrize("name, value", [
-    ("PGMQ_EVENTS_QUEUE", "ticket_execution"),
+    ("PGMQ_EVENTS_QUEUE", "pgmq_to_worker"),
     ("TICKET_READY_CHANNEL", "ticket_updated"),
     ("LISTEN_RECONNECT_DELAY_SECONDS", "0"),
     ("LISTEN_DATABASE_URL", "invalid-private-url"),

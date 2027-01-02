@@ -20,8 +20,8 @@ def clean_environment(monkeypatch):
 
 def test_default_settings():
     config = MessagingConfig.from_env()
-    assert config.execution_queue == "ticket_execution"
-    assert config.events_queue == "ticket_events"
+    assert config.execution_queue == "pgmq_to_worker"
+    assert config.events_queue == "pgmq_to_api"
     assert config.ready_channel == "ticket_ready"
     assert config.updated_channel == "ticket_updated"
     assert config.batch_size == 1
@@ -84,7 +84,7 @@ def test_overrides_are_immutable_and_keep_credentials_private(monkeypatch):
 
 
 @pytest.mark.parametrize("name, value", [
-    ("PGMQ_EXECUTION_QUEUE", "ticket_events"),
+    ("PGMQ_EXECUTION_QUEUE", "pgmq_to_api"),
     ("PGMQ_EVENTS_QUEUE", "x" * 48),
     ("PGMQ_EXECUTION_QUEUE", "invalid name"),
     ("PGMQ_EVENTS_QUEUE", "MixedCase"),

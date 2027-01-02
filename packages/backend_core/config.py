@@ -25,8 +25,8 @@ class MessagingConfig(BaseModel):
         frozen=True, strict=True, extra="forbid", validate_by_name=True, hide_input_in_errors=True,
     )
 
-    execution_queue: QueueName = Field("ticket_execution", alias="PGMQ_EXECUTION_QUEUE")
-    events_queue: QueueName = Field("ticket_events", alias="PGMQ_EVENTS_QUEUE")
+    execution_queue: QueueName = Field("pgmq_to_worker", alias="PGMQ_EXECUTION_QUEUE")
+    events_queue: QueueName = Field("pgmq_to_api", alias="PGMQ_EVENTS_QUEUE")
     ready_channel: ChannelName = Field("ticket_ready", alias="TICKET_READY_CHANNEL")
     updated_channel: ChannelName = Field("ticket_updated", alias="TICKET_UPDATED_CHANNEL")
     batch_size: PositiveInteger = Field(1, alias="PGMQ_BATCH_SIZE")

@@ -161,6 +161,7 @@ class BookingApi:
 
 @pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")
 @pytest.mark.parametrize("queue_config", [
+    MessagingConfig(),
     MessagingConfig(events_queue="booking_events", updated_channel="booking_updates", batch_size=2),
 ])
 def test_flask_consumes_worker_events(
@@ -197,22 +198,23 @@ def test_flask_consumes_worker_events(
     with Session(postgres_engine) as session, session.begin():
         # The old review must be ignored. A bad body must not block a valid update.
         assert TicketEventRepository(session).recipients(review) == []
-        bad_id = session.scalar(text("SELECT pgmq.send('booking_events', '{}'::jsonb)"))
-        session.execute(text("SELECT pgmq.send('ticket_execution', '{}'::jsonb)"))
+        send_invalid = text("SELECT pgmq.send(:queue, '{}'::jsonb)")
+        bad_id = session.scalar(send_invalid, {"queue": queue_config.events_queue})
+        session.execute(send_invalid, {"queue": queue_config.execution_queue})
 
     api = BookingApi(postgres_engine, args["ticket_type_key"])
-    api.env.update(
-        PGMQ_EVENTS_QUEUE=queue_config.events_queue, TICKET_UPDATED_CHANNEL=queue_config.updated_channel,
-        PGMQ_BATCH_SIZE="2", API_EVENT_POLL_INTERVAL_SECONDS="60",
-    )
+    api.env["API_EVENT_POLL_INTERVAL_SECONDS"] = "60"
+    for key, value in queue_config.model_dump(by_alias=True, exclude_unset=True).items():
+        api.env[key] = str(value)
     assert api.run(
         script="tests/ticket_event_journey.py", customer_id=str(args["customer_id"]),
         ticket_id=str(case.ticket_id), approval_id=str(offer.Approval.id),
     ) == "ok"
     with Session(postgres_engine) as session:
-        assert session.scalar(text("SELECT count(*) FROM pgmq.q_booking_events")) == 0
-        assert session.scalars(text("SELECT msg_id FROM pgmq.a_booking_events")).all() == [bad_id]
-        assert session.scalars(text("SELECT read_ct FROM pgmq.q_ticket_execution")).all() == [0]
+        # MessagingConfig restricts these table suffixes to valid queue identifiers.
+        assert session.scalar(text(f"SELECT count(*) FROM pgmq.q_{queue_config.events_queue}")) == 0
+        assert session.scalars(text(f"SELECT msg_id FROM pgmq.a_{queue_config.events_queue}")).all() == [bad_id]
+        assert session.scalars(text(f"SELECT read_ct FROM pgmq.q_{queue_config.execution_queue}")).all() == [0]
     assert _rows(postgres_engine, case) == before
 
 

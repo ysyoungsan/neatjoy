@@ -26,14 +26,14 @@ After editing, run `docker compose config --quiet` to validate without printing 
 
 Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. [Set up PGMQ](#set-up-pgmq) before creating Tickets or recording Approval decisions. Each new Ticket or decision and its message commit together. A retry of the same request returns the original result without sending another message.
 
-The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `ticket_execution` on startup, after reconnecting and when notified. It also checks periodically for missed work.
+The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `pgmq_to_worker` on startup, after reconnecting and when notified. It also checks periodically for missed work.
 
-The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `ticket_events` and signals `ticket_updated`. [Flask](../../services/api/README.md#ticket-events) checks the queue on startup, after reconnecting, when notified and at regular intervals.
+The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `pgmq_to_api` and signals `ticket_updated`. [Flask](../../services/api/README.md#ticket-events) checks the queue on startup, after reconnecting, when notified and at regular intervals.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PGMQ_EXECUTION_QUEUE` | `ticket_execution` | Messages for the Worker |
-| `PGMQ_EVENTS_QUEUE` | `ticket_events` | Updates for Flask |
+| `PGMQ_EXECUTION_QUEUE` | `pgmq_to_worker` | Messages for the Worker |
+| `PGMQ_EVENTS_QUEUE` | `pgmq_to_api` | Updates for Flask |
 | `TICKET_READY_CHANNEL` | `ticket_ready` | Wake the Worker |
 | `TICKET_UPDATED_CHANNEL` | `ticket_updated` | Wake Flask |
 | `PGMQ_BATCH_SIZE` | `1` | Messages to read at a time |
@@ -109,7 +109,22 @@ docker compose run --build --rm setup-pgmq
 
 Compose prepares the database roles first. The [setup command](../../migrations/database/setup_pgmq.py) runs as `postgres`. It enables PGMQ, creates the two durable queues and grants `neatjoy_app` access to send, read, delete and archive messages. These changes succeed or fail together. Normal startup and Alembic migrations skip this step.
 
-Running the command again restores permissions and keeps pending and archived messages. It stops if it finds an incompatible queue. If you change queue names, run setup again. The old queues, their messages and their permissions stay in place.
+Running the command again restores permissions and keeps pending and archived messages. It stops if it finds an incompatible queue.
+
+### Switch to the new queue names
+
+Skip this section for a new database. Setup creates queues under the new names. It leaves the old queues, messages, archives and permissions in place.
+
+1. Pause new requests. Let the current Worker and API finish processing `ticket_execution` and `ticket_events`. Stop both services with `docker compose stop worker api`.
+2. Check the old queues in Studio. Both counts must be zero, including messages hidden for retry. If any remain, run the services with the old names until the queues are empty.
+
+   ```sql
+   SELECT count(*) AS to_worker FROM pgmq.q_ticket_execution;
+   SELECT count(*) AS to_api FROM pgmq.q_ticket_events;
+   ```
+
+3. Remove old `PGMQ_EXECUTION_QUEUE` and `PGMQ_EVENTS_QUEUE` overrides from your shell and `.env` to use `pgmq_to_worker` and `pgmq_to_api`. Keep intentional custom names consistent across all three services.
+4. From `infra/local`, run `docker compose run --build --rm setup-pgmq`. Check the two names it prints, then run `docker compose up -d --build api worker`.
 
 ## Trial booking rules
 

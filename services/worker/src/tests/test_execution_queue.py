@@ -107,7 +107,7 @@ def test_restart_after_ack_failure_archives_invalid_and_skips_completed_work(
     event = TicketStatusChanged(schema_version=1, message_type="ticket_status_changed", ticket_id=case.ticket_id)
     with Session(postgres_engine) as session, session.begin():
         repo = PgmqRepository(session, queue_config)
-        bad_id = session.scalar(text("SELECT pgmq.send('ticket_execution', '{}'::jsonb)"))
+        bad_id = session.scalar(text("SELECT pgmq.send('pgmq_to_worker', '{}'::jsonb)"))
         original = repo.send(queue_config.execution_queue, message)
         repo.send(queue_config.execution_queue, message)
         repo.send(queue_config.events_queue, event)
@@ -130,14 +130,14 @@ def test_restart_after_ack_failure_archives_invalid_and_skips_completed_work(
     closed = _rows(postgres_engine, case)
     assert closed["states"][-1]["data"]["ticket"]["status"] == "closed"
     with Session(postgres_engine) as session, session.begin():
-        assert session.scalars(text("SELECT msg_id FROM pgmq.a_ticket_execution")).all() == [bad_id]
-        pending = session.execute(text("SELECT msg_id, read_ct FROM pgmq.q_ticket_execution")).one()
+        assert session.scalars(text("SELECT msg_id FROM pgmq.a_pgmq_to_worker")).all() == [bad_id]
+        pending = session.execute(text("SELECT msg_id, read_ct FROM pgmq.q_pgmq_to_worker")).one()
         assert pending.msg_id == original and pending.read_ct == 1
-        assert session.scalars(text("SELECT read_ct FROM pgmq.q_ticket_events")).all() == [0] * 4
-        session.execute(text("UPDATE pgmq.q_ticket_execution SET vt = clock_timestamp()"))
+        assert session.scalars(text("SELECT read_ct FROM pgmq.q_pgmq_to_api")).all() == [0] * 4
+        session.execute(text("UPDATE pgmq.q_pgmq_to_worker SET vt = clock_timestamp()"))
     assert build(handlers).poll_once()
     with Session(postgres_engine) as session:
-        assert session.scalar(text("SELECT count(*) FROM pgmq.q_ticket_execution")) == 0
+        assert session.scalar(text("SELECT count(*) FROM pgmq.q_pgmq_to_worker")) == 0
         assert len(_ticket_events(session, case.ticket_id)) == 4
     assert _rows(postgres_engine, case) == closed
     first.assert_called_once()
@@ -158,7 +158,7 @@ def test_early_decision_is_picked_up_after_wait_commit_even_without_another_mess
         assert worker.poll_once()
         assert _rows(postgres_engine, case) == before
         with session.begin():
-            assert session.scalar(text("SELECT count(*) FROM pgmq.q_ticket_execution")) == 0
+            assert session.scalar(text("SELECT count(*) FROM pgmq.q_pgmq_to_worker")) == 0
             waiting = _finish(session, case, started, result)
             _end(session, case, waiting.state_version)
 
