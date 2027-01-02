@@ -33,7 +33,7 @@ class GuestSessionCookie:
 
 
 class Access:
-    """Pass a verified NeatJoy ID to each protected view as a keyword argument."""
+    """Pass verified NeatJoy access to each protected view as keyword arguments."""
 
     @staticmethod
     def bearer_token() -> str:
@@ -112,6 +112,22 @@ class Access:
     @staticmethod
     def business_owner_required(view):
         return Access._protect(view, Access._business_owner)
+
+    @staticmethod
+    def customer_stream_required(view):
+        def resolve():
+            token = Access.bearer_token()
+            return {"access": Access.service().require_customer_access(token)}
+
+        return Access._protect(view, resolve)
+
+    @staticmethod
+    def business_owner_stream_required(view):
+        def resolve():
+            token = Access.bearer_token()
+            return {"access": Access.service().require_business_owner_access(token)}
+
+        return Access._protect(view, resolve)
 
     @staticmethod
     def guest_or_customer_required(view):

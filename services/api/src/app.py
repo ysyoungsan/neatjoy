@@ -20,6 +20,7 @@ from src.resources.booking_history import blp as BookingHistoryBlueprint
 from src.resources.conversation import blp as ConversationBlueprint
 from src.resources.guest_session import blp as GuestSessionBlueprint
 from src.resources.health import blp as HealthBlueprint
+from src.resources.ticket_events import blp as TicketEventBlueprint
 from src.responses import ApiResponse
 from src.services.ticket_event_service import TicketEventService
 from src.services.ticket_events import TicketEventConsumer, ticket_updated
@@ -88,6 +89,7 @@ def create_app() -> Flask:
     app.register_blueprint(ConversationBlueprint)
     app.register_blueprint(GuestSessionBlueprint)
     app.register_blueprint(HealthBlueprint)
+    app.register_blueprint(TicketEventBlueprint)
 
     return app
 

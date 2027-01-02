@@ -7,6 +7,7 @@ from functools import partial
 from hashlib import sha256
 from secrets import token_urlsafe
 from threading import Barrier
+from time import time
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -16,14 +17,14 @@ from sqlalchemy.orm import Session
 from backend_core.db.models import BusinessOwner, Conversation, GuestSession, Message
 from backend_core.repositories.customer import CustomerEmailConflict, CustomerNameRequired, CustomerRepository
 from backend_core.repositories.guest_session import GuestSessionRepository
-from backend_core.schemas.authentication import VerifiedIdentity
+from backend_core.schemas.authentication import AccountAccess, VerifiedIdentity
 from backend_core.services.authentication_service import AuthenticationService
 from backend_core.services.guest_session_service import GuestSessionService
 
 
 @pytest.fixture
 def customer_identity():
-    return VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}))
+    return VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}), int(time()) + 300)
 
 
 def _guest_session(session, *, expired=False, revoked=False):
@@ -53,6 +54,7 @@ def test_customer_sign_in_and_protected_access(sessions, customer_identity):
     assert customer_id != customer_identity.auth_user_id
     assert service.complete_customer_sign_in("repeat") == customer_id
     assert service.require_customer("current") == customer_id
+    assert service.require_customer_access("stream") == AccountAccess(customer_id, customer_identity.expires_at)
 
     verify.return_value = replace(customer_identity, auth_user_id=uuid4())
     with pytest.raises(PermissionError):
@@ -60,7 +62,7 @@ def test_customer_sign_in_and_protected_access(sessions, customer_identity):
     with pytest.raises(CustomerEmailConflict):
         service.complete_customer_sign_in("another", name="Sam")
     assert [call.args[0] for call in verify.call_args_list] == [
-        "unregistered", "first", "first", "repeat", "current", "another", "another",
+        "unregistered", "first", "first", "repeat", "current", "stream", "another", "another",
     ]
 
 
@@ -199,7 +201,7 @@ def test_concurrent_sign_ins_cannot_split_or_reclaim_guest_history(fresh_postgre
 
 
 def test_owner_access_requires_an_active_owner_on_every_request(fresh_postgres_engine, owner_admin):
-    identity = VerifiedIdentity(uuid4(), "owner@example.test", "aal2", frozenset({"password", "totp"}))
+    identity = VerifiedIdentity(uuid4(), "owner@example.test", "aal2", frozenset({"password", "totp"}), int(time()) + 300)
     sessions = partial(Session, fresh_postgres_engine)
     service = AuthenticationService(sessions, Mock(return_value=identity))
 
@@ -211,6 +213,7 @@ def test_owner_access_requires_an_active_owner_on_every_request(fresh_postgres_e
         owner = BusinessOwner(id=owner_id, auth_user_id=identity.auth_user_id, is_active=True)
         owner_admin.add(owner)
     assert service.require_business_owner("current") == owner_id
+    assert service.require_business_owner_access("current") == AccountAccess(owner_id, identity.expires_at)
 
     with owner_admin.begin():
         owner.is_active = False
@@ -225,7 +228,7 @@ def test_owner_access_requires_an_active_owner_on_every_request(fresh_postgres_e
     ("aal2", {"password"}), ("aal2", {"otp", "totp"}), ("aal2", {"totp"}),
 ])
 def test_owner_rejects_incomplete_mfa_before_database_access(level, methods):
-    identity = VerifiedIdentity(uuid4(), "owner@example.test", level, frozenset(methods))
+    identity = VerifiedIdentity(uuid4(), "owner@example.test", level, frozenset(methods), int(time()) + 300)
     sessions = Mock()
     service = AuthenticationService(sessions, Mock(return_value=identity))
     with pytest.raises(PermissionError):
@@ -234,7 +237,7 @@ def test_owner_rejects_incomplete_mfa_before_database_access(level, methods):
 
 
 def test_owner_credentials_cannot_create_or_access_a_customer():
-    identity = VerifiedIdentity(uuid4(), "owner@example.test", "aal2", frozenset({"password", "totp"}))
+    identity = VerifiedIdentity(uuid4(), "owner@example.test", "aal2", frozenset({"password", "totp"}), int(time()) + 300)
     sessions = Mock()
     service = AuthenticationService(sessions, Mock(return_value=identity))
     with pytest.raises(PermissionError):

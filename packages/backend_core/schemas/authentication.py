@@ -14,3 +14,12 @@ class VerifiedIdentity:
     email: str = field(repr=False)
     assurance_level: AssuranceLevel
     authentication_methods: frozenset[str]
+    expires_at: int
+
+
+@dataclass(frozen=True)
+class AccountAccess:
+    """NeatJoy account ID and the verified token's expiry in Unix seconds."""
+
+    id: UUID
+    expires_at: int

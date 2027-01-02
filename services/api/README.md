@@ -56,7 +56,26 @@ Flask deletes handled and stale events, archives invalid messages and leaves fai
 
 ### Server-sent events
 
-[TicketEventService](src/services/ticket_event_service.py) prepares updates for each connected tab in one Flask process. The authenticated HTTP stream and the browser connection are still planned.
+Flask provides two [authenticated streams](src/resources/ticket_events.py). [TicketEventService](src/services/ticket_event_service.py) delivers updates to each connected tab in the same Flask process. The Next.js connection is still planned.
+
+| Request | Who can connect |
+| --- | --- |
+| `GET /events/customer` | An existing customer signed in with email OTP |
+| `GET /events/owner` | An active business owner signed in with password and TOTP at `aal2` |
+
+Send `Authorization: Bearer <access_token>` and `Accept: text/event-stream`. Leave the request body and query string empty. Flask chooses the recipient from the verified account. Guest cookies cannot open either stream.
+
+A successful request returns `200 OK` and stays open. The first event asks the client to reload current data.
+
+```text
+event: sync
+data: {"schema_version":1}
+
+```
+
+Each new connection checks access again. Reconnect with a valid token when the stream ends. Flask starts with a fresh `sync` even if the client supplies `Last-Event-ID`. Fetch current records through the usual authenticated endpoints.
+
+Before streaming starts, errors use the standard JSON format. Expect `400` for a body or query parameters, `401` for missing, invalid or expired credentials, `403` for insufficient access, `406` for an incompatible `Accept` header and `503` if a required service is unavailable.
 
 Each [Flask event](src/schemas.py) has an `event` line with its name and a `data` line with JSON. The [website contract](../web/lib/contracts/ticket-event.ts) expects `schema_version` to be `1` in every event.
 
@@ -69,7 +88,7 @@ Each [Flask event](src/schemas.py) has an `event` line with its name and a `data
 
 After a new Approval decision commits, Flask sends `sync` to all tabs for the deciding customer or, for an owner review, to all active owners. A retry or failed decision sends nothing. The Worker receives `approval_decided` through `pgmq_to_worker`. A failed live update does not undo the saved decision.
 
-Each connection starts with `sync`, including on reconnect. If a tab falls behind and its queue fills, a single `sync` replaces the backlog. An idle connection gets a `: heartbeat` comment. The stream ends at the connection time limit or earlier if the supplied access token expires. See the [local settings](../../infra/local/README.md#shared-messaging-settings).
+If a tab falls behind and its queue fills, a single `sync` replaces the backlog. An idle connection gets a `: heartbeat` comment. The stream ends at the connection time limit or earlier if the access token expires. See the [local settings](../../infra/local/README.md#shared-messaging-settings).
 
 ## Joy settings
 
@@ -166,7 +185,7 @@ Call `POST` in response to guest activity, never on a background timer. For an o
 
 ## Supabase Auth
 
-Compose configures the [SupabaseAuthClient](src/clients/supabase_auth_client.py) in `app.extensions["supabase_auth_client"]`. Its `verify_token()` method takes the raw access token, checks it with Supabase Auth and returns the verified user ID, email, assurance level and sign-in methods. The caller is responsible for NeatJoy permissions.
+Compose configures the [SupabaseAuthClient](src/clients/supabase_auth_client.py) in `app.extensions["supabase_auth_client"]`. Its `verify_token()` method takes the raw access token, checks it with Supabase Auth and returns the verified user ID, email, assurance level, sign-in methods and token expiry. The caller is responsible for NeatJoy permissions.
 
 When the database and Auth are configured, Flask registers [AuthenticationService](../../packages/backend_core/services/authentication_service.py) in `app.extensions["authentication_service"]`. Each call verifies the raw access token before opening a database session.
 
@@ -196,12 +215,14 @@ python -m pytest -q tests
 
 ## Protecting Flask endpoints
 
-Place one [Access decorator](src/access.py) directly below the Flask route decorator. The view receives a verified NeatJoy UUID as a keyword argument. Reserve these argument names for the caller's identity and give record IDs in the URL distinct names.
+Place one [Access decorator](src/access.py) directly below the Flask route decorator. The view receives the verified identity as a keyword argument. Reserve these argument names for the caller's identity and give record IDs in the URL distinct names.
 
 | Decorator | Requirement | Argument |
 | --- | --- | --- |
 | `@Access.customer_required` | Email OTP and an existing customer | `customer_id` |
 | `@Access.business_owner_required` | Password and TOTP at `aal2` and an active business owner | `business_owner_id` |
+| `@Access.customer_stream_required` | Same checks as `customer_required` | `access` with the customer ID and token expiry |
+| `@Access.business_owner_stream_required` | Same checks as `business_owner_required` | `access` with the owner ID and token expiry |
 | `@Access.guest_or_customer_required` | An active guest session or a verified customer | Exactly one of `guest_session_id` or `customer_id` |
 
 The [conversation routes](src/resources/conversation.py) accept the verified ID through `**owner` and pass it to the service. For a single role, declare a keyword-only parameter such as `*, customer_id: UUID`. The business operation still checks the caller's access to the requested record.

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier
+from time import time
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -20,7 +21,7 @@ from backend_core.services.guest_session_service import GuestSessionService
 
 
 def _customer(sessions, guest_token=None):
-    identity = VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}))
+    identity = VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}), int(time()) + 300)
     auth = AuthenticationService(sessions, Mock(return_value=identity))
     return auth.complete_customer_sign_in("verified", name="Alex", guest_token=guest_token)
 

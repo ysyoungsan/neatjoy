@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
+from time import time
 from uuid import uuid4
 
 import pytest
@@ -17,7 +18,7 @@ from backend_core.schemas.authentication import VerifiedIdentity
 
 @pytest.fixture
 def identity():
-    return VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}))
+    return VerifiedIdentity(uuid4(), f"{uuid4()}@example.test", "aal1", frozenset({"otp"}), int(time()) + 300)
 
 
 def test_first_sign_in_creates_one_customer_and_replays_preserve_profile(db_session, identity):

@@ -62,10 +62,11 @@ def client(monkeypatch, provider):
 
 
 def test_verified_email_identity_uses_one_request_and_ignores_user_metadata(client, provider):
-    access_token = token()
+    expires_at = int(time.time()) + 120
+    access_token = token(exp=expires_at)
     identity = client.verify_token(access_token)
 
-    assert identity == VerifiedIdentity(USER_ID, USER["email"], "aal1", frozenset({"otp"}))
+    assert identity == VerifiedIdentity(USER_ID, USER["email"], "aal1", frozenset({"otp"}), expires_at)
     provider.assert_called_once()
     request = provider.call_args.args[0]
     assert request.method == "GET" and str(request.url) == f"{URL}/auth/v1/user"
@@ -76,7 +77,8 @@ def test_verified_email_identity_uses_one_request_and_ignores_user_metadata(clie
 
 def test_verification_is_scoped_to_the_current_session(client, provider):
     owner_id = uuid4()
-    owner = token(sub=str(owner_id), aal="aal2", amr=[{"method": "totp"}, {"method": "password"}])
+    expires_at = int(time.time()) + 60
+    owner = token(sub=str(owner_id), aal="aal2", amr=[{"method": "totp"}, {"method": "password"}], exp=expires_at)
     customer = token()
     provider.side_effect = [
         httpx.Response(
@@ -86,7 +88,7 @@ def test_verification_is_scoped_to_the_current_session(client, provider):
         httpx.Response(200, json=USER),
     ]
     assert client.verify_token(owner) == VerifiedIdentity(
-        owner_id, "owner@example.test", "aal2", frozenset({"password", "totp"}),
+        owner_id, "owner@example.test", "aal2", frozenset({"password", "totp"}), expires_at,
     )
     assert client.verify_token(customer).authentication_methods == {"otp"}
     assert "Cookie" not in provider.call_args.args[0].headers

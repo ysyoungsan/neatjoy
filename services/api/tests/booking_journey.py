@@ -2,8 +2,9 @@
 
 import json
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
+from time import time
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
@@ -20,14 +21,24 @@ from test_booking_tools import _answer, _call, _edit
 
 class BookingJourney:
     def __init__(self, customer: str, owner: str):
+        expires_at = int(time()) + 300
         identities = {
-            "customer": VerifiedIdentity(UUID(customer), "customer@example.test", "aal1", frozenset({"otp"})),
-            "owner": VerifiedIdentity(UUID(owner), "owner@example.test", "aal2", frozenset({"password", "totp"})),
+            "customer": VerifiedIdentity(UUID(customer), "customer@example.test", "aal1", frozenset({"otp"}), expires_at),
+            "owner": VerifiedIdentity(UUID(owner), "owner@example.test", "aal2", frozenset({"password", "totp"}), expires_at),
         }
         app.extensions["authentication_service"] = AuthenticationService(
             partial(Session, app.extensions["database_engine"]), identities.__getitem__,
         )
         self.client = app.test_client()
+
+    @contextmanager
+    def event_stream(self, actor):
+        headers = {"Authorization": f"Bearer {actor}", "Accept": "text/event-stream"}
+        with closing(self.client.get(f"/events/{actor}", headers=headers, buffered=False)) as response:
+            assert response.status_code == 200 and response.mimetype == "text/event-stream"
+            stream = (frame.decode() for frame in response.response)
+            assert next(stream) == SyncEvent(schema_version=1).encode()
+            yield stream
 
     def _request(self, path, *, actor=None, body=None, method="POST", status=200):
         headers = {"Authorization": f"Bearer {actor}"} if actor else {}
@@ -183,8 +194,14 @@ class BookingJourney:
                 observed.append((target, session.get(Approval, UUID(item["approval_id"])).decision))
             notify(target)
 
-        with closing(events.subscribe(recipient)) as stream, patch.object(events, "sync_after_decision", check_commit):
-            assert next(stream) == sync
+        with self.event_stream(actor) as stream, patch.object(events, "sync_after_decision", check_commit):
+            if previous is None and not customer:
+                with app.extensions["ticket_events"].running():
+                    frame = next(stream)
+                    assert frame.startswith("event: approval_request\n")
+                    assert json.loads(frame.split("data: ")[1]) == {
+                        "schema_version": 1, "ticket_id": ticket_id, "approval_id": item["approval_id"],
+                    }
             result = self._request(path, actor=actor, body=body)
             assert result == {"approval_id": item["approval_id"], "decision": decision}
             if previous is None:

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.repositories.customer import CustomerRepository
 from backend_core.repositories.guest_session import GuestSessionRepository
-from backend_core.schemas.authentication import VerifiedIdentity
+from backend_core.schemas.authentication import AccountAccess, VerifiedIdentity
 
 
 class AuthenticationService:
@@ -36,14 +36,20 @@ class AuthenticationService:
             return customer.id
 
     def require_customer(self, access_token: str) -> UUID:
+        return self.require_customer_access(access_token).id
+
+    def require_customer_access(self, access_token: str) -> AccountAccess:
         identity = self._customer_identity(access_token)
         with self._session_factory() as session, session.begin():
             customer = CustomerRepository(session).get_by_auth_user_id(identity.auth_user_id)
             if customer is None:
                 raise PermissionError("Customer sign-in required")
-            return customer.id
+            return AccountAccess(customer.id, identity.expires_at)
 
     def require_business_owner(self, access_token: str) -> UUID:
+        return self.require_business_owner_access(access_token).id
+
+    def require_business_owner_access(self, access_token: str) -> AccountAccess:
         identity = self._verify_token(access_token)
         if identity.assurance_level != "aal2" or not {"password", "totp"}.issubset(identity.authentication_methods):
             raise PermissionError("Owner password and MFA required")
@@ -52,4 +58,4 @@ class AuthenticationService:
             owner = BusinessOwnerRepository(session).get_active_by_auth_user_id(identity.auth_user_id)
             if owner is None:
                 raise PermissionError("Active business owner required")
-            return owner.id
+            return AccountAccess(owner.id, identity.expires_at)

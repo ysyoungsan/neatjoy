@@ -61,6 +61,14 @@ def _confirm(engine, rules, draft, buildup):
     return case, args
 
 
+def _queued_events(engine, config):
+    # Closing this session rolls back the read so Flask can still deliver the events.
+    with Session(engine) as session:
+        deliveries = PgmqRepository(session, config).read(config.events_queue)
+    assert all(item.read_count == 1 for item in deliveries)
+    return [item.message for item in sorted(deliveries, key=lambda item: item.message_id)]
+
+
 def _pending_review(engine, owner_admin, case, auth_user_id):
     owner_id = uuid4()
     with owner_admin.begin():
@@ -143,7 +151,7 @@ class BookingApi:
             PYTHONPATH=os.pathsep.join([str(self.root), str(self.root.parents[1] / "packages")]),
             DATABASE_URL=engine.url.render_as_string(hide_password=False),
             BOOKING_TICKET_TYPE_KEY=ticket_type_key, OPENAI_API_KEY="offline-test", JOY_MODEL="test-model",
-            JOY_TRACING_DISABLED="true", PYTHONIOENCODING="utf-8", SSE_HEARTBEAT_SECONDS="1",
+            JOY_TRACING_DISABLED="true", PYTHONIOENCODING="utf-8", SSE_HEARTBEAT_SECONDS="5",
         )
 
     def run(self, *, script="tests/booking_journey.py", **scenario):
@@ -250,9 +258,12 @@ def test_joy_to_ticket_closure(
     assert not _rows(postgres_engine, case)["states"]
 
     decisions = []
+    events = []
     assert build().poll_once()
     if buildup == "heavy":
         _, review_id = _pending_review(postgres_engine, owner_admin, case, api.owner)
+        # The owner test runs the Flask consumer, which acknowledges this first batch.
+        events = _queued_events(postgres_engine, queue_config)
         review = api.decide(booking, "owner", "approved")
         assert review["approval_id"] == str(review_id)
         decisions.append(review_id)
@@ -276,16 +287,13 @@ def test_joy_to_ticket_closure(
     assert [message.approval_id for message in messages[1:]] == decisions
 
     # Only open, in_progress and closed change the Ticket status, even after a second Approval.
-    with Session(postgres_engine) as session:
-        deliveries = PgmqRepository(session, queue_config).read(queue_config.events_queue)
-    events = [item.message for item in sorted(deliveries, key=lambda item: item.message_id)]
+    events.extend(_queued_events(postgres_engine, queue_config))
     changed = TicketStatusChanged(schema_version=1, message_type="ticket_status_changed", ticket_id=case.ticket_id)
     approvals = [
         ApprovalRequest(schema_version=1, message_type="approval_request", ticket_id=case.ticket_id, approval_id=key)
         for key in decisions
     ]
     assert events == [changed, changed, *approvals, changed]
-    assert all(item.read_count == 1 for item in deliveries)
 
 
 @customer_decisions

@@ -89,6 +89,7 @@ class SupabaseAuthClient:
             email=user.email,
             assurance_level=claims.aal,
             authentication_methods=frozenset(entry.method for entry in claims.amr),
+            expires_at=claims.exp,
         )
 
     @staticmethod
