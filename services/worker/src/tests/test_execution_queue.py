@@ -11,11 +11,13 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from backend_core.config import MessagingConfig
 from backend_core.db.models import InputRequest
 from backend_core.repositories.pgmq import PgmqRepository
+from backend_core.repositories.step_run import StepRunRepository
 from backend_core.schemas.queue_message import ApprovalDecided, InputResponded, TicketCreated, TicketStatusChanged
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.approval_service import ApprovalService
@@ -29,11 +31,12 @@ from .test_booking_draft import draft_data
 from .test_booking_lifecycle import _customer_offer
 from .test_booking_request import booking_request
 from .test_booking_workflow import _prepare
-from .test_job_attempt_integration import _end, _validation_result
-from .test_job_resumption import _finish
+from .test_job_attempt_integration import _claim, _end, _expire_lease, _validation_result
+from .test_job_resumption import _finish, _start
 from .test_pricing_rules import pricing_data
 from .test_request_quote_approval import _decide, _start_approval
 from .test_service_rules import catalogue
+from .test_ticket import _ticket_events
 from .test_worker_integration import _registry, _rows, _seed, build
 
 
@@ -126,11 +129,12 @@ def test_restart_after_ack_failure_archives_invalid_and_skips_completed_work(
         assert session.scalars(text("SELECT msg_id FROM pgmq.a_ticket_execution")).all() == [bad_id]
         pending = session.execute(text("SELECT msg_id, read_ct FROM pgmq.q_ticket_execution")).one()
         assert pending.msg_id == original and pending.read_ct == 1
-        assert session.scalar(text("SELECT read_ct FROM pgmq.q_ticket_events")) == 0
+        assert session.scalars(text("SELECT read_ct FROM pgmq.q_ticket_events")).all() == [0] * 4
         session.execute(text("UPDATE pgmq.q_ticket_execution SET vt = clock_timestamp()"))
     assert build(handlers).poll_once()
     with Session(postgres_engine) as session:
         assert session.scalar(text("SELECT count(*) FROM pgmq.q_ticket_execution")) == 0
+        assert len(_ticket_events(session, case.ticket_id)) == 4
     assert _rows(postgres_engine, case) == closed
     first.assert_called_once()
     second.assert_called_once()
@@ -159,21 +163,61 @@ def test_early_decision_is_picked_up_after_wait_commit_even_without_another_mess
     assert _customer_offer(postgres_engine, case).Quote.status == "accepted"
 
 
+def test_rejected_input_request_does_not_save_a_question_or_event(postgres_engine):
+    case = _seed(postgres_engine, wait=True)
+    with Session(postgres_engine) as session, session.begin():
+        claim = _claim(session, case)
+        run = _start(session, case, claim.state_version)
+    args = dict(
+        ticket_id=case.ticket_id, step_run_id=run.step_run_id, operation_key=run.operation_key, question="Access?",
+    )
+    with pytest.raises(ProgrammingError), Session(postgres_engine) as session, session.begin():
+        StepRunRepository(session, messaging=MessagingConfig(events_queue="missing_events")).request_input(**args)
+    with Session(postgres_engine) as session, session.begin():
+        requests = StepRunRepository(session)
+        with pytest.raises(ValueError, match="active StepRun"):
+            requests.request_input(**{**args, "operation_key": "another-operation"})
+        _expire_lease(session, case)
+        with pytest.raises(ValueError, match="active StepRun"):
+            requests.request_input(**args)
+        assert session.scalar(select(InputRequest)) is None
+        assert _ticket_events(session, case.ticket_id) == []
+
+
 def test_only_the_current_input_response_can_resume_a_wait_from_the_queue(postgres_engine, build, queue_config):
     case = _seed(postgres_engine, wait=True)
-    first = Mock(side_effect=[StepResult(status="waiting"), _validation_result()])
+
+    def ask(inputs, identity):
+        if inputs:
+            return _validation_result()
+        with Session(postgres_engine) as session, session.begin():
+            requests = StepRunRepository(session, messaging=queue_config)
+            args = dict(ticket_id=identity.ticket_id, step_run_id=identity.step_run_id,
+                        operation_key=identity.operation_key, question="Access?")
+            request_id = requests.request_input(**args)
+            assert requests.request_input(**args) == request_id
+            with pytest.raises(ValueError, match="different question"):
+                requests.request_input(**{**args, "question": "Another question?"})
+        return StepResult(status="waiting")
+
+    first = Mock(side_effect=ask)
     second = Mock(return_value=StepResult(status="completed"))
     worker = build(_registry(case, first, second))
     assert worker.poll_once()
     waiting = _rows(postgres_engine, case)
-    request_id = uuid4()
     common = dict(schema_version=1, ticket_id=case.ticket_id)
-    response = InputResponded(**common, message_type="input_responded", input_request_id=request_id)
     with Session(postgres_engine) as session, session.begin():
-        session.add(InputRequest(
-            id=request_id, step_run_id=waiting["step_runs"][0]["id"], question="Access?", status="responded",
-            response_json={"answer": "Yes"}, responded_at=session.scalar(select(func.clock_timestamp())),
-        ))
+        request = session.scalars(select(InputRequest)).one()
+        assert request.step_run_id == waiting["step_runs"][0]["id"] and request.status == "pending"
+        request_id = request.id
+        assert _ticket_events(session, case.ticket_id) == [{
+            "schema_version": 1, "message_type": "input_request",
+            "ticket_id": str(case.ticket_id), "input_request_id": str(request_id),
+        }]
+        request.status = "responded"
+        request.response_json = {"answer": "Yes"}
+        request.responded_at = session.scalar(select(func.clock_timestamp()))
+        response = InputResponded(**common, message_type="input_responded", input_request_id=request_id)
         repo = PgmqRepository(session, queue_config)
         repo.send(queue_config.execution_queue, response.model_copy(update={"input_request_id": uuid4()}))
         repo.send(queue_config.execution_queue, ApprovalDecided(

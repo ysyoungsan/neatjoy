@@ -10,8 +10,10 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
+from backend_core.config import MessagingConfig
 from backend_core.db.models import Approval, Customer, CustomerProperty, Quote, Ticket
 from backend_core.schemas.workflow import StepResult
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
@@ -28,6 +30,7 @@ from .test_input_registration import _context, readers
 from .test_job_attempt_integration import _end, _expire_lease, _snapshot
 from .test_job_resumption import _discover, _finish, _next, _quote, _resume, _start
 from .test_step_retry_recovery import _recover
+from .test_ticket import _ticket_events
 
 
 pytestmark = DISPOSABLE_QUEUE_TESTS
@@ -169,6 +172,9 @@ def test_quote_decision_before_or_after_wait_commit(db_session, readers, started
         assert _discover(db_session, case, supports_retry=registry.supports_retry) is None
         assert _decide(db_session, readers, case, "approved") == approval_id
     _resume_decision(db_session, readers, case, waiting.state_version, approval_id, "approved")
+    with db_session.begin():
+        event, = _ticket_events(db_session, case.ticket_id)
+        assert event["message_type"] == "approval_request" and event["approval_id"] == str(approval_id)
 
 
 def test_crash_after_accepting_quote_reuses_the_same_decision(db_session, readers, booking_request):
@@ -244,6 +250,18 @@ def test_invalid_request_never_offers_a_draft(db_session, readers, started_appro
         assert db_session.scalar(select(Approval).where(Approval.ticket_id == case.ticket_id)) is None
 
 
+def test_failed_event_rolls_back_quote_offer_and_request(db_session, readers, started_approval):
+    case, _, identity, inputs = started_approval
+    registry = HandlerRegistryFactory(readers, messaging=MessagingConfig(events_queue="missing_events")).build()
+    quote_id = inputs["quote"].id
+    with pytest.raises(ProgrammingError):
+        registry.resolve("request_quote_approval")(inputs, identity)
+    with db_session.begin():
+        assert db_session.get(Quote, quote_id).status == "draft"
+        assert db_session.scalar(select(Approval).where(Approval.ticket_id == case.ticket_id)) is None
+        assert _ticket_events(db_session, case.ticket_id) == []
+
+
 @pytest.mark.parametrize("handler_key, output", [
     ("request_quote_approval", "approval"),
     ("request_owner_approval", "owner_approval"),
@@ -270,3 +288,9 @@ def test_concurrent_requests_issue_one_approval(fresh_postgres_engine, booking_r
     with sessions() as session:
         row = session.scalars(select(Approval).where(Approval.ticket_id == case.ticket_id)).one()
         assert row.id == UUID(first.outputs[output]["id"])
+        requests = [event for event in _ticket_events(session, case.ticket_id)
+                    if event["message_type"] == "approval_request"]
+        assert requests == [{
+            "schema_version": 1, "message_type": "approval_request",
+            "ticket_id": str(case.ticket_id), "approval_id": str(row.id),
+        }]

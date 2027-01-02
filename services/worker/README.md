@@ -27,6 +27,18 @@ The [Worker configuration](src/config.py) accepts two positive integers for poll
 | `WORKER_POLL_INTERVAL_SECONDS` | 30 | Seconds to wait after each sweep or discovery error |
 | `WORKER_POLL_BATCH_SIZE` | 50 | Maximum Tickets inspected per page |
 
+## Events for Flask
+
+The Worker saves each [event](../../packages/backend_core/schemas/queue_message.py) in `ticket_events` in the same transaction as the change. PostgreSQL sends an empty `ticket_updated` notification on commit. If the transaction rolls back, neither the change nor the event is saved. The queue and channel names come from the [shared messaging settings](../../infra/local/README.md#shared-messaging-settings).
+
+| Event | When it is sent | IDs in the message |
+| --- | --- | --- |
+| `ticket_status_changed` | The Ticket opens, enters progress or closes | `ticket_id` |
+| `approval_request` | A new owner review or customer Quote approval is requested | `ticket_id`, `approval_id` |
+| `input_request` | An input Step creates a new question | `ticket_id`, `input_request_id` |
+
+Saving another State with the same Ticket status sends no status event. Reusing an existing Approval sends no new request. An input handler can call [StepRunRepository.request_input](../../packages/backend_core/repositories/step_run.py) in its own transaction with the current Ticket ID, StepRun ID, operation key and question. Repeating the same question for that StepRun returns its original ID. The booking Workflow currently uses Approvals only.
+
 ## Business handlers
 
 After the StepRun start commits, the [executor](src/executors/step_executor.py) calls `handler(inputs, identity)` and expects a `StepResult`. The frozen [StepIdentity](src/schemas.py) carries `ticket_id`, `job_id`, `job_attempt_id`, `step_run_id`, `step_key` and `operation_key`. The Worker keeps the execution lease private.

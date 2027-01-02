@@ -19,7 +19,7 @@ from backend_core.schemas.booking import (
     BOOKING_REQUEST, BookingPreferences, BookingRequest, LegacyBookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT,
 )
 from backend_core.schemas.conversation import PropertyOption
-from backend_core.schemas.queue_message import MESSAGE_SCHEMA_VERSION, ApprovalDecided
+from backend_core.schemas.queue_message import MESSAGE_SCHEMA_VERSION, ApprovalDecided, ApprovalRequest
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ApprovalDecision, ApprovalStatus
 
@@ -131,9 +131,8 @@ class ApprovalService:
             )
             return self._request(session, state, job, request, "approval", approval_id, quote)
 
-    @staticmethod
     def _request(
-        session: Session, state: StateData, job: JobProgress, request: Approval,
+        self, session: Session, state: StateData, job: JobProgress, request: Approval,
         output_key: str, approval_id: UUID | None, quote: Quote | None = None,
     ) -> ApprovalResult | None:
         requests = ApprovalRepository(session).matching_requests(request)
@@ -168,6 +167,14 @@ class ApprovalService:
                 quote.status = "offered"
             request.requested_at = now
             session.add(request)
+            session.flush()
+            PgmqRepository(session, self._messaging).send(
+                self._messaging.events_queue,
+                ApprovalRequest(
+                    schema_version=MESSAGE_SCHEMA_VERSION, message_type="approval_request",
+                    ticket_id=request.ticket_id, approval_id=request.id,
+                ),
+            )
         # Publish the wait first, even if a decision arrived during crash recovery.
         return ApprovalResult(request.id, "pending")
 

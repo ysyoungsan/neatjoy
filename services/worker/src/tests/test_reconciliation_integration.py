@@ -1,6 +1,7 @@
 """Exercise real T1 and T2 execution with independent PostgreSQL sessions and mock providers."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -26,17 +27,21 @@ from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_job_attempt_integration import _read_execution_rows, _validation_result
 from .test_reconciliation_ticket import _configure, _investigation
 from .test_step_retry_recovery import _service
+from .test_ticket import _ticket_events
 from .test_worker_integration import _interrupt_step, _rows, _seed, build
 
 
 pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
-def _finding(inputs, outcome="confirmed_completed", *, result=None, **evidence):
+def _finding(engine, inputs, outcome="confirmed_completed", *, result=None, age_days=0, **evidence):
     if outcome == "confirmed_completed" and result is None:
         result = _validation_result()
+    # Both ends of the evidence window use PostgreSQL time. The host clock can differ.
+    with Session(engine) as session:
+        observed_at = session.scalar(select(func.clock_timestamp())) - timedelta(days=age_days)
     data = dict(source="provider", operation_key=inputs["operation_key"],
-                reference="receipt-123", observed_at=datetime.now(timezone.utc))
+                reference="receipt-123", observed_at=observed_at)
     return ReconciliationResult(
         source_step_run_id=inputs["source_step_run_id"],
         reconciliation_step_run_id=inputs["reconciliation_step_run_id"],
@@ -63,7 +68,8 @@ def _setup(engine, *, retry_safe=True, retries=1, delay=0, attempts=1, interval=
             )
         investigation = _investigation(session, block).id
     first, second = Mock(return_value=_validation_result()), Mock(return_value=StepResult(status="completed"))
-    probe = Mock(side_effect=_finding)
+    finding = partial(_finding, engine)
+    probe = Mock(side_effect=finding)
     verify = Mock(side_effect=lambda inputs, finding: finding.evidence[0].reference == "receipt-123")
     handlers = HandlerRegistry()
     handlers.register(case.workflow.steps[0].handler, first, retry_safe=retry_safe,
@@ -74,7 +80,7 @@ def _setup(engine, *, retry_safe=True, retries=1, delay=0, attempts=1, interval=
                           config=WorkerConfig(openai_api_key="", recovery_budget=budget))
     return SimpleNamespace(
         case=case, t2=investigation, block=block, started=started, before=_rows(engine, case),
-        first=first, second=second, probe=probe, verify=verify,
+        first=first, second=second, probe=probe, verify=verify, finding=finding,
         jobs=jobs, manager=TicketFlowManager(jobs),
     )
 
@@ -114,9 +120,9 @@ def test_polling_resumes_after_investigation_even_after_restart(postgres_engine,
 def test_apply_once_then_resume_through_normal_execution(postgres_engine, outcome):
     item = _setup(postgres_engine)
     if outcome == "declined":
-        item.probe.side_effect = lambda data: _finding(data, result=_validation_result(declined=True))
+        item.probe.side_effect = lambda data: item.finding(data, result=_validation_result(declined=True))
     if outcome == "no_effect":
-        item.probe.side_effect = lambda data: _finding(data, "confirmed_no_effect")
+        item.probe.side_effect = lambda data: item.finding(data, "confirmed_no_effect")
     assert item.manager.run_ticket(item.t2).disposition == "closed"
     rows = _rows(postgres_engine, item.case)
     audit = _audit(postgres_engine, item)
@@ -148,6 +154,9 @@ def test_apply_once_then_resume_through_normal_execution(postgres_engine, outcom
     assert _rows(postgres_engine, item.case) == rows
     with Session(postgres_engine) as session, session.begin():
         assert _service(session).assess(item.case.ticket_id).disposition == "recovery_not_required"
+        # Repairing T1 advances its State without changing its Ticket status.
+        assert _ticket_events(session, item.case.ticket_id) == []
+        assert [event["message_type"] for event in _ticket_events(session, item.t2)] == ["ticket_status_changed"] * 3
     item.first.assert_not_called()
     item.second.assert_not_called()
     result = item.manager.run_ticket(item.case.ticket_id)
@@ -171,23 +180,22 @@ def test_unproven_or_unsafe_finding_keeps_original_unchanged(postgres_engine, fa
         if fault == "timeout":
             raise TimeoutError("private provider details")
         if fault in ("no_budget", "unsafe", "delay"):
-            return _finding(data, "confirmed_no_effect")
+            return item.finding(data, "confirmed_no_effect")
         if fault == "unresolved":
-            return _finding(data, "unresolved")
+            return item.finding(data, "unresolved")
         if fault == "wrong_operation":
-            return _finding(data, operation_key="other")
+            return item.finding(data, operation_key="other")
         if fault == "bad_reference":
-            return _finding(data, reference="unknown")
+            return item.finding(data, reference="unknown")
         if fault in ("wrong_source", "wrong_probe"):
             data["source_step_run_id" if fault == "wrong_source" else "reconciliation_step_run_id"] = uuid4()
         if fault in ("future", "stale"):
-            time = datetime.now(timezone.utc) + timedelta(days=1 if fault == "future" else -1)
-            return _finding(data, observed_at=time)
+            return item.finding(data, age_days=-1 if fault == "future" else 1)
         if fault == "missing_output":
-            return _finding(data, result=StepResult(status="completed", outcome="valid"))
+            return item.finding(data, result=StepResult(status="completed", outcome="valid"))
         if fault == "bad_transition":
-            return _finding(data, result=_validation_result().model_copy(update={"outcome": "bad"}))
-        return _finding(data)
+            return item.finding(data, result=_validation_result().model_copy(update={"outcome": "bad"}))
+        return item.finding(data)
 
     item.probe.side_effect = probe
     assert item.manager.run_ticket(item.t2).disposition == "waiting"
@@ -201,10 +209,10 @@ def test_unproven_or_unsafe_finding_keeps_original_unchanged(postgres_engine, fa
 
 def test_repeat_probe_reuses_ticket_and_keeps_each_finding(postgres_engine):
     item = _setup(postgres_engine, attempts=2)
-    item.probe.side_effect = lambda data: _finding(data, "unresolved")
+    item.probe.side_effect = lambda data: item.finding(data, "unresolved")
     assert item.manager.run_ticket(item.t2).disposition == "waiting"
     assert _rows(postgres_engine, item.case) == item.before
-    item.probe.side_effect = _finding
+    item.probe.side_effect = item.finding
     assert item.manager.run_ticket(item.t2).disposition == "closed"
     audit = _audit(postgres_engine, item)
     assert len(audit["step_runs"]) == 2
@@ -219,7 +227,7 @@ def test_block_replaced_during_probe_cannot_be_released(postgres_engine):
         with Session(postgres_engine) as session, session.begin():
             ticket = session.get(Ticket, item.case.ticket_id, with_for_update={"nowait": True})
             ticket.execution_block = {**ticket.execution_block, "id": str(replacement), "policy": "manual"}
-        return _finding(data)
+        return item.finding(data)
 
     item.probe.side_effect = replace
     assert item.manager.run_ticket(item.t2).disposition == "closed"

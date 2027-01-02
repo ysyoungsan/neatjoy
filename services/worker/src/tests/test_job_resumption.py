@@ -123,6 +123,7 @@ def test_resume_after_ownership_release_keeps_snapshot(db_session, unclaimed_job
             assert _end(db_session, next_case, done.state_version).status == "completed"
 
 
+@pytest.mark.usefixtures("require_pgmq")
 @pytest.mark.parametrize("stopping", ["completed", "declined", "failed"])
 def test_release_preserves_terminal_result_for_ticket_closure(db_session, unclaimed_job, stopping):
     case = unclaimed_job

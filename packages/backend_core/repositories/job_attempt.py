@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models.job import Job
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
@@ -62,12 +63,13 @@ class JobAttemptRepository:
         self, session: Session, *,
         supports_retry: Callable[[str], bool] | None = None,
         verify_reconciliation: VerifyReconciliation | None = None,
+        messaging: MessagingConfig = DEFAULT_MESSAGING,
     ):
         self._session = session
         self._claims = ClaimRepository(session)
         self._supports_retry = supports_retry
         self._verify_reconciliation = verify_reconciliation
-        self._states = StateRepository(session)
+        self._states = StateRepository(session, messaging=messaging)
 
     def claim_job(
         self,

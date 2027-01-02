@@ -31,7 +31,7 @@ class TicketFlowManager:
         result = self._run_flow(ticket_id, should_stop, expected_wait)
         if result.disposition == "initialise":
             with self._jobs.session_factory() as session, session.begin():
-                TicketRepository(session).initialise_ticket(ticket_id)
+                TicketRepository(session, messaging=self._jobs.messaging).initialise_ticket(ticket_id)
             # A fresh Flow sees the committed plan and any intervening claim or block.
             result = self._run_flow(ticket_id, should_stop)
             if result.disposition == "initialise":
@@ -42,7 +42,7 @@ class TicketFlowManager:
 
         with self._jobs.session_factory() as session, session.begin():
             closed = TicketRepository(
-                session, verify_reconciliation=self._jobs.verify_reconciliation,
+                session, verify_reconciliation=self._jobs.verify_reconciliation, messaging=self._jobs.messaging,
             ).finalise_ticket(
                 ticket_id, expected_state_version=result.state_version, closure_reason=result.closure_reason,
             )

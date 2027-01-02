@@ -41,7 +41,7 @@ class WorkerFactory:
         self._database = Database(engine)
         self._config = config
         if handlers is None:
-            handlers = HandlerRegistryFactory(self._database.session).build()
+            handlers = HandlerRegistryFactory(self._database.session, messaging=config.messaging).build()
         self._handlers = handlers
         self._input_resolvers = input_resolvers
         self._route = JobFlow().determine_eligible_step

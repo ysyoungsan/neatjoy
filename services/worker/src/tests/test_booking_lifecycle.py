@@ -15,6 +15,8 @@ from sqlalchemy.orm import Session
 from backend_core.config import MessagingConfig
 from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
 from backend_core.repositories.business_owner import BusinessOwnerRepository
+from backend_core.repositories.pgmq import PgmqRepository
+from backend_core.schemas.queue_message import ApprovalRequest, TicketStatusChanged
 from backend_core.schemas.state import StateData
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.booking_service import BookingService
@@ -156,7 +158,9 @@ class BookingApi:
 
 
 @pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")
-@pytest.mark.parametrize("queue_config", [MessagingConfig(execution_queue="booking_execution", batch_size=10)])
+@pytest.mark.parametrize("queue_config", [
+    MessagingConfig(execution_queue="booking_execution", events_queue="booking_events", batch_size=10),
+])
 @customer_decisions
 def test_joy_to_ticket_closure(
     postgres_engine, build, owner_admin, booking_configuration, buildup, decision, price, quote_status, reason, queue_config,
@@ -175,6 +179,7 @@ def test_joy_to_ticket_closure(
         configuration = _publish(session, booking_configuration)
     api = BookingApi(postgres_engine, target["ticket_type_key"])
     api.env["PGMQ_EXECUTION_QUEUE"] = queue_config.execution_queue
+    api.env["PGMQ_EVENTS_QUEUE"] = queue_config.events_queue
     booking = api.run(buildup=buildup)
     case = replace(case, ticket_id=UUID(booking["ticket_id"]))
     with Session(postgres_engine) as session:
@@ -208,6 +213,18 @@ def test_joy_to_ticket_closure(
     assert all(message.ticket_id == case.ticket_id for message in messages)
     assert messages[0].message_type == "ticket_created"
     assert [message.approval_id for message in messages[1:]] == decisions
+
+    # Only open, in_progress and closed change the Ticket status, even after a second Approval.
+    with Session(postgres_engine) as session:
+        deliveries = PgmqRepository(session, queue_config).read(queue_config.events_queue)
+    events = [item.message for item in sorted(deliveries, key=lambda item: item.message_id)]
+    changed = TicketStatusChanged(schema_version=1, message_type="ticket_status_changed", ticket_id=case.ticket_id)
+    approvals = [
+        ApprovalRequest(schema_version=1, message_type="approval_request", ticket_id=case.ticket_id, approval_id=key)
+        for key in decisions
+    ]
+    assert events == [changed, changed, *approvals, changed]
+    assert all(item.read_count == 1 for item in deliveries)
 
 
 @customer_decisions

@@ -40,8 +40,8 @@ def test_initialise_then_rediscover_and_commit_the_actual_closed_version(lifecyc
     assert result == TicketResult(ticket_id=ticket, disposition="closed", state_version=8, closure_reason="completed")
     assert flow.call_args_list == [call(ticket, jobs, should_stop=stop, expected_wait=None)] * 2
     assert repository.call_args_list == [
-        call(initial.__enter__.return_value),
-        call(final.__enter__.return_value, verify_reconciliation=jobs.verify_reconciliation),
+        call(initial.__enter__.return_value, messaging=jobs.messaging),
+        call(final.__enter__.return_value, verify_reconciliation=jobs.verify_reconciliation, messaging=jobs.messaging),
     ]
     repository.return_value.initialise_ticket.assert_called_once_with(ticket)
     repository.return_value.finalise_ticket.assert_called_once_with(

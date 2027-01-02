@@ -7,10 +7,13 @@ from threading import Barrier
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
+from backend_core.config import MessagingConfig
 from backend_core.db.models.job import Job
 from backend_core.db.models.state import State
 from backend_core.db.models.ticket import Ticket
@@ -42,6 +45,13 @@ def _execution_messages(session, ticket_id):
     """Inspect just this Ticket's stored messages without reserving other work."""
     return session.scalars(text("""
         SELECT message FROM pgmq.q_ticket_execution
+        WHERE message->>'ticket_id' = :ticket_id ORDER BY msg_id
+    """), {"ticket_id": str(ticket_id)}).all()
+
+
+def _ticket_events(session, ticket_id):
+    return session.scalars(text("""
+        SELECT message FROM pgmq.q_ticket_events
         WHERE message->>'ticket_id' = :ticket_id ORDER BY msg_id
     """), {"ticket_id": str(ticket_id)}).all()
 
@@ -179,9 +189,49 @@ def test_initialisation_fails_without_partial_writes(db_session, fault):
         assert len(db_session.scalars(select(Job.id).where(Job.ticket_id == case.ticket_id)).all()) == int(fault == "partial")
 
 
+def test_missing_events_queue_rolls_back_initialisation(db_session):
+    with db_session.begin():
+        case, _ = _accept(db_session)
+    with pytest.raises(ProgrammingError), db_session.begin():
+        TicketRepository(db_session, messaging=MessagingConfig(events_queue="missing_events")).initialise_ticket(
+            case.ticket_id,
+        )
+    with db_session.begin():
+        assert db_session.scalar(select(Job).where(Job.ticket_id == case.ticket_id)) is None
+        assert db_session.scalar(select(State).where(State.ticket_id == case.ticket_id)) is None
+        assert _ticket_events(db_session, case.ticket_id) == []
+
+
+@disposable
+def test_initialisation_notifies_custom_channel_only_on_commit(postgres_engine):
+    config = MessagingConfig(updated_channel="test_ticket_updates")
+    with Session(postgres_engine) as session, session.begin():
+        case, _ = _accept(session)
+    url = postgres_engine.url.set(drivername="postgresql")
+    with psycopg.connect(url.render_as_string(hide_password=False), autocommit=True) as listener:
+        listener.execute("LISTEN test_ticket_updates")
+        with Session(postgres_engine) as session:
+            tickets = TicketRepository(session, messaging=config)
+            with session.begin() as transaction:
+                tickets.initialise_ticket(case.ticket_id)
+                assert not list(listener.notifies(timeout=0.1))
+                transaction.rollback()
+            assert not list(listener.notifies(timeout=0.1))
+            with session.begin():
+                tickets.initialise_ticket(case.ticket_id)
+            notice, = listener.notifies(timeout=3, stop_after=1)
+            assert notice.channel == config.updated_channel and notice.payload == ""
+            with session.begin():
+                tickets.initialise_ticket(case.ticket_id)
+                assert len(_ticket_events(session, case.ticket_id)) == 1
+            assert not list(listener.notifies(timeout=0.1))
+
+
 def test_first_claim_and_rollback_preserve_initial_snapshot(db_session):
     with db_session.begin():
         case, _ = _accept(db_session)
+        assert _ticket_events(db_session, case.ticket_id) == []
+    changed = {"schema_version": 1, "message_type": "ticket_status_changed", "ticket_id": str(case.ticket_id)}
     candidate = _candidate(db_session, case)
     assert candidate.action == "initialise" and candidate.expected_state_version is None
     with db_session.begin():
@@ -195,6 +245,7 @@ def test_first_claim_and_rollback_preserve_initial_snapshot(db_session):
             row = db_session.get(Job, job.id)
             assert (row.name, row.workflow_id, row.creation_key) == (f"Job {i}", case.workflow_id, f"plan:{i}")
         assert TicketRepository(db_session).initialise_ticket(case.ticket_id).id == case.state_id
+        assert _ticket_events(db_session, case.ticket_id) == [changed]
     before = _snapshot(db_session, case)
     assert before["job_attempts"] == before["step_runs"] == before["job_outputs"] == []
     candidate = _candidate(db_session, case)
@@ -204,14 +255,17 @@ def test_first_claim_and_rollback_preserve_initial_snapshot(db_session):
     with pytest.raises(RuntimeError, match="rollback"):
         with db_session.begin():
             _claim(db_session, case)
+            assert _ticket_events(db_session, case.ticket_id) == [changed, changed]
             raise RuntimeError("rollback")
     assert _snapshot(db_session, case) == before
     with db_session.begin():
+        assert _ticket_events(db_session, case.ticket_id) == [changed]
         claim = _claim(db_session, case)
         assert claim.state_version == 2
         assert claim.state_data.ticket.status == "in_progress"
         assert [job.status for job in claim.state_data.jobs] == ["running", "idle"]
         assert TicketRepository(db_session).initialise_ticket(case.ticket_id).version == 2
+        assert _ticket_events(db_session, case.ticket_id) == [changed, changed]
     assert _snapshot(db_session, case)["states"][0] == before["states"][0]
     assert _candidate(db_session, case) is None
 
@@ -243,6 +297,8 @@ def test_close_only_after_confirmed_release_and_only_once(db_session, reason):
         assert closed.data["ticket"]["status"] == "closed"
         assert closed.data["ticket"]["closure_reason"] == reason
         assert repo.finalise_ticket(**args).id == closed.id
+        events = _ticket_events(db_session, case.ticket_id)
+        assert [event["message_type"] for event in events] == ["ticket_status_changed"] * 3
         with pytest.raises(ValueError, match="already closed"):
             repo.finalise_ticket(**{**args, "closure_reason": "cancelled"})
     assert _discover(db_session, case) is None
@@ -341,6 +397,7 @@ def test_two_callers_create_initialise_and_close_once(postgres_engine):
         assert session.scalar(select(func.count()).select_from(Job).where(Job.ticket_id == ticket_id)) == 2
         states = session.scalars(select(State).where(State.ticket_id == ticket_id).order_by(State.version)).all()
         assert [(s.version, s.data["ticket"]["status"]) for s in states] == [(1, "open"), (2, "closed")]
+        assert [event["message_type"] for event in _ticket_events(session, ticket_id)] == ["ticket_status_changed"] * 2
 
 
 @disposable
@@ -368,6 +425,7 @@ def test_two_jobs_from_creation_to_closure_across_fresh_sessions(postgres_engine
     assert tickets.run_ticket(case.ticket_id).disposition == "no_work"
     with Session(postgres_engine) as session:
         rows = _snapshot(session, case)
+        assert len(_ticket_events(session, case.ticket_id)) == 3
     assert first.call_count == second.call_count == 2
     assert len(rows["job_attempts"]) == 2 and len(rows["step_runs"]) == 4
     statuses = [row["data"]["ticket"]["status"] for row in rows["states"]]

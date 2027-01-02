@@ -5,6 +5,7 @@ from typing import NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.schemas.booking import (
     GENERATE_QUOTE_HANDLER, OWNER_APPROVAL_HANDLER, QUOTE_APPROVAL_HANDLER, VALIDATE_REQUEST_HANDLER,
 )
@@ -28,11 +29,12 @@ class HandlerRegistration(TypedDict):
 class HandlerRegistryFactory:
     """Bind process-local dependencies once, without opening a Session."""
 
-    def __init__(self, session_factory: Callable[[], Session]):
+    def __init__(self, session_factory: Callable[[], Session], *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self.session_factory = session_factory
+        self._messaging = messaging
 
     def registrations(self) -> tuple[HandlerRegistration, ...]:
-        approvals = ApprovalService(self.session_factory)
+        approvals = ApprovalService(self.session_factory, messaging=self._messaging)
         return (
             HandlerRegistration(key=VALIDATE_REQUEST_HANDLER, handler=ValidateRequestHandler(), retry_safe=True),
             HandlerRegistration(key=OWNER_APPROVAL_HANDLER, handler=RequestOwnerApprovalHandler(approvals), retry_safe=True),

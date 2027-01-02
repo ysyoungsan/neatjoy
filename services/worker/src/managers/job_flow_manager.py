@@ -51,6 +51,7 @@ class JobFlowManager:
         self.session_factory = session_factory
         self._worker_id = worker_id
         self._config = config if config is not None else WorkerConfig.from_env(require_openai_key=False)
+        self.messaging = self._config.messaging
         self._handlers = handlers
         self._executor = StepExecutor(handlers, input_resolvers)
         self.verify_reconciliation = verify_reconciliation or ReconciliationRepository.verify_saved
@@ -101,6 +102,7 @@ class JobFlowManager:
         with self._transaction("claim", attempt_id, token) as session:
             claim = JobAttemptRepository(
                 session,
+                messaging=self.messaging,
                 supports_retry=self._handlers.supports_retry,
                 verify_reconciliation=self.verify_reconciliation,
             ).claim_job(

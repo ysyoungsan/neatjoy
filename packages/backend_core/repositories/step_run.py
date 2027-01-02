@@ -6,9 +6,12 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.schemas.errors import ErrorData
+from backend_core.schemas.queue_message import MESSAGE_SCHEMA_VERSION, InputRequestMessage
 from backend_core.schemas.workflow import StepResult
 
+from backend_core.db.models.input_request import InputRequest
 from backend_core.db.models.ticket import Ticket
 from backend_core.db.models.state import State
 from backend_core.db.models.job import Job
@@ -16,6 +19,7 @@ from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.step_run import StepRun
 from backend_core.db.models.workflow import Workflow
 from .job_output import JobOutputRepository
+from .pgmq import PgmqRepository
 from .state import StateRepository
 
 from backend_core.schemas.state import (
@@ -70,9 +74,10 @@ class FinalisedStepRun:
 class StepRunRepository:
     """Manages persistent Step execution records."""
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self._session = session
-        self._states = StateRepository(session)
+        self._messaging = messaging
+        self._states = StateRepository(session, messaging=messaging)
 
     def _lock_unblocked_ticket(self, ticket_id: UUID) -> None:
         """Lock the Ticket and reject normal execution while a block exists.
@@ -92,6 +97,49 @@ class StepRunRepository:
 
         if has_block:
             raise ValueError("Ticket execution is blocked")
+
+    def request_input(
+        self, *, ticket_id: UUID, step_run_id: UUID, operation_key: str, question: str,
+    ) -> UUID:
+        """Save one question per active input StepRun and notify Flask in the same transaction."""
+        if not self._session.in_transaction():
+            raise RuntimeError("An active transaction is required")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("A question is required")
+
+        self._lock_unblocked_ticket(ticket_id)
+        row = self._session.execute(
+            select(Workflow.definition, StepRun.step_key, InputRequest.id.label("request_id"), InputRequest.question)
+            .select_from(Job).join(Workflow, Workflow.id == Job.workflow_id)
+            .join(JobAttempt, JobAttempt.job_id == Job.id).join(StepRun, StepRun.job_attempt_id == JobAttempt.id)
+            .outerjoin(InputRequest, InputRequest.step_run_id == StepRun.id)
+            .where(
+                Job.ticket_id == ticket_id, JobAttempt.status == "running",
+                JobAttempt.lease_expires_at > func.clock_timestamp(), StepRun.status == "running",
+                StepRun.id == step_run_id, StepRun.operation_key == operation_key,
+            )
+        ).one_or_none()
+        if row is None:
+            raise ValueError("An active StepRun is required")
+        workflow = WorkflowDefinition.model_validate(row.definition)
+        if not any(step.key == row.step_key and step.type == "input_request" for step in workflow.steps):
+            raise ValueError("An input request Step is required")
+        if row.request_id is not None:
+            if row.question != question:
+                raise ValueError("StepRun already has a different question")
+            return row.request_id
+
+        request = InputRequest(step_run_id=step_run_id, question=question)
+        self._session.add(request)
+        self._session.flush()
+        PgmqRepository(self._session, self._messaging).send(
+            self._messaging.events_queue,
+            InputRequestMessage(
+                schema_version=MESSAGE_SCHEMA_VERSION, message_type="input_request",
+                ticket_id=ticket_id, input_request_id=request.id,
+            ),
+        )
+        return request.id
 
     def start_step_run(
         self,

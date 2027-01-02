@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models.customer_property import CustomerProperty
 from backend_core.db.models.job import Job
 from backend_core.db.models.state import State
@@ -26,10 +27,13 @@ class InactiveTicketType(LookupError):
 
 
 class TicketRepository:
-    def __init__(self, session: Session, *, verify_reconciliation: VerifyReconciliation | None = None):
+    def __init__(
+        self, session: Session, *, verify_reconciliation: VerifyReconciliation | None = None,
+        messaging: MessagingConfig = DEFAULT_MESSAGING,
+    ):
         self._session = session
         self._claims = ClaimRepository(session)
-        self._states = StateRepository(session)
+        self._states = StateRepository(session, messaging=messaging)
         self._verify_reconciliation = verify_reconciliation
 
     @staticmethod

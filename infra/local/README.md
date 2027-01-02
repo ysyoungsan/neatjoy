@@ -26,7 +26,9 @@ After editing, run `docker compose config --quiet` to validate without printing 
 
 Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. [Set up PGMQ](#set-up-pgmq) before creating Tickets or recording Approval decisions. Each new Ticket or decision and its message commit together. A retry of the same request returns the original result without sending another message.
 
-The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `ticket_execution` on startup, after reconnecting and when notified. It also checks periodically for missed work. Flask consumption of `ticket_events` is still planned.
+The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker reads `ticket_execution` on startup, after reconnecting and when notified. It also checks periodically for missed work.
+
+The Worker writes [Ticket status changes and new requests](../../services/worker/README.md#events-for-flask) to `ticket_events` and signals `ticket_updated`. Events stay in the queue until Flask consumption is enabled.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

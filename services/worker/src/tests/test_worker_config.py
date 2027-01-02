@@ -174,6 +174,7 @@ def test_once_reports_an_unsuccessful_sweep_and_disposes_engine(entry_point, mon
 
 @pytest.mark.parametrize("args,method", [([], "run"), (["--once"], "poll_once")])
 def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, args, method):
+    monkeypatch.setenv("PGMQ_EVENTS_QUEUE", "custom_events")
     engine = Mock()
     monkeypatch.setattr("backend_core.database.Database.create_engine", Mock(return_value=engine))
     entries = Mock(return_value=(dict(key="validate_request", handler=Mock()),))
@@ -188,7 +189,7 @@ def test_startup_builds_central_registry_once(entry_point, monkeypatch, caplog, 
     assert entry_point.main(args) == 0
     inputs.assert_called_once()
     sessions = inputs.call_args.args[0]
-    factory.assert_called_once_with(sessions)
+    factory.assert_called_once_with(sessions, messaging=MessagingConfig(events_queue="custom_events"))
     entries.assert_called_once_with()
     poll.assert_called_once_with()
     assert "No business handlers registered" not in caplog.text

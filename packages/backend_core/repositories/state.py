@@ -5,9 +5,13 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models.state import State
 from backend_core.db.models.ticket import Ticket
+from backend_core.schemas.queue_message import MESSAGE_SCHEMA_VERSION, TicketStatusChanged
 from backend_core.schemas.state import StateData
+
+from .pgmq import PgmqRepository
 
 
 class StateRepository:
@@ -17,8 +21,9 @@ class StateRepository:
     versions and rejects changes to existing snapshots.
     """
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self._session = session
+        self._messaging = messaging
 
     @staticmethod
     def latest_id_for_ticket():
@@ -60,9 +65,7 @@ class StateRepository:
         if not self._session.in_transaction():
             raise RuntimeError("An active transaction is required")
         progress.require_initial()
-        snapshot = State(ticket_id=progress.ticket.id, version=1, data=progress.model_dump(mode="json"))
-        self._session.add(snapshot)
-        return snapshot
+        return self._stage(progress, current=None)
 
     def stage_next(self, current: State, progress: StateData) -> State:
         """Stage a complete snapshot alongside the caller's execution changes."""
@@ -70,10 +73,22 @@ class StateRepository:
             raise RuntimeError("An active transaction is required")
         if current.ticket_id != progress.ticket.id:
             raise ValueError("State Ticket mismatch")
+        return self._stage(progress, current)
+
+    def _stage(self, progress: StateData, current: State | None) -> State:
         snapshot = State(
-            ticket_id=current.ticket_id,
-            version=current.version + 1,
+            ticket_id=progress.ticket.id,
+            version=1 if current is None else current.version + 1,
             data=progress.model_dump(mode="json"),
         )
         self._session.add(snapshot)
+        # A new Step, Job or Attempt can advance State without changing the Ticket status.
+        if current is None or current.data["ticket"]["status"] != progress.ticket.status:
+            PgmqRepository(self._session, self._messaging).send(
+                self._messaging.events_queue,
+                TicketStatusChanged(
+                    schema_version=MESSAGE_SCHEMA_VERSION, message_type="ticket_status_changed",
+                    ticket_id=progress.ticket.id,
+                ),
+            )
         return snapshot

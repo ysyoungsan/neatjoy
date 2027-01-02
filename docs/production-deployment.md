@@ -78,6 +78,7 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 - [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
 - [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.
 - [ ] Check that each new Ticket publishes one `ticket_created` message. Each first owner or customer decision publishes one `approval_decided` message with the Ticket and Approval IDs. Retrying a request must not publish a second message. Check that the notification payload is empty.
+- [ ] Check the [Worker events](../services/worker/README.md#events-for-flask) in `ticket_events`. Expect one event for each Ticket status change and one for each new request. Verify that a rollback leaves no event or notification. Until Flask consumes events, monitor the queue as it grows.
 - [ ] Confirm that the Worker reads the execution queue on startup and after reconnecting. Create a booking and approve its Quote while the Worker is idle. Check that each change wakes it before the next sweep. Check that periodic sweeps still find missed updates, delayed retries and expired leases.
 
 ### Flask live updates (planned)
