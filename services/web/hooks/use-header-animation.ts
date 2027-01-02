@@ -1,9 +1,8 @@
 import { useRef } from "react";
 import { useGSAP } from "@gsap/react";
 import gsap from "gsap";
-import { ScrollTrigger } from "gsap/ScrollTrigger";
 
-gsap.registerPlugin(useGSAP, ScrollTrigger);
+gsap.registerPlugin(useGSAP);
 
 export function useHeaderAnimation() {
   const header = useRef<HTMLElement>(null);
@@ -25,17 +24,20 @@ export function useHeaderAnimation() {
       });
     }, element);
 
-    const update = ({ progress }: ScrollTrigger) => {
-      const mode = progress === 0 ? "top" : progress < 1 ? "leaving" : "compact";
+    // Start the header fade while ScrollSmoother is still easing the Hero into place.
+    const updateMode = () => {
+      const position = window.scrollY;
+      const mode = position < 1 ? "top" : position < window.innerHeight / 2 ? "leaving" : "compact";
       if (element.dataset.mode !== mode) element.dataset.mode = mode;
     };
 
-    ScrollTrigger.create({
-      start: 0,
-      end: () => window.innerHeight / 2,
-      onUpdate: update,
-      onRefresh: update,
-    });
+    updateMode();
+    window.addEventListener("scroll", updateMode, { passive: true });
+    window.addEventListener("resize", updateMode);
+    return () => {
+      window.removeEventListener("scroll", updateMode);
+      window.removeEventListener("resize", updateMode);
+    };
   }, { scope: header });
 
   return header;

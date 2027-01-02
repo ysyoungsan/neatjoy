@@ -4,6 +4,8 @@ import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { SplitText } from "gsap/SplitText";
 
+import { DESKTOP, MOBILE, SMOOTH_SCROLL } from "./scroll-media";
+
 gsap.registerPlugin(useGSAP, ScrollTrigger, SplitText);
 
 const entrance = {
@@ -44,8 +46,9 @@ export function useHeroAnimation() {
     }, root);
 
     media.add({
-      desktop: "(min-width: 641px)",
-      mobile: "(max-width: 640px)",
+      desktop: DESKTOP,
+      mobile: MOBILE,
+      smooth: SMOOTH_SCROLL,
       reduce: "(prefers-reduced-motion: reduce)",
     }, ({ conditions }) => {
       const mobile = conditions?.mobile;

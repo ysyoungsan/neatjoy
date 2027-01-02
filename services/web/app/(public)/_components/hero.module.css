@@ -11,6 +11,15 @@
   }
 }
 
+/* Let ScrollSmoother handle the full movement of in-page links. */
+@variant desktop {
+  @media (pointer: fine) {
+    :global(html):has(.scene) {
+      scroll-behavior: auto;
+    }
+  }
+}
+
 .background::after {
   content: "";
   position: absolute;

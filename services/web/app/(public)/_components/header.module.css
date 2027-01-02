@@ -1,18 +1,28 @@
 @reference "../../globals.css";
 
-/* ScrollTrigger coordinates the wordmark, navigation and compact menu. */
+.header {
+  --header-fade: 200ms;
+}
+
 .wordmark,
-.monogram,
+.monogram {
+  transition: opacity var(--header-fade) linear, visibility var(--header-fade);
+}
+
 .links,
 .menuButton {
-  transition: opacity 220ms ease, visibility 220ms;
+  /* Quadratic ease-out brings the menu into view a little ahead of the logo. */
+  transition: opacity var(--header-fade) cubic-bezier(0.3333, 0.6667, 0.6667, 1), visibility var(--header-fade);
 }
 
 .header:not([data-mode="compact"]) .monogram,
-.header[data-mode="leaving"] .brand,
-.header[data-mode="compact"] .wordmark,
-.header:is([data-mode="leaving"], [data-mode="compact"]) .links {
+.header:is([data-mode="leaving"], [data-mode="compact"]) :is(.wordmark, .links) {
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.header[data-mode="leaving"] .brand {
   visibility: hidden;
   pointer-events: none;
 }
