@@ -1,6 +1,8 @@
 import os
 from dataclasses import dataclass, field, fields
 
+from backend_core.config import MessagingConfig
+
 
 @dataclass(frozen=True)
 class RecoveryBudgetConfig:
@@ -57,6 +59,7 @@ class WorkerConfig:
     database_timeout_seconds: int = 5
     lifecycle_timeout_seconds: int = 10
     poll_batch_size: int = 50
+    messaging: MessagingConfig = field(default_factory=MessagingConfig)
 
     def __post_init__(self) -> None:
         for name in _POSITIVE_SETTINGS:
@@ -89,5 +92,6 @@ class WorkerConfig:
         return cls(
             openai_api_key=openai_api_key,
             recovery_budget=RecoveryBudgetConfig.from_env(),
+            messaging=MessagingConfig.from_env(),
             **overrides,
         )

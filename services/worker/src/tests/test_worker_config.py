@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from backend_core.config import MessagingConfig
 from config import WorkerConfig
 from handlers import registration
 from handlers.registry import HandlerRegistry
@@ -26,6 +27,8 @@ _DEFAULTS = {
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
+    for field in MessagingConfig.model_fields.values():
+        monkeypatch.delenv(field.alias, raising=False)
     for name in list(os.environ):
         if name.startswith("WORKER_"):
             monkeypatch.delenv(name)
@@ -35,6 +38,18 @@ def clean_environment(monkeypatch):
 def test_default_worker_settings():
     worker = WorkerConfig.from_env()
     assert worker == WorkerConfig(openai_api_key="test-key", **_DEFAULTS)
+
+
+def test_worker_reads_messaging_settings_once(monkeypatch):
+    monkeypatch.setenv("PGMQ_EXECUTION_QUEUE", "custom_execution")
+    monkeypatch.setenv("TICKET_READY_CHANNEL", "custom_ready")
+    monkeypatch.setenv("PGMQ_VISIBILITY_TIMEOUT_SECONDS", "90")
+    worker = WorkerConfig.from_env()
+    monkeypatch.setenv("PGMQ_EXECUTION_QUEUE", "changed")
+    assert worker.messaging == MessagingConfig(
+        execution_queue="custom_execution", ready_channel="custom_ready", visibility_timeout_seconds=90,
+    )
+    assert worker.lease_duration_seconds == 60
 
 
 def test_worker_reads_all_setting_overrides_once(monkeypatch):
@@ -85,6 +100,10 @@ def test_one_second_margin_is_valid(monkeypatch):
     ({"WORKER_RENEWAL_INTERVAL_SECONDS": "55"}, "WORKER_RENEWAL_INTERVAL_SECONDS"),
     ({"WORKER_DATABASE_TIMEOUT_SECONDS": "0"}, "WORKER_DATABASE_TIMEOUT_SECONDS"),
     ({"WORKER_LIFECYCLE_TIMEOUT_SECONDS": "bad-value"}, "WORKER_LIFECYCLE_TIMEOUT_SECONDS"),
+    ({"PGMQ_EXECUTION_QUEUE": "ticket_events"}, "PGMQ_EXECUTION_QUEUE"),
+    ({"TICKET_UPDATED_CHANNEL": "ticket_ready"}, "TICKET_UPDATED_CHANNEL"),
+    ({"LISTEN_DATABASE_URL": "bad-value"}, "LISTEN_DATABASE_URL"),
+    ({"PGMQ_BATCH_SIZE": "0"}, "PGMQ_BATCH_SIZE"),
 ])
 def test_worker_entry_point(monkeypatch, overrides, invalid):
     monkeypatch.delenv("OPENAI_API_KEY")

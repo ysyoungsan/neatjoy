@@ -5,6 +5,15 @@ x-supabase-internal-url: &supabase-internal-url http://supabase-gateway:8000
 x-supabase-auth-issuer: &supabase-auth-issuer http://127.0.0.1:55321/auth/v1
 x-supabase-postgres-image: &supabase-postgres-image public.ecr.aws/supabase/postgres:17.12.0.006
 x-app-database-url: &app-database-url postgresql+psycopg://neatjoy_app:${LOCAL_SUPABASE_APP_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
+x-messaging: &messaging
+  PGMQ_EXECUTION_QUEUE:
+  PGMQ_EVENTS_QUEUE:
+  TICKET_READY_CHANNEL:
+  TICKET_UPDATED_CHANNEL:
+  PGMQ_BATCH_SIZE:
+  PGMQ_VISIBILITY_TIMEOUT_SECONDS:
+  LISTEN_RECONNECT_DELAY_SECONDS:
+  LISTEN_DATABASE_URL:
 
 services:
   api:
@@ -17,6 +26,7 @@ services:
       supabase-gateway:
         condition: service_healthy
     environment:
+      <<: *messaging
       DATABASE_URL: *app-database-url
       SUPABASE_URL: *supabase-internal-url
       SUPABASE_JWT_ISSUER: *supabase-auth-issuer
@@ -53,6 +63,7 @@ services:
       supabase-db-roles:
         condition: service_completed_successfully
     environment:
+      <<: *messaging
       DATABASE_URL: *app-database-url
       OPENAI_API_KEY:
       OPENAI_MODEL:

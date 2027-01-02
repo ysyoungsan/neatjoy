@@ -22,6 +22,25 @@ Set `OPENAI_API_KEY` and `JOY_MODEL` together to enable Joy. The [Compose file](
 
 After editing, run `docker compose config --quiet` to validate without printing credentials, then `docker compose up -d api` or `docker compose up -d worker` to apply changes to the affected service. Set production values separately in Railway.
 
+### Shared messaging settings
+
+Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. Both still use the existing request and polling paths. These settings do not create queues or start listeners.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PGMQ_EXECUTION_QUEUE` | `ticket_execution` | Messages for the Worker |
+| `PGMQ_EVENTS_QUEUE` | `ticket_events` | Updates for Flask |
+| `TICKET_READY_CHANNEL` | `ticket_ready` | Wake the Worker |
+| `TICKET_UPDATED_CHANNEL` | `ticket_updated` | Wake Flask |
+| `PGMQ_BATCH_SIZE` | `1` | Messages to read at a time |
+| `PGMQ_VISIBILITY_TIMEOUT_SECONDS` | `60` | How long a message stays hidden after a read |
+| `LISTEN_RECONNECT_DELAY_SECONDS` | `5` | How long to wait before reconnecting a listener |
+| `LISTEN_DATABASE_URL` | Unset | Optional direct or session-mode connection to the same database |
+
+Use different names for the two queues and different names for the two channels. Start with a lowercase letter or underscore. Use lowercase letters, digits and underscores only. Queue names can have up to 47 characters and channel names up to 63. The [queue grants](../pgmq-permissions.sql) use the default names. If you change queue names, update the grants to match.
+
+Use positive whole numbers for the batch size and timeouts. Queue visibility is independent of the Worker lease and polling interval. Leave `LISTEN_DATABASE_URL` unset locally to use the connection settings from `DATABASE_URL`. If you override it, use the same `postgresql+psycopg://` format.
+
 ## Local services
 
 | Service | Local address |

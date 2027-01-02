@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
@@ -15,17 +15,21 @@ class Database:
     engine: Engine
 
     @staticmethod
-    def create_engine(url: str) -> Engine:
-        message = "Set DATABASE_URL to a PostgreSQL URL using the postgresql+psycopg dialect."
+    def parse_url(url: str) -> URL:
+        """Check a connection URL without opening a connection or logging credentials."""
+        message = "Expected a PostgreSQL URL using the postgresql+psycopg dialect."
         try:
             database_url = make_url(url.strip())
         except (ArgumentError, ValueError):
             raise ArgumentError(message) from None
         if database_url.drivername != "postgresql+psycopg":
             raise ArgumentError(message)
+        return database_url
 
+    @staticmethod
+    def create_engine(url: str) -> Engine:
         return create_engine(
-            database_url,
+            Database.parse_url(url),
             connect_args={"connect_timeout": 5},
             hide_parameters=True,
             pool_pre_ping=True,

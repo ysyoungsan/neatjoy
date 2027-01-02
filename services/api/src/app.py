@@ -1,7 +1,7 @@
 import os
 from functools import partial
 
-from backend_core.config import BookingConfig
+from backend_core.config import BookingConfig, MessagingConfig
 from backend_core.database import Database
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.authentication_service import AuthenticationService
@@ -25,6 +25,7 @@ def create_app() -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
     app.config["BOOKING_TICKET_TYPE_KEY"] = BookingConfig.ticket_type_key()
+    app.config["MESSAGING"] = MessagingConfig.from_env()
     ApiResponse.register(app)
 
     auth_config = SupabaseAuthConfig.from_env()

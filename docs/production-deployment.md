@@ -75,8 +75,8 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 
 ### Flask and Worker
 
-- [ ] Use the same queue and channel names in Flask and the Worker.
-- [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). Transaction pooling cannot keep a listener subscribed. Include these connections when planning replica counts.
+- [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
+- [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.
 - [ ] Save the business change, queue message and notification in one transaction. Include `schema_version`, `message_type`, `ticket_id` and the relevant record ID, such as `approval_id`, in the message. Keep customer details out of notifications.
 - [ ] On startup or reconnect, commit `LISTEN` first. Then check saved work and drain the queue. Keep periodic checks for missed updates, delayed retries and expired Worker leases.
 - [ ] Have Flask look up the record by ID and check who can see it. Send live updates through the Next.js server using server-sent events (SSE). Send the latest result on reconnect. Test delivery when a different Flask instance holds the browser connection.
