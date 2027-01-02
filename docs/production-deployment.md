@@ -1,0 +1,89 @@
+# NeatJoy production deployment
+
+Start with sections 1 and 2 for the first deployment. Repeat sections 3 and 5 for each release. Update this checklist when a service, permission or setting changes.
+
+Flask saves booking requests. The Worker checks PostgreSQL every 30 seconds by default and runs eligible Tickets. The current booking Workflow covers Quotes and approvals. Accepting a Quote does not book an appointment or take payment.
+
+**Section 4 is planned.** Skip it until the release includes queues and live updates.
+
+## 1. Set up Supabase Cloud once
+
+Use a separate project for production. Keep the [local Docker setup](../infra/local/README.md), Mailpit, test accounts and trial prices out of production.
+
+- [ ] Create the production Supabase project. Record the project reference and confirm who can restore a [database backup](https://supabase.com/docs/guides/platform/backups).
+- [ ] Create `neatjoy_migrator` and `neatjoy_app` with separate passwords before the first migration. Give the migrator permission to create the `neatjoy` schema and Alembic version table. The migrations grant the app access.
+- [ ] Keep the `neatjoy` schema outside the public Data API. Use encrypted database connections.
+- [ ] Configure [production email delivery](https://supabase.com/docs/guides/auth/auth-smtp). Include `{{ .Token }}` in both the sign-up and returning customer [email templates](https://supabase.com/docs/guides/auth/auth-email-passwordless) so customers receive a one-time code.
+- [ ] Verify the owner's email in Supabase Auth. Set up a password and an authenticator app for the second sign-in step.
+- [ ] Before enabling uploads, create [private Storage buckets](https://supabase.com/docs/guides/storage/buckets/fundamentals), test file access and plan file backups separately.
+
+## 2. Configure Railway
+
+Deploy [Flask](../services/api/Dockerfile) and the [Worker](../services/worker/Dockerfile) as separate services. Build both images from the repository root so they include the shared Python package. The [Next.js website](../services/web/) should send business requests to Flask. Keep the Worker private.
+
+Set each service's variables in Railway. Keep credentials out of Git, browser code and logs. Never copy `infra/local/.env` into production.
+
+| Where | What to set |
+| --- | --- |
+| Flask, Worker and configuration task | Set `DATABASE_URL` for `neatjoy_app`. Use the `postgresql+psycopg://` prefix for all database URLs. |
+| Migration task only | Set `DATABASE_URL` for `neatjoy_migrator` using a direct connection. |
+| Flask sign-in | Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` for the production project. Check `SUPABASE_JWT_ISSUER` against the project's token issuer. The default is the project URL plus `/auth/v1`. |
+| Guest sessions | Use HTTPS and set `GUEST_SESSION_COOKIE_SECURE=true` in Flask. |
+| Joy in Flask | Set `OPENAI_API_KEY` and `JOY_MODEL` together. Leave both blank to disable Joy. |
+| Flask and configuration task | Use the same `BOOKING_TICKET_TYPE_KEY`. The default is `booking`. |
+| Worker | Start with one replica. Review [polling, lease and recovery settings](../services/worker/src/config.py) before changing the defaults. |
+
+**Before launch**, replace Flask's development server with a [production server](https://flask.palletsprojects.com/en/stable/deploying/) that runs `src.app:app` from `services/api`. Have it listen on `0.0.0.0` using Railway's `PORT`. Set the [health check](https://docs.railway.com/deployments/healthchecks) to `/ready`.
+
+## 3. Release the application
+
+1. Test in a separate environment. Confirm the production project and backup. Record the previous release. For the first release with queues, complete the database setup in section 4 before running migrations.
+2. Run [Alembic](../migrations/database/alembic.ini) once from the repository root using the [migration environment](../migrations/database/requirements.txt) and `neatjoy_migrator`. Stop if the upgrade fails or the revision from `current` differs from `heads`.
+
+   ```sh
+   python -m alembic -c migrations/database/alembic.ini heads
+   python -m alembic -c migrations/database/alembic.ini upgrade head
+   python -m alembic -c migrations/database/alembic.ini current
+   ```
+
+3. On first setup, an administrator must add the owner's Auth user ID to [`neatjoy.business_owners`](../packages/backend_core/db/models/business_owner.py) and set `is_active` to true. The default is false.
+4. On the first release or when configuration changes, run the [publisher](../services/worker/src/setup_config.py) from `services/worker` in the Worker image. Supply the approved files in `booking-rules/`, `workflows/` and `ticket-types/`. Replace the example path with their parent directory inside the container. The default path points to local trial files.
+
+   ```sh
+   python -m src.setup_config --directory /path/to/approved-config
+   ```
+
+5. Record the published versions. Check the service area, prices, Workflow and TicketType.
+6. Run `python -m src.app --check-config` in the Worker image. Start the Worker with `python -m src.app` and deploy Flask. Keep migrations and publication separate from service startup.
+
+## 4. Planned PGMQ and LISTEN/NOTIFY setup
+
+PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed with `LISTEN`. The service reads its queue and checks the saved records before acting.
+
+| Direction | Durable PGMQ queue | Notification channel | Example |
+| --- | --- | --- | --- |
+| Flask to Worker | `ticket_execution` | `ticket_ready` | A customer decides on a Quote. |
+| Worker to Flask | `ticket_events` | `ticket_updated` | A new Approval needs a response. |
+
+### Database setup
+
+- [ ] **Once per project**, have the administrator enable [Supabase Queues](https://supabase.com/docs/guides/queues/quickstart). Keep queue access through the Data API turned off.
+- [ ] Check the version and owner with `SELECT extversion, extowner::regrole FROM pg_extension WHERE extname = 'pgmq';`. The local Supabase image uses PGMQ 1.5.1 and `postgres` owns the extension. Check the production result before continuing.
+- [ ] Have the extension owner create both durable queues and apply the [queue permissions](../infra/pgmq-permissions.sql) in one transaction. Keep `neatjoy_migrator` responsible for NeatJoy migrations. It needs no PGMQ privileges.
+- [ ] Check that `neatjoy_app` can send, read, delete and archive messages on both queues. It should have no access to unrelated queues or archived message content. Verify that `anon`, `authenticated` and `service_role` have no queue access. The grants do not remove existing permissions.
+- [ ] Repeat the [isolated permission tests](../services/worker/README.md#test-pgmq-permissions) when changing the PostgreSQL image or PGMQ version. Verify permissions separately in the target project.
+
+### Flask and Worker
+
+- [ ] Use the same queue and channel names in Flask and the Worker.
+- [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). Transaction pooling cannot keep a listener subscribed. Include these connections when planning replica counts.
+- [ ] Save the business change, queue message and notification in one transaction. Include `schema_version`, `message_type`, `ticket_id` and the relevant record ID, such as `approval_id`, in the message. Keep customer details out of notifications.
+- [ ] On startup or reconnect, commit `LISTEN` first. Then check saved work and drain the queue. Keep periodic checks for missed updates, delayed retries and expired Worker leases.
+- [ ] Have Flask look up the record by ID and check who can see it. Send live updates through the Next.js server using server-sent events (SSE). Send the latest result on reconnect. Test delivery when a different Flask instance holds the browser connection.
+
+## 5. Verify the release and recover from failures
+
+- [ ] Check that `GET /health` and `GET /ready` return HTTP 200. The first checks Flask. The second also checks database access. Confirm the Worker is polling and review its logs for errors.
+- [ ] In the test environment, verify customer email sign-in, owner password and second factor, and a booking through Quote approval. Check that another customer cannot view the Quote.
+- [ ] When queues are enabled, test both directions in the test environment. A rolled-back change must send nothing. Interrupt a Worker before it acknowledges a message. Check that another Worker can safely receive it again without creating duplicate Quotes or Approvals.
+- [ ] If the release fails, pause affected services and preserve pending messages. Restore the previous application release only if it works with the current schema and published rules. Review database recovery separately before reversing a migration or restoring a backup.

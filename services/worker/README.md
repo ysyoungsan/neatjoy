@@ -201,7 +201,24 @@ $env:NEATJOY_RUN_CONCURRENCY_TESTS = '1'
 python -m pytest -q services/worker/src/tests
 ```
 
-Without this opt-in, pytest skips the concurrency tests and uses the local Supabase application connection for rollback-isolated database tests.
+Without this opt-in, pytest skips the concurrency and PGMQ tests. Rollback tests use local Supabase unless you select a test image.
+
+### Test PGMQ permissions
+
+Use Docker Desktop and the Worker test environment above. The following PowerShell commands use the PostgreSQL image from [local Compose](../../infra/local/docker-compose.yml). The image must already be downloaded. Run from the repository root.
+
+```powershell
+$env:NEATJOY_RUN_CONCURRENCY_TESTS = '1'
+$env:NEATJOY_TEST_POSTGRES_IMAGE = docker compose -f infra/local/docker-compose.yml config --images supabase-db
+if ($LASTEXITCODE -ne 0 -or !$env:NEATJOY_TEST_POSTGRES_IMAGE) { throw 'Could not find the Supabase image' }
+python -m pytest -q services/worker/src/tests/test_pgmq_permissions.py
+```
+
+Pytest starts a separate database on a random localhost port. It uses a temporary password, keeps the data in memory and removes the container afterwards. It does not use the running Supabase database or its volumes.
+
+The [tests](src/tests/test_pgmq_permissions.py) create queues as `postgres`, apply the [grants](../../infra/pgmq-permissions.sql) and check access as `neatjoy_app`. The same image setting works for the full Worker suite. If the selected image lacks PGMQ, the permission tests fail.
+
+To switch back to installed PostgreSQL, run `Remove-Item Env:NEATJOY_TEST_POSTGRES_IMAGE`. Keep `NEATJOY_RUN_CONCURRENCY_TESTS` set to `1` for isolated tests. If the installed server lacks PGMQ, only the queue tests are skipped.
 
 ### Verify Joy through Ticket closure
 
