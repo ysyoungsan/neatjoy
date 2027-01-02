@@ -216,7 +216,9 @@ python -m pytest -q services/worker/src/tests/test_pgmq_integration.py
 
 Pytest starts a separate database on a random localhost port. It uses a temporary password, keeps the data in memory and removes the container afterwards. It does not use the running Supabase database or its volumes.
 
-The [tests](src/tests/test_pgmq_integration.py) run the [setup command](../../migrations/database/setup_pgmq.py) as `postgres` and check message delivery and access as `neatjoy_app`. They also check custom names, repeated setup and rollback. The same image setting works for the full Worker suite. If the selected image lacks PGMQ, the queue tests fail.
+The [tests](src/tests/test_pgmq_integration.py) run the [setup command](../../migrations/database/setup_pgmq.py) as `postgres` and use the [shared PGMQ repository](../../packages/backend_core/repositories/pgmq.py) as `neatjoy_app`. They check both queues, custom names, repeated setup, permissions, rollback and redelivery. The same image setting works for the full Worker suite. If the selected image lacks PGMQ, the queue tests fail.
+
+The caller controls the transaction. Send a message in the same transaction as the business change. Commit a read before processing the batch. Pass the delivery to `delete` or `archive` so the message ID stays paired with its queue. If a message fails validation, its delivery has `message=None`. The caller can archive it and process the rest of the batch.
 
 To switch back to installed PostgreSQL, run `Remove-Item Env:NEATJOY_TEST_POSTGRES_IMAGE`. Keep `NEATJOY_RUN_CONCURRENCY_TESTS` set to `1` for isolated tests. If the installed server lacks PGMQ, only the queue tests are skipped.
 
