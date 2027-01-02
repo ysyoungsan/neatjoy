@@ -20,6 +20,7 @@
   --text-menu: clamp(1.875rem, 12.5vw, 4.5rem);
   --text-menu-desktop: clamp(2rem, 3.75vw, 5.5rem);
   --tracking-menu: -0.055em;
+  --text-hero-action: clamp(0.875rem, 1.111vw, 1.5rem);
   --text-hero-copy: clamp(1.125rem, 1.667vw, 2.75rem);
   --text-hero-copy--line-height: 1.33;
   --text-hero-copy--letter-spacing: -0.025em;

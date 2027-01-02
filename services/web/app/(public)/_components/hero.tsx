@@ -1,9 +1,9 @@
 import { ArrowDown } from "lucide-react";
 
-import { JoyLauncher } from "@/components/joy/joy-launcher";
 import { hero } from "@/content/hero";
 import { cn } from "@/lib/utils";
 
+import { HeroAction } from "./hero-action";
 import { HeroBackground } from "./hero-background";
 import { HeroScene } from "./hero-scene";
 import styles from "./hero.module.css";
@@ -68,14 +68,7 @@ export function Hero() {
               )}
             >
               <p>{text}</p>
-              <JoyLauncher
-                {...action}
-                className={cn(
-                  styles.action,
-                  "relative mt-auto min-h-11 cursor-pointer gap-[0.65em] text-(length:--text-link)",
-                  "leading-(--text-sm--line-height) tracking-[-0.02em] group-target/detail:text-lime-leaf",
-                )}
-              />
+              <HeroAction {...action} />
             </div>
           ))}
         </div>

@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactNode, Ref } from "react";
 import { ArrowUpRight } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -8,11 +9,13 @@ import { useJoyStore } from "@/lib/joy/joy-store";
 import { cn } from "@/lib/utils";
 
 type JoyLauncherProps = JoyAction & {
+  ref?: Ref<HTMLButtonElement>;
+  children?: ReactNode;
   className?: string;
   deferLaunch?: (launch: () => void) => void;
 };
 
-export function JoyLauncher({ label, intent, className, deferLaunch }: JoyLauncherProps) {
+export function JoyLauncher({ ref, label, intent, children, className, deferLaunch }: JoyLauncherProps) {
   const openJoy = useJoyStore((state) => state.openJoy);
 
   function handleClick() {
@@ -23,14 +26,19 @@ export function JoyLauncher({ label, intent, className, deferLaunch }: JoyLaunch
 
   return (
     <Button
+      ref={ref}
       type="button"
       variant="link"
       aria-haspopup="dialog"
       className={cn("h-auto rounded-none border-0 p-0 font-normal text-inherit hover:no-underline", className)}
       onClick={handleClick}
     >
-      {label}
-      <ArrowUpRight aria-hidden="true" strokeWidth={1.6} />
+      {children ?? (
+        <>
+          {label}
+          <ArrowUpRight aria-hidden="true" strokeWidth={1.6} />
+        </>
+      )}
     </Button>
   );
 }

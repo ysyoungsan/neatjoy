@@ -3,9 +3,10 @@ import { useGSAP } from "@gsap/react";
 import gsap from "gsap";
 import { CustomEase } from "gsap/CustomEase";
 
-gsap.registerPlugin(useGSAP, CustomEase);
+import { sweep } from "./animation-ease";
 
-const sweep = CustomEase.create("menuSweep", "0.5,0,0,1");
+gsap.registerPlugin(useGSAP);
+
 const reveal = CustomEase.create("menuReveal", "0.04,0.4,0.32,1");
 const collapsed = "polygon(0% 0%, 100% 0%, 100% 0%, 0% 0%)";
 const expanded = "polygon(0% 0%, 100% 0%, 100% 110%, 0% 100%)";

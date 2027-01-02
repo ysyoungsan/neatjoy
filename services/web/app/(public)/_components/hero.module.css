@@ -40,34 +40,3 @@
   padding-block: 0.09em 0.16em;
   margin-block: -0.09em -0.16em;
 }
-
-.action::before {
-  content: "";
-  position: absolute;
-  height: 2.7em;
-  width: 2.7em;
-  border-radius: 50%;
-  left: -1.25em;
-  border: 1px solid currentColor;
-  clip-path: inset(0 63% 0 0);
-  transition: transform 450ms var(--ease-reveal);
-}
-
-.action:hover::before {
-  transform: translateX(-0.25em);
-}
-
-.action svg {
-  transition: transform 350ms var(--ease-reveal);
-}
-
-.action:hover svg {
-  transform: translate(15%, -15%);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .action::before,
-  .action svg {
-    transition: none;
-  }
-}
