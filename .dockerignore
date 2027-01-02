@@ -18,6 +18,7 @@
 !migrations/database/Dockerfile
 !migrations/database/alembic.ini
 !migrations/database/env.py
+!migrations/database/setup_pgmq.py
 !migrations/database/requirements.txt
 !migrations/database/script.py.mako
 !migrations/database/versions/

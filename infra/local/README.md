@@ -37,7 +37,7 @@ Flask and the Worker check the [same settings](../../packages/backend_core/confi
 | `LISTEN_RECONNECT_DELAY_SECONDS` | `5` | How long to wait before reconnecting a listener |
 | `LISTEN_DATABASE_URL` | Unset | Optional direct or session-mode connection to the same database |
 
-Use different names for the two queues and different names for the two channels. Start with a lowercase letter or underscore. Use lowercase letters, digits and underscores only. Queue names can have up to 47 characters and channel names up to 63. The [queue grants](../pgmq-permissions.sql) use the default names. If you change queue names, update the grants to match.
+Use different names for the two queues and different names for the two channels. Start with a lowercase letter or underscore. Use lowercase letters, digits and underscores only. Queue names can have up to 47 characters and channel names up to 63. [Queue setup](#set-up-pgmq) uses the same names as Flask and the Worker.
 
 Use positive whole numbers for the batch size and timeouts. Queue visibility is independent of the Worker lease and polling interval. Leave `LISTEN_DATABASE_URL` unset locally to use the connection settings from `DATABASE_URL`. If you override it, use the same `postgresql+psycopg://` format.
 
@@ -92,6 +92,18 @@ Compose passes `DATABASE_URL` to each service and uses `supabase-db:5432` on the
 From `infra/local`, run `docker compose run --build --rm alembic upgrade head`. Compose provisions the database roles first. Application tables use the `neatjoy` schema. PostgreSQL sets `customers.updated_at` when a row is updated.
 
 In another environment, provision `neatjoy_app` before applying the migrations, and grant the Alembic login `CREATE` on the target database so it can create the application schema. Keep the `neatjoy` schema outside the Data API's exposed schemas.
+
+## Set up PGMQ
+
+From `infra/local`, run this command once when you are ready to use queues.
+
+```sh
+docker compose run --build --rm setup-pgmq
+```
+
+Compose prepares the database roles first. The [setup command](../../migrations/database/setup_pgmq.py) runs as `postgres`. It enables PGMQ, creates the two durable queues and grants `neatjoy_app` access to send, read, delete and archive messages. These changes succeed or fail together. Normal startup and Alembic migrations skip this step.
+
+Running the command again restores permissions and keeps pending and archived messages. It stops if it finds an incompatible queue. If you change queue names, run setup again. The old queues, their messages and their permissions stay in place.
 
 ## Trial booking rules
 

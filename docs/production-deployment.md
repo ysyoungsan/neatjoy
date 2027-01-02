@@ -4,7 +4,7 @@ Start with sections 1 and 2 for the first deployment. Repeat sections 3 and 5 fo
 
 Flask saves booking requests. The Worker checks PostgreSQL every 30 seconds by default and runs eligible Tickets. The current booking Workflow covers Quotes and approvals. Accepting a Quote does not book an appointment or take payment.
 
-**Section 4 is planned.** Skip it until the release includes queues and live updates.
+Section 4 covers queue setup. Message delivery and live updates in Flask and the Worker are still planned.
 
 ## 1. Set up Supabase Cloud once
 
@@ -56,7 +56,7 @@ Set each service's variables in Railway. Keep credentials out of Git, browser co
 5. Record the published versions. Check the service area, prices, Workflow and TicketType.
 6. Run `python -m src.app --check-config` in the Worker image. Start the Worker with `python -m src.app` and deploy Flask. Keep migrations and publication separate from service startup.
 
-## 4. Planned PGMQ and LISTEN/NOTIFY setup
+## 4. PGMQ and LISTEN/NOTIFY setup
 
 PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed with `LISTEN`. The service reads its queue and checks the saved records before acting.
 
@@ -67,13 +67,13 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 
 ### Database setup
 
-- [ ] **Once per project**, have the administrator enable [Supabase Queues](https://supabase.com/docs/guides/queues/quickstart). Keep queue access through the Data API turned off.
-- [ ] Check the version and owner with `SELECT extversion, extowner::regrole FROM pg_extension WHERE extname = 'pgmq';`. The local Supabase image uses PGMQ 1.5.1 and `postgres` owns the extension. Check the production result before continuing.
-- [ ] Have the extension owner create both durable queues and apply the [queue permissions](../infra/pgmq-permissions.sql) in one transaction. Keep `neatjoy_migrator` responsible for NeatJoy migrations. It needs no PGMQ privileges.
-- [ ] Check that `neatjoy_app` can send, read, delete and archive messages on both queues. It should have no access to unrelated queues or archived message content. Verify that `anon`, `authenticated` and `service_role` have no queue access. The grants do not remove existing permissions.
-- [ ] Repeat the [isolated permission tests](../services/worker/README.md#test-pgmq-permissions) when changing the PostgreSQL image or PGMQ version. Verify permissions separately in the target project.
+- [ ] Confirm that the project supports [Supabase Queues](https://supabase.com/docs/guides/queues/quickstart). Keep queue access through the Data API turned off.
+- [ ] Give the [queue setup command](../migrations/database/setup_pgmq.py) its own direct `DATABASE_URL` for the database administrator who owns or can install PGMQ. Keep these credentials out of Flask, the Worker and Alembic. Set `PGMQ_EXECUTION_QUEUE` and `PGMQ_EVENTS_QUEUE` to match both services. Reserve these two names for NeatJoy.
+- [ ] From the repository root with the [migration dependencies](../migrations/database/requirements.txt) installed, run `PYTHONPATH=packages python -m migrations.database.setup_pgmq`. This enables PGMQ, creates both durable queues and sets permissions in one transaction. A rerun keeps messages and resets grants on the two queues and their archives. Changing names leaves the old queues and their grants in place.
+- [ ] Check the version and owner with `SELECT extversion, extowner::regrole FROM pg_extension WHERE extname = 'pgmq';`. Local tests use PGMQ 1.5.1 with `postgres` as owner. Repeat the [isolated setup tests](../services/worker/README.md#test-pgmq-setup) when changing the PostgreSQL image or PGMQ version.
+- [ ] Check that `neatjoy_app` can send, read, delete and archive messages on both queues. It should have no access to unrelated queues or archived message content. Verify that `anon`, `authenticated`, `service_role` and `neatjoy_migrator` have no queue access.
 
-### Flask and Worker
+### Flask and Worker (planned)
 
 - [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
 - [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.

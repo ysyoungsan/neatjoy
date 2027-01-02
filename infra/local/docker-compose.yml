@@ -5,9 +5,11 @@ x-supabase-internal-url: &supabase-internal-url http://supabase-gateway:8000
 x-supabase-auth-issuer: &supabase-auth-issuer http://127.0.0.1:55321/auth/v1
 x-supabase-postgres-image: &supabase-postgres-image public.ecr.aws/supabase/postgres:17.12.0.006
 x-app-database-url: &app-database-url postgresql+psycopg://neatjoy_app:${LOCAL_SUPABASE_APP_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
-x-messaging: &messaging
+x-queue-names: &queue-names
   PGMQ_EXECUTION_QUEUE:
   PGMQ_EVENTS_QUEUE:
+x-messaging: &messaging
+  <<: *queue-names
   TICKET_READY_CHANNEL:
   TICKET_UPDATED_CHANNEL:
   PGMQ_BATCH_SIZE:
@@ -97,7 +99,7 @@ services:
 
   alembic:
     profiles: [tools]
-    build:
+    build: &database-tools
       context: ../..
       dockerfile: migrations/database/Dockerfile
     depends_on:
@@ -105,6 +107,18 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: postgresql+psycopg://neatjoy_migrator:${LOCAL_SUPABASE_MIGRATOR_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
+
+  setup-pgmq:
+    profiles: [tools]
+    build: *database-tools
+    depends_on:
+      supabase-db-roles:
+        condition: service_completed_successfully
+    entrypoint: [python, -m, migrations.database.setup_pgmq]
+    environment:
+      <<: *queue-names
+      PYTHONPATH: /app/packages
+      DATABASE_URL: postgresql+psycopg://postgres:${LOCAL_SUPABASE_DB_PASSWORD:?Run python init-supabase-env.py from infra/local}@supabase-db:5432/postgres
 
   supabase-db-roles:
     image: *supabase-postgres-image
