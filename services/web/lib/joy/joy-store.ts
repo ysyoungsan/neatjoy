@@ -1,4 +1,6 @@
-import { createStore } from "zustand/vanilla";
+"use client";
+
+import { create } from "zustand";
 
 export type JoyIntent =
   | { type: "chat" | "quote" | "booking" | "sign-in" }
@@ -19,15 +21,13 @@ export function selectIsJoyOpen(state: JoyState) {
   return state.intent !== null;
 }
 
-export function createJoyStore() {
-  const initialState = { intent: null, activeConversationId: null };
+const initialState = { intent: null, activeConversationId: null };
 
-  return createStore<JoyState>()((set) => ({
-    ...initialState,
-    openJoy: (intent = { type: "chat" }) => set({ intent }),
-    // Dismissing the dialog keeps the conversation available to resume.
-    closeJoy: () => set({ intent: null }),
-    setActiveConversationId: (id) => set({ activeConversationId: id }),
-    resetJoy: () => set(initialState),
-  }));
-}
+export const useJoyStore = create<JoyState>((set) => ({
+  ...initialState,
+  openJoy: (intent = { type: "chat" }) => set({ intent }),
+  // Dismissing the dialog keeps the conversation available to resume.
+  closeJoy: () => set({ intent: null }),
+  setActiveConversationId: (id) => set({ activeConversationId: id }),
+  resetJoy: () => set(initialState),
+}));
