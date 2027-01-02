@@ -5,6 +5,33 @@
 
 @custom-variant dark (&:is(.dark *));
 
+@theme {
+  /* Match the desktop scroll behaviour in useHeroAnimation. */
+  --breakpoint-desktop: 641px;
+  --spacing-gutter: 8.333333vw;
+  --spacing-header: clamp(1.75rem, 3.47vw, 5rem);
+  --spacing-header-top: calc(var(--spacing-header) - 1rem);
+
+  --text-brand: clamp(1.875rem, 2.35vw, 3.5rem);
+  --text-brand--line-height: 1;
+  --text-brand--font-weight: 630;
+  --text-brand--letter-spacing: -0.085em;
+  --text-link: clamp(0.875rem, 0.98vw, 1.25rem);
+  --text-menu: clamp(2.5rem, 10vw, 12vh);
+  --text-menu--line-height: 1.05;
+  --text-menu--letter-spacing: -0.065em;
+  --text-hero-copy: clamp(1.125rem, 1.667vw, 2.75rem);
+  --text-hero-copy--line-height: 1.33;
+  --text-hero-copy--letter-spacing: -0.025em;
+  --text-hero-display: 17.36vw;
+  --tracking-hero: -0.064em;
+
+  --text-shadow-header: 0 1px 5px rgb(var(--forest-shade) / 60%);
+  --text-shadow-hero: 0 1px 8px rgb(var(--forest-shade) / 45%);
+  --text-shadow-explore: 0 1px 5px var(--forest);
+  --ease-reveal: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @theme inline {
   --font-sans: "Inter Variable", Arial, sans-serif;
   --color-forest: var(--forest);
@@ -55,13 +82,6 @@
   --on-forest: #fff;
   --forest-shade: 9 30 22;
   --lime-leaf: #e0fa91;
-  --page-gutter: 8.333333vw;
-  --header-inset: clamp(1.75rem, 3.47vw, 5rem);
-  --link-size: clamp(0.875rem, 0.98vw, 1.25rem);
-  --hero-text: clamp(1.125rem, 1.667vw, 2.75rem);
-  --hero-display: 17.36vw;
-  --hero-tracking: -0.064em;
-  --ease-reveal: cubic-bezier(0.22, 1, 0.36, 1);
   --radius: 0.625rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);

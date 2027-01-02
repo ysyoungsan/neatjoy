@@ -1,57 +1,32 @@
-.header {
-  position: fixed;
-  inset: 0 0 auto;
-  z-index: 10;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: calc(var(--header-inset) - 1rem) var(--header-inset) 0;
-  color: var(--on-forest);
-  font-size: var(--link-size);
-  text-shadow: 0 1px 5px rgb(var(--forest-shade) / 60%);
+@reference "../../globals.css";
+
+/* ScrollTrigger coordinates the wordmark, navigation and compact menu. */
+.wordmark,
+.monogram,
+.links,
+.menuButton {
+  transition: opacity 220ms ease, visibility 220ms;
+}
+
+.header:not([data-mode="compact"]) .monogram,
+.header[data-mode="leaving"] .brand,
+.header[data-mode="compact"] .wordmark,
+.header:is([data-mode="leaving"], [data-mode="compact"]) .links {
+  opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 
-.brand {
-  display: inline-grid;
-  align-items: center;
-  min-height: 2.75rem;
-  font-size: clamp(1.875rem, 2.35vw, 3.5rem);
-  font-weight: 630;
-  line-height: 1;
-  letter-spacing: -0.085em;
-  pointer-events: auto;
+.header[data-mode="compact"] .brand {
+  width: 1.2em;
 }
 
-.brand span {
-  grid-area: 1 / 1;
-}
-
-.monogram {
-  width: max-content;
-  font-size: 1.25em;
-}
-
-.links,
-.menuButton {
-  display: flex;
-  align-items: center;
-  pointer-events: auto;
-}
-
-.links {
-  gap: max(1.75rem, 2.2vw);
-}
-
-.link {
-  position: relative;
-  display: inline-flex;
-  min-height: 2.75rem;
-  align-items: center;
-  gap: 0.15em;
-  font: inherit;
-  letter-spacing: -0.025em;
-  cursor: pointer;
+@variant desktop {
+  .header:not([data-mode="compact"]) .menuButton {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
 }
 
 .link::after {
@@ -68,101 +43,6 @@
 .link:is(:hover, :focus-visible)::after {
   transform-origin: left;
   transform: scaleX(1);
-}
-
-.menuButton {
-  position: absolute;
-  right: var(--header-inset);
-  gap: 0.85em;
-  min-height: 2.75rem;
-  cursor: pointer;
-}
-
-.bars {
-  width: 1.25rem;
-  height: 0.5rem;
-  border-block: 1px solid;
-}
-
-.wordmark,
-.monogram,
-.links,
-.menuButton {
-  transition: opacity 220ms ease, visibility 220ms;
-}
-
-.header:not([data-mode="compact"]) :is(.monogram, .menuButton),
-.header[data-mode="leaving"] .brand,
-.header[data-mode="compact"] .wordmark,
-.header:is([data-mode="leaving"], [data-mode="compact"]) .links {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-}
-
-.header[data-mode="compact"] .brand {
-  width: 1.2em;
-}
-
-.panel {
-  width: 100%;
-  max-width: none;
-  height: 100dvh;
-  padding: calc(var(--header-inset) - 1rem) var(--header-inset) 8vh;
-  border-radius: 0;
-  background: var(--forest);
-  color: var(--on-forest);
-  grid-template-rows: auto 1fr;
-  overflow-y: auto;
-}
-
-.menuLinks {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  gap: 0.2em;
-  padding-left: max(0px, var(--page-gutter) - var(--header-inset));
-  font-size: clamp(2.5rem, 10vw, 12vh);
-  line-height: 1.05;
-  letter-spacing: -0.065em;
-}
-
-.menuLinks button {
-  font: inherit;
-  letter-spacing: inherit;
-  cursor: pointer;
-}
-
-.menuLinks button svg {
-  width: 0.7em;
-  height: 0.7em;
-}
-
-.menuLinks > :hover {
-  color: var(--lime-leaf);
-}
-
-.header :focus-visible,
-.panel :focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: 4px;
-}
-
-@media (max-width: 640px) {
-  .links {
-    display: none;
-  }
-
-  .header:not([data-mode="compact"]) .menuButton {
-    opacity: 1;
-    visibility: visible;
-    pointer-events: auto;
-  }
-
-  .menuButton {
-    position: static;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
