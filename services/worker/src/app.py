@@ -73,6 +73,7 @@ class WorkerFactory:
             yield JobRecoveryService(
                 session, self._route, supports_retry=self._handlers.supports_retry,
                 automatic_reconciliation=self._config.recovery_budget.reconciliation_max_attempts > 0,
+                messaging=self._config.messaging,
             )
 
 

@@ -24,7 +24,9 @@ After editing, run `docker compose config --quiet` to validate without printing 
 
 ### Shared messaging settings
 
-Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends a notification with each queue message. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The services still use the existing request and polling paths and do not start listeners automatically.
+Flask and the Worker check the [same settings](../../packages/backend_core/config.py) at startup. [Set up PGMQ](#set-up-pgmq) before creating Tickets or recording Approval decisions. Each new Ticket or decision and its message commit together. A retry of the same request returns the original result without sending another message.
+
+The [shared repository](../../packages/backend_core/repositories/pgmq.py) sends an empty notification on commit. The [listener](../../packages/backend_core/notifications.py) uses a separate database connection. The Worker still polls for work. Messages will stay in the queue until consumers are enabled.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -95,7 +97,7 @@ In another environment, provision `neatjoy_app` before applying the migrations, 
 
 ## Set up PGMQ
 
-From `infra/local`, run this command once when you are ready to use queues.
+From `infra/local`, run this command once before accepting bookings and decisions.
 
 ```sh
 docker compose run --build --rm setup-pgmq

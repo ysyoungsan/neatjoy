@@ -368,6 +368,7 @@ def _race_requests(engine, case, started):
     assert system_ticket == owner_ticket
 
 
+@pytest.mark.usefixtures("require_pgmq")
 @pytest.mark.parametrize("race", [False, True], ids=["same_sweep", "concurrent_owner"])
 def test_poll_runs_only_the_reconciliation_ticket(postgres_engine, build, race):
     case = _seed(postgres_engine, recovery=RecoveryConfig(policy="reconcile"))

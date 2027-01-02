@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models import Conversation
 from backend_core.repositories.conversation import DEFAULT_PAGE_SIZE, BookingRevisionConflict, ConversationRepository
 from backend_core.repositories.customer import CustomerRepository
@@ -33,8 +34,9 @@ from backend_core.services.booking_service import BookingService
 class ConversationService:
     """Use exactly one ID from require_customer() or require_guest() per operation."""
 
-    def __init__(self, session_factory: Callable[[], Session]):
+    def __init__(self, session_factory: Callable[[], Session], *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self._session_factory = session_factory
+        self._messaging = messaging
 
     def create_conversation(
         self, *, customer_id: UUID | None = None, guest_session_id: UUID | None = None,
@@ -87,7 +89,7 @@ class ConversationService:
         self, conversation_id: UUID, *, customer_id: UUID, confirmation: BookingConfirmation, ticket_type_key: str,
     ) -> BookingReceipt:
         with self._session_factory() as session, session.begin():
-            return BookingService(session).confirm_conversation(
+            return BookingService(session, messaging=self._messaging).confirm_conversation(
                 conversation_id, customer_id=customer_id, confirmation=confirmation, ticket_type_key=ticket_type_key,
             )
 

@@ -1,6 +1,5 @@
 """Manual booking assessment and customer consent on migrated disposable PostgreSQL."""
 
-import os
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,6 +11,7 @@ from flows.job_flow import JobFlow
 from handlers.registration import HandlerRegistryFactory
 from services.job_recovery import JobRecoveryService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_booking_request import booking_request
 from .test_generate_quote import _execution
 from .test_input_registration import readers
@@ -21,10 +21,7 @@ from .test_request_quote_approval import _decide, _resume_decision, _start_owner
 from .test_step_retry_recovery import _recover
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
-    reason="Booking policy tests require disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 @pytest.fixture

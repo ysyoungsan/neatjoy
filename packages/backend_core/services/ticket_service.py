@@ -6,10 +6,13 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models.ticket import Ticket
 from backend_core.repositories.execution_block import ExecutionBlockRepository
+from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.repositories.recovery import RecoveryRepository
 from backend_core.repositories.ticket import TicketRepository
+from backend_core.schemas.queue_message import MESSAGE_SCHEMA_VERSION, TicketCreated
 from backend_core.schemas.reconciliation import RECONCILIATION_TYPE, ReconciliationRequest
 from backend_core.schemas.ticket import TicketRequest
 
@@ -21,9 +24,10 @@ class TicketService:
     client select an internal Ticket type or pass arbitrary database IDs.
     """
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self._session = session
         self._tickets = TicketRepository(session)
+        self._messaging = messaging
 
     def create_ticket(
         self, *, ticket_type_key: str, request_key: str, request_json: dict,
@@ -42,7 +46,19 @@ class TicketService:
         if existing is not None:
             return existing
         ticket_type_id = self._tickets.active_type_id(request.ticket_type_key)
-        return self._tickets.insert_ticket(request, ticket_type_id)
+        ticket = self._tickets.insert_ticket(request, ticket_type_id)
+        if ticket is None:
+            # A concurrent insert won. Verify its committed request without publishing again.
+            existing = self._tickets.find_request(request)
+            if existing is None:
+                raise RuntimeError("Concurrent Ticket creation requires a fresh transaction")
+            return existing
+
+        PgmqRepository(self._session, self._messaging).send(
+            self._messaging.execution_queue,
+            TicketCreated(schema_version=MESSAGE_SCHEMA_VERSION, message_type="ticket_created", ticket_id=ticket.id),
+        )
+        return ticket
 
     def create_reconciliation_ticket(
         self, *, ticket_id: UUID, block_id: UUID, initiated_by: Literal["system", "owner"],

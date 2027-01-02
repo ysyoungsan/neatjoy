@@ -68,6 +68,10 @@ class MessagingConfig(BaseModel):
         return self
 
 
+# Immutable defaults for direct service use. Flask and the Worker pass their startup settings.
+DEFAULT_MESSAGING = MessagingConfig()
+
+
 class BookingConfig:
     @staticmethod
     def validate_key(value: str) -> str:

@@ -15,12 +15,13 @@ from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from managers.ticket_flow_manager import TicketFlowManager
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_job_attempt_integration import _manual_block, _validation_result
 from .test_job_flow_manager_integration import _manager, _rows
-from .test_ticket import _accept, disposable
+from .test_ticket import _accept
 
 
-pytestmark = disposable
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 @pytest.fixture

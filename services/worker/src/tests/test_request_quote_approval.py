@@ -1,6 +1,5 @@
 """Quote approval waits, decisions and interrupted requests on disposable PostgreSQL."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
@@ -21,6 +20,7 @@ from handlers.registration import HandlerRegistryFactory
 from services.input_registration import InputResolverFactory
 from services.job_recovery import JobRecoveryService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_booking_request import booking_request
 from .test_booking_rules import _booking_case
 from .test_generate_quote import _execution
@@ -30,10 +30,7 @@ from .test_job_resumption import _discover, _finish, _next, _quote, _resume, _st
 from .test_step_retry_recovery import _recover
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
-    reason="Booking policy tests require disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 def _start_owner_review(session, sessions, request):

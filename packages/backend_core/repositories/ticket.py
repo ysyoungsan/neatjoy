@@ -131,20 +131,15 @@ class TicketRepository:
             raise InactiveTicketType("Active TicketType not found")
         return type_id
 
-    def insert_ticket(self, request: TicketRequest, ticket_type_id: UUID) -> Ticket:
+    def insert_ticket(self, request: TicketRequest, ticket_type_id: UUID) -> Ticket | None:
+        """Return only a new Ticket. A competing insert with the same key returns None."""
         self._require_transaction()
-        ticket = self._session.scalar(
+        return self._session.scalar(
             insert(Ticket)
             .values(ticket_type_id=ticket_type_id, **request.model_dump(exclude={"ticket_type_key"}))
             .on_conflict_do_nothing(index_elements=[Ticket.request_key])
             .returning(Ticket)
         )
-        if ticket is None:
-            # A concurrent insert won. Compare its committed request in a new statement.
-            ticket = self.find_request(request)
-            if ticket is None:
-                raise RuntimeError("Concurrent Ticket creation requires a fresh transaction")
-        return ticket
 
     def _lock_ticket(self, ticket_id: UUID) -> TicketType:
         self._require_transaction()

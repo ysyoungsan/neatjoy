@@ -4,7 +4,7 @@ Start with sections 1 and 2 for the first deployment. Repeat sections 3 and 5 fo
 
 Flask saves booking requests. The Worker checks PostgreSQL every 30 seconds by default and runs eligible Tickets. The current booking Workflow covers Quotes and approvals. Accepting a Quote does not book an appointment or take payment.
 
-Section 4 covers queue setup. Message delivery and live updates in Flask and the Worker are still planned.
+Complete the database setup in section 4 before accepting bookings or Approval decisions. Queue consumers and live updates are still planned.
 
 ## 1. Set up Supabase Cloud once
 
@@ -73,11 +73,14 @@ PGMQ stores messages in PostgreSQL. `NOTIFY` wakes a service that has subscribed
 - [ ] Check the version and owner with `SELECT extversion, extowner::regrole FROM pg_extension WHERE extname = 'pgmq';`. Local tests use PGMQ 1.5.1 with `postgres` as owner. Repeat the [isolated setup tests](../services/worker/README.md#test-pgmq-setup) when changing the PostgreSQL image or PGMQ version.
 - [ ] Check that `neatjoy_app` can send, read, delete and archive messages on both queues. It should have no access to unrelated queues or archived message content. Verify that `anon`, `authenticated`, `service_role` and `neatjoy_migrator` have no queue access.
 
-### Flask and Worker (planned)
+### Flask and Worker
 
 - [ ] Check the [shared messaging settings](../infra/local/README.md#shared-messaging-settings) in Railway. Use the same queue and channel names in Flask and the Worker. Match the grants to the two queues you created.
 - [ ] Give each listener a dedicated [direct or session-mode connection](https://supabase.com/docs/guides/database/connecting-to-postgres). If `DATABASE_URL` uses transaction pooling, set `LISTEN_DATABASE_URL` in both services to a direct or session-mode URL for the same database. Include these connections when planning replica counts.
-- [ ] Save the business change, queue message and notification in one transaction. Include `schema_version`, `message_type`, `ticket_id` and the relevant record ID, such as `approval_id`, in the message. Keep customer details out of notifications.
+- [ ] Check that each new Ticket publishes one `ticket_created` message. Each first owner or customer decision publishes one `approval_decided` message with the Ticket and Approval IDs. Retrying a request must not publish a second message. Check that the notification payload is empty.
+
+### Queue consumers and live updates (planned)
+
 - [ ] On startup or reconnect, commit `LISTEN` first. Then check saved work and drain the queue. Keep periodic checks for missed updates, delayed retries and expired Worker leases.
 - [ ] Have Flask look up the record by ID and check who can see it. Send live updates through the Next.js server using server-sent events (SSE). Send the latest result on reconnect. Test delivery when a different Flask instance holds the browser connection.
 

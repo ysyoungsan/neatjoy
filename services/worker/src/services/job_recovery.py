@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models.job_attempt import JobAttempt
 from backend_core.db.models.state import State
 from backend_core.db.models.step_run import StepRun
@@ -81,6 +82,7 @@ class JobRecoveryService:
         determine_eligible_step: Callable[[WorkflowDefinition, JobProgress], RoutingDecision],
         *, supports_retry: Callable[[str], bool] | None = None,
         automatic_reconciliation: bool = True,
+        messaging: MessagingConfig = DEFAULT_MESSAGING,
     ):
         self._session = session
         self._blocks = ExecutionBlockRepository(session)
@@ -88,6 +90,7 @@ class JobRecoveryService:
         self._determine_eligible_step = determine_eligible_step
         self._supports_retry = supports_retry
         self._automatic_reconciliation = automatic_reconciliation
+        self._messaging = messaging
 
     def discover_candidates(
         self, *, limit: int, after_ticket_id: UUID | None = None,
@@ -137,7 +140,7 @@ class JobRecoveryService:
         if block_id is None or not self._automatic_reconciliation:
             return "no_work"
         try:
-            ticket = TicketService(self._session).create_reconciliation_ticket(
+            ticket = TicketService(self._session, messaging=self._messaging).create_reconciliation_ticket(
                 ticket_id=ticket_id, block_id=block_id, initiated_by="system",
             )
         except InactiveTicketType:

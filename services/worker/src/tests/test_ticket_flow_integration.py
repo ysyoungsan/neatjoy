@@ -15,13 +15,14 @@ from backend_core.schemas.workflow import StepResult
 from flows.ticket_flow import TicketFlow
 from services.input_registration import InputResolverFactory
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_job_attempt_integration import _claim, _manual_block, _validation_result
 from .test_job_flow_manager_integration import _manager, _rows
 from .test_job_resumption import _custom_case, _finish, _repair, _start
-from .test_ticket import _accept, _initialise, disposable
+from .test_ticket import _accept, _initialise
 
 
-pytestmark = disposable
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 @pytest.fixture

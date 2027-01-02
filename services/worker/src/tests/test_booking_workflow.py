@@ -1,6 +1,5 @@
 """Confirmed bookings through the real prepare_quote Workflow on disposable PostgreSQL."""
 
-import os
 from copy import deepcopy
 from dataclasses import replace
 from uuid import uuid4
@@ -18,6 +17,7 @@ from flows.job_flow import JobFlow
 from handlers.registration import HandlerRegistryFactory
 from services.input_registration import InputResolverFactory
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
 from .test_booking_draft import draft_data
@@ -33,9 +33,7 @@ from .test_service_rules import catalogue
 from .test_ticket import _configure, _initialise
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 def _publish(session, data, version=1):

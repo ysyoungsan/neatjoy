@@ -1,6 +1,5 @@
 """Exercise real T1 and T2 execution with independent PostgreSQL sessions and mock providers."""
 
-import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,15 +22,14 @@ from handlers.registry import HandlerRegistry
 from managers.job_flow_manager import JobFlowManager
 from managers.ticket_flow_manager import TicketFlowManager
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_job_attempt_integration import _read_execution_rows, _validation_result
 from .test_reconciliation_ticket import _configure, _investigation
 from .test_step_retry_recovery import _service
 from .test_worker_integration import _interrupt_step, _rows, _seed, build
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 def _finding(inputs, outcome="confirmed_completed", *, result=None, **evidence):

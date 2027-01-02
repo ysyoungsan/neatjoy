@@ -190,14 +190,16 @@ Use `python -m src.app --check-config` to validate Worker settings without conne
 
 ## Run the full Worker test suite
 
-The concurrency tests commit data across independent connections. With `NEATJOY_RUN_CONCURRENCY_TESTS=1`, pytest starts a temporary PostgreSQL cluster on loopback, applies the NeatJoy migrations, runs database tests as `neatjoy_app` and removes the cluster afterwards. This preserves immutable State history in the development database.
+The concurrency tests commit data across independent connections. With `NEATJOY_RUN_CONCURRENCY_TESTS=1`, pytest starts a temporary PostgreSQL database, applies the NeatJoy migrations and sets up the queues. Tests run as `neatjoy_app`. Pytest removes the database afterwards.
 
-Run as a non-root user with the Worker environment active and PostgreSQL server tools (`initdb` and `pg_ctl`) on `PATH`. From the repository root in PowerShell, run
+Use the Worker environment and Docker Desktop with the [local Supabase image](../../infra/local/docker-compose.yml) already downloaded. To include the [Flask booking journey](#verify-joy-through-ticket-closure), also set `NEATJOY_API_PYTHON`. From the repository root in PowerShell, run
 
 ```powershell
 python -m pip install pytest -r migrations/database/requirements.txt
 $env:PYTHONPATH = (Resolve-Path packages).Path + ';' + (Resolve-Path services/worker/src).Path
 $env:NEATJOY_RUN_CONCURRENCY_TESTS = '1'
+$env:NEATJOY_TEST_POSTGRES_IMAGE = docker compose -f infra/local/docker-compose.yml config --images supabase-db
+if ($LASTEXITCODE -ne 0 -or !$env:NEATJOY_TEST_POSTGRES_IMAGE) { throw 'Could not find the Supabase image' }
 python -m pytest -q services/worker/src/tests
 ```
 
@@ -205,12 +207,9 @@ Without this opt-in, pytest skips the concurrency and PGMQ tests. Rollback tests
 
 ### Test PGMQ setup
 
-Use Docker Desktop and the Worker test environment above. The following PowerShell commands use the PostgreSQL image from [local Compose](../../infra/local/docker-compose.yml). The image must already be downloaded. Run from the repository root.
+With the settings above, run just the queue and listener tests from the repository root.
 
 ```powershell
-$env:NEATJOY_RUN_CONCURRENCY_TESTS = '1'
-$env:NEATJOY_TEST_POSTGRES_IMAGE = docker compose -f infra/local/docker-compose.yml config --images supabase-db
-if ($LASTEXITCODE -ne 0 -or !$env:NEATJOY_TEST_POSTGRES_IMAGE) { throw 'Could not find the Supabase image' }
 python -m pytest -q services/worker/src/tests/test_pgmq_integration.py
 ```
 
@@ -222,7 +221,7 @@ The caller controls the transaction. Send a message in the same transaction as t
 
 The tests also run the [shared listener](../../packages/backend_core/notifications.py) on both channels and force a disconnect in the temporary database. The listener signals the consumer after it subscribes, after it reconnects and when a notification arrives. The consumer should clear the signal before reading and drain the queue until it is empty. One signal can cover several messages. Keep periodic checks for missed signals.
 
-To switch back to installed PostgreSQL, run `Remove-Item Env:NEATJOY_TEST_POSTGRES_IMAGE`. Keep `NEATJOY_RUN_CONCURRENCY_TESTS` set to `1` for isolated tests. If the installed server lacks PGMQ, only the queue tests are skipped.
+To use an installed PostgreSQL server, put `initdb` and `pg_ctl` on `PATH` and run `Remove-Item Env:NEATJOY_TEST_POSTGRES_IMAGE`. Keep `NEATJOY_RUN_CONCURRENCY_TESTS` set to `1`. If the server lacks PGMQ, pytest skips suites that need queues, including Ticket creation and Approval decisions.
 
 ### Verify Joy through Ticket closure
 

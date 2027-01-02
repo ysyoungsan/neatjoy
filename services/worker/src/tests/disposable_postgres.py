@@ -11,8 +11,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import psycopg
+import pytest
 from psycopg import sql
 from sqlalchemy import URL
+
+
+DISPOSABLE_QUEUE_TESTS = [
+    pytest.mark.skipif(os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL"),
+    pytest.mark.usefixtures("require_pgmq"),
+]
 
 
 class DisposablePostgres:

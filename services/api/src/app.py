@@ -36,9 +36,10 @@ def create_app() -> Flask:
     database = Database(Database.create_engine(database_url)) if database_url else None
     if database is not None:
         app.extensions["database_engine"] = database.engine
-        app.extensions["approval_service"] = ApprovalService(database.session)
+        messaging = app.config["MESSAGING"]
+        app.extensions["approval_service"] = ApprovalService(database.session, messaging=messaging)
         app.extensions["booking_history_service"] = BookingHistoryService(database.session)
-        app.extensions["conversation_service"] = ConversationService(database.session)
+        app.extensions["conversation_service"] = ConversationService(database.session, messaging=messaging)
         app.extensions["guest_session_service"] = GuestSessionService(
             database.session, idle_timeout_seconds=guest_config.idle_timeout_seconds,
         )

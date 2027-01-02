@@ -1,6 +1,5 @@
 """Authorised booking decisions on migrated disposable PostgreSQL."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from functools import partial
@@ -10,24 +9,25 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
+from backend_core.config import MessagingConfig
 from backend_core.db.models import Approval, BusinessOwner, JobOutput, Quote, Ticket
 from backend_core.repositories.approval import ApprovalConflict, ApprovalNotFound
 from backend_core.repositories.business_owner import BusinessOwnerRepository
 from backend_core.services.approval_service import ApprovalResult, ApprovalService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_booking_request import booking_request
 from .test_input_registration import readers
 from .test_job_attempt_integration import _snapshot
 from .test_job_resumption import _quote
 from .test_request_quote_approval import _decision_args, _wait_for_approval
+from .test_ticket import _execution_messages
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
-    reason="Booking policy tests require disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 def _pending(session, sessions, booking_request, role):
@@ -67,6 +67,21 @@ def test_only_the_first_decision_writes_and_retries_recheck_access(db_session, r
     with db_session.begin():
         row = db_session.get(Approval, response.id)
         assert (row.decision, row.decided_at) == ("approved", decided_at)
+        assert _execution_messages(db_session, case.ticket_id) == [{
+            "schema_version": 1, "message_type": "approval_decided",
+            "ticket_id": str(case.ticket_id), "approval_id": str(response.id),
+        }]
+
+
+def test_failed_publication_keeps_the_approval_pending(db_session, readers, booking_request):
+    case, _, args = _pending(db_session, readers, booking_request, "customer")
+    service = ApprovalService(readers, messaging=MessagingConfig(execution_queue="missing_queue"))
+    with pytest.raises(ProgrammingError):
+        service.record_quote_decision(**args, decision="declined")
+    with db_session.begin():
+        approval = db_session.get(Approval, args["approval_id"])
+        assert (approval.decision, approval.decided_at) == ("pending", None)
+        assert _execution_messages(db_session, case.ticket_id) == []
 
 
 @pytest.mark.parametrize("role", ["customer", "owner"])
@@ -90,6 +105,7 @@ def test_invalid_or_unauthorised_decision_leaves_request_pending(db_session, rea
     with db_session.begin():
         row = db_session.get(Approval, args["approval_id"])
         assert (row.decision, row.decided_at) == ("pending", None)
+        assert _execution_messages(db_session, row.ticket_id) == []
 
 
 def test_owner_must_still_be_active_when_recording_or_replaying(fresh_postgres_engine, owner_admin, booking_request):
@@ -218,3 +234,5 @@ def test_concurrent_conflicting_decisions_have_one_winner(fresh_postgres_engine,
         saved = session.get(Approval, args["approval_id"])
         assert saved.decided_at is not None
         assert ApprovalResult(saved.id, saved.decision) in results
+        message, = _execution_messages(session, saved.ticket_id)
+        assert message["approval_id"] == str(saved.id)

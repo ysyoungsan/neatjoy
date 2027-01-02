@@ -8,7 +8,7 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from backend_core.db.models.job import Job
@@ -32,9 +32,18 @@ from .test_job_flow_manager_integration import _manager
 from .test_job_resumption import _discover
 
 
+pytestmark = pytest.mark.usefixtures("require_pgmq")
 disposable = pytest.mark.skipif(
     os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
 )
+
+
+def _execution_messages(session, ticket_id):
+    """Inspect just this Ticket's stored messages without reserving other work."""
+    return session.scalars(text("""
+        SELECT message FROM pgmq.q_ticket_execution
+        WHERE message->>'ticket_id' = :ticket_id ORDER BY msg_id
+    """), {"ticket_id": str(ticket_id)}).all()
 
 
 def _configure(session, count=2, *, workflow=None):
@@ -134,10 +143,13 @@ def test_caller_can_roll_back_block_and_system_ticket_together(db_session, uncla
             request.update(request_key=f"reconciliation:{block.id}",
                            request_json={"source_ticket_id": str(source), "execution_block_id": str(block.id)})
             ticket = TicketService(db_session).create_ticket(**request)
+            ticket_id = ticket.id
             assert TicketService(db_session).create_ticket(**request).id == ticket.id
+            assert len(_execution_messages(db_session, ticket_id)) == 1
             raise RuntimeError("rollback")
     with db_session.begin():
         assert db_session.get(Ticket, source).execution_block is None
+        assert _execution_messages(db_session, ticket_id) == []
         assert not db_session.scalar(select(Ticket.id).where(Ticket.request_key == request["request_key"]))
 
 
@@ -317,6 +329,10 @@ def test_two_callers_create_initialise_and_close_once(postgres_engine):
         return first
 
     ticket_id = compete(lambda s: TicketService(s).create_ticket(**request))
+    with Session(postgres_engine) as session:
+        assert _execution_messages(session, ticket_id) == [
+            {"schema_version": 1, "message_type": "ticket_created", "ticket_id": str(ticket_id)},
+        ]
     compete(lambda s: TicketRepository(s).initialise_ticket(ticket_id))
     compete(lambda s: TicketRepository(s).finalise_ticket(
         ticket_id, expected_state_version=1, closure_reason="cancelled", verify_decision=lambda *_: True,

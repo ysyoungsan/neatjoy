@@ -16,6 +16,10 @@ from backend_core.services.ticket_service import TicketService
 from .test_job_attempt_integration import _read_execution_rows, _snapshot
 from .test_recovery_discovery import _discover
 from .test_step_retry_recovery import _interrupt, _recover, _service
+from .test_ticket import _execution_messages
+
+
+pytestmark = pytest.mark.usefixtures("require_pgmq")
 
 
 def _configure(session):
@@ -62,6 +66,9 @@ def test_system_and_owner_keep_first_request_and_original_progress(db_session, f
         assert _discover(db_session, case) is None
         assert not _read_execution_rows(db_session, ticket.id)["states"]
         assert service.create_reconciliation_ticket(**args, **owner).id == ticket.id
+        assert _execution_messages(db_session, ticket.id) == [
+            {"schema_version": 1, "message_type": "ticket_created", "ticket_id": str(ticket.id)},
+        ]
         verify.assert_called_with(db_session, owner_id, case.ticket_id)
     assert _snapshot(db_session, case) == before
 

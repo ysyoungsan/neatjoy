@@ -1,6 +1,5 @@
 """Customer-visible Ticket and Quote records on disposable PostgreSQL."""
 
-import os
 from uuid import uuid4
 
 import pytest
@@ -10,15 +9,14 @@ from backend_core.repositories.conversation import ConversationRepository
 from backend_core.services.booking_history_service import BookingHistoryService
 from backend_core.services.ticket_service import TicketService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_conversation_repositories import _customer, _saved_property
 from .test_job_attempt_integration import _claim, _snapshot
 from .test_job_resumption import _quote
 from .test_ticket import _accept, _configure, _initialise
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 def test_status_uses_latest_state_without_initialising_or_exposing_internal_data(db_session, sessions):

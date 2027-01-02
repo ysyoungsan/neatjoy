@@ -25,27 +25,19 @@ from backend_core.schemas.queue_message import (
     ApprovalDecided, ApprovalRequest, InputRequestMessage, InputResponded, TicketCreated, TicketStatusChanged,
 )
 
-
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1",
-    reason="PGMQ setup requires disposable PostgreSQL",
-)
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 
 
-@pytest.fixture(scope="module")
-def require_pgmq(postgres_engine):
-    with postgres_engine.connect() as connection:
-        available = connection.scalar(text(
-            "SELECT default_version FROM pg_available_extensions WHERE name = 'pgmq'"
-        ))
-    if not available:
-        if os.getenv("NEATJOY_TEST_POSTGRES_IMAGE"):
-            pytest.fail("The selected PostgreSQL image does not include PGMQ")
-        pytest.skip("Use the Supabase PostgreSQL test image to run PGMQ tests")
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 @pytest.fixture
-def admin(require_pgmq, fresh_postgres_engine):
+def queue_config():
+    return None  # These tests run the setup command themselves.
+
+
+@pytest.fixture
+def admin(fresh_postgres_engine):
     owner = create_engine(fresh_postgres_engine.url.set(username="postgres"))
     try:
         yield owner

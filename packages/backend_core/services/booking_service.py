@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models import Conversation, Ticket
 from backend_core.repositories.context_item import ContextItemRepository
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed, ConversationRepository
@@ -21,8 +22,9 @@ class BookingUnavailable(LookupError):
 
 
 class BookingService:
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self._session = session
+        self._messaging = messaging
 
     def review_conversation(self, conversation_id: UUID, *, customer_id: UUID) -> BookingReview:
         chat = ConversationRepository(self._session, customer_id=customer_id).get_booking(conversation_id)
@@ -118,7 +120,7 @@ class BookingService:
         self, request: BookingRequest, *, customer_property_id: UUID, ticket_type_key: str,
         request_key: str, origin_conversation_id: UUID | None = None,
     ) -> Ticket:
-        return TicketService(self._session).create_ticket(
+        return TicketService(self._session, messaging=self._messaging).create_ticket(
             ticket_type_key=ticket_type_key, request_key=request_key, customer_property_id=customer_property_id,
             request_json=request.model_dump(mode="json"), origin_conversation_id=origin_conversation_id,
         )

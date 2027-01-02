@@ -12,12 +12,15 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend_core.config import MessagingConfig
 from backend_core.db.models import Approval, BusinessOwner, Quote, Ticket
 from backend_core.repositories.business_owner import BusinessOwnerRepository
+from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.schemas.state import StateData
 from backend_core.services.approval_service import ApprovalService
 from backend_core.services.booking_service import BookingService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
 from .test_booking_draft import draft_data
@@ -29,9 +32,7 @@ from .test_ticket import _configure
 from .test_worker_integration import _rows, build
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 customer_decisions = pytest.mark.parametrize("buildup, decision, price, quote_status, reason", [
     ("light", "approved", 10400, "accepted", "completed"),
@@ -132,7 +133,7 @@ class BookingApi:
         self.customer = uuid4()
         self.owner = uuid4()
         self.root = Path(__file__).resolve().parents[3] / "api"
-        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_")
+        exclude = ("SUPABASE_", "OPENAI_", "JOY_", "GUEST_SESSION_", "PGMQ_", "TICKET_", "LISTEN_")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(exclude)}
         self.env.update(
             PYTHONPATH=os.pathsep.join([str(self.root), str(self.root.parents[1] / "packages")]),
@@ -155,14 +156,16 @@ class BookingApi:
 
 
 @pytest.mark.skipif(not os.getenv("NEATJOY_API_PYTHON"), reason="Requires the Flask Python environment")
+@pytest.mark.parametrize("queue_config", [MessagingConfig(execution_queue="booking_execution", batch_size=10)])
 @customer_decisions
 def test_joy_to_ticket_closure(
-    postgres_engine, build, owner_admin, booking_configuration, buildup, decision, price, quote_status, reason,
+    postgres_engine, build, owner_admin, booking_configuration, buildup, decision, price, quote_status, reason, queue_config,
 ):
     with Session(postgres_engine) as session, session.begin():
         case, target = _configure(session, count=1, workflow=_prepare_quote())
         configuration = _publish(session, booking_configuration)
     api = BookingApi(postgres_engine, target["ticket_type_key"])
+    api.env["PGMQ_EXECUTION_QUEUE"] = queue_config.execution_queue
     booking = api.run(buildup=buildup)
     case = replace(case, ticket_id=UUID(booking["ticket_id"]))
     with Session(postgres_engine) as session:
@@ -171,11 +174,13 @@ def test_joy_to_ticket_closure(
         assert ticket.request_json["configuration"] == {key: str(value) for key, value in configuration.item_ids.items()}
     assert not _rows(postgres_engine, case)["states"]
 
+    decisions = []
     assert build().poll_once()
     if buildup == "heavy":
         _, review_id = _pending_review(postgres_engine, owner_admin, case, api.owner)
         review = api.decide(booking, "owner", "approved")
         assert review["approval_id"] == str(review_id)
+        decisions.append(review_id)
         assert build().poll_once()
 
     waiting, offer = _waiting_offer(postgres_engine, build, case, price)
@@ -188,6 +193,15 @@ def test_joy_to_ticket_closure(
     api.decide(booking, "customer", decision, previous=item)  # Retry the original offer after closure.
     _assert_closed_once(postgres_engine, build, case, reason)
     _assert_final_offer(postgres_engine, case, offer, quote_status, decision)
+
+    # The HTTP client retries both confirmation and decisions, including after closure.
+    decisions.append(offer.Approval.id)
+    with Session(postgres_engine) as session:
+        deliveries = PgmqRepository(session, queue_config).read(queue_config.execution_queue)
+        messages = [item.message for item in sorted(deliveries, key=lambda item: item.message_id)]
+        assert all(message.ticket_id == case.ticket_id for message in messages)
+        assert messages[0].message_type == "ticket_created"
+        assert [message.approval_id for message in messages[1:]] == decisions
 
 
 @customer_decisions

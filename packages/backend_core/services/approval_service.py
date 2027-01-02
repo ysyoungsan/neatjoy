@@ -8,8 +8,10 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING, MessagingConfig
 from backend_core.db.models import Approval, Quote, Ticket
 from backend_core.repositories.approval import ApprovalConflict, ApprovalRepository
+from backend_core.repositories.pgmq import PgmqRepository
 from backend_core.repositories.quote import QuoteRepository
 from backend_core.repositories.step_input import StepInputRepository
 from backend_core.schemas.approval import PendingOwnerReview, PendingOwnerReviews, PendingQuote, PendingQuotes
@@ -17,6 +19,7 @@ from backend_core.schemas.booking import (
     BOOKING_REQUEST, BookingPreferences, BookingRequest, LegacyBookingRequest, OWNER_APPROVAL_HANDLER, OWNER_APPROVAL_OUTPUT,
 )
 from backend_core.schemas.conversation import PropertyOption
+from backend_core.schemas.queue_message import MESSAGE_SCHEMA_VERSION, ApprovalDecided
 from backend_core.schemas.state import JobProgress, StateData
 from backend_core.schemas.statuses import ApprovalDecision, ApprovalStatus
 
@@ -28,8 +31,9 @@ class ApprovalResult:
 
 
 class ApprovalService:
-    def __init__(self, session_factory: Callable[[], Session]):
+    def __init__(self, session_factory: Callable[[], Session], *, messaging: MessagingConfig = DEFAULT_MESSAGING):
         self._session_factory = session_factory
+        self._messaging = messaging
 
     @staticmethod
     def _approval_details(row) -> dict:
@@ -208,9 +212,8 @@ class ApprovalService:
         if decision not in get_args(ApprovalDecision):
             raise ValueError("Expected approved or declined")
 
-    @staticmethod
     def _record_decision(
-        session: Session, request: Approval, decision: ApprovalDecision, quote: Quote | None = None,
+        self, session: Session, request: Approval, decision: ApprovalDecision, quote: Quote | None = None,
     ) -> ApprovalResult:
         """Only the first response writes. The Worker applies it on resumption."""
         if request.decision != "pending":
@@ -226,4 +229,12 @@ class ApprovalService:
             raise ApprovalConflict("Approval is not open for a decision")
         request.decision = decision
         request.decided_at = now
+        session.flush()
+        PgmqRepository(session, self._messaging).send(
+            self._messaging.execution_queue,
+            ApprovalDecided(
+                schema_version=MESSAGE_SCHEMA_VERSION, message_type="approval_decided",
+                ticket_id=request.ticket_id, approval_id=request.id,
+            ),
+        )
         return ApprovalResult(request.id, decision)

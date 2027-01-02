@@ -1,7 +1,6 @@
 """Exercise the editable trial files with the real booking Workflow on disposable PostgreSQL."""
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -13,14 +12,13 @@ from backend_core.schemas.booking import BookingDraft, BookingRequest
 from backend_core.schemas.booking_rules import BookingRules
 from backend_core.services.pricing_service import PricingService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_booking_workflow import _confirm, _publish, _run
 from .test_input_registration import readers
 
 
 RULES = Path(__file__).resolve().parents[4] / "infra/local/booking-rules"
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 @pytest.fixture

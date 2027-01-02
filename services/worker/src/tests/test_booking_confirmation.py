@@ -1,14 +1,15 @@
 """Review, confirmation and retries through the same service used by Flask."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
+from backend_core.config import MessagingConfig
 from backend_core.db.models import Conversation, CustomerProperty, Job, Property, Ticket
 from backend_core.repositories.conversation import BookingRevisionConflict, ConversationClosed, ConversationRepository
 from backend_core.repositories.ticket import InactiveTicketType
@@ -17,6 +18,7 @@ from backend_core.schemas.conversation import BookingConfirmation
 from backend_core.services.booking_service import BookingUnavailable
 from backend_core.services.conversation_service import ConversationService
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_assessment_rules import assessment_data
 from .test_booking_configuration import booking_configuration
 from .test_booking_draft import draft_data
@@ -25,12 +27,10 @@ from .test_booking_workflow import _publish
 from .test_conversation_repositories import _customer, _saved_property
 from .test_pricing_rules import pricing_data
 from .test_service_rules import catalogue
-from .test_ticket import _configure
+from .test_ticket import _configure, _execution_messages
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 def _prepare(sessions, rules, draft):
@@ -93,6 +93,17 @@ def test_review_is_read_only_and_confirmation_pins_the_review_once(sessions, boo
         service.review_booking(chat, customer_id=customer)
     with pytest.raises(PermissionError):
         confirm(ticket_type_key=key, customer_id=_customer(sessions))
+
+
+def test_failed_publication_preserves_the_review_and_draft(sessions, booking_configuration, draft_data):
+    chat, customer, key = _prepare(sessions, booking_configuration, draft_data)
+    service = ConversationService(sessions, messaging=MessagingConfig(execution_queue="missing_queue"))
+    review = service.review_booking(chat, customer_id=customer)
+    with pytest.raises(ProgrammingError):
+        service.confirm_booking(chat, customer_id=customer, confirmation=_confirmation(review), ticket_type_key=key)
+    assert service.review_booking(chat, customer_id=customer) == review
+    with sessions() as session:
+        assert session.scalar(select(Ticket.id).where(Ticket.origin_conversation_id == chat)) is None
 
 
 def test_new_rules_or_property_switch_require_fresh_review(sessions, booking_configuration, draft_data):
@@ -162,4 +173,5 @@ def test_two_simultaneous_confirmations_create_one_ticket(fresh_postgres_engine,
     assert one.result() == two.result()
     with sessions() as session:
         assert session.scalars(select(Ticket.id)).all() == [one.result().ticket_id]
+        assert len(_execution_messages(session, one.result().ticket_id)) == 1
         assert session.get(Conversation, chat).booking_revision == 2

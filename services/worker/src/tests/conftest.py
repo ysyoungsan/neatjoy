@@ -8,6 +8,8 @@ from dotenv import dotenv_values
 from sqlalchemy import create_engine, text, URL
 from sqlalchemy.orm import Session
 
+from backend_core.config import DEFAULT_MESSAGING
+
 from .disposable_postgres import DisposablePostgres
 
 
@@ -33,7 +35,7 @@ def _local_app_url():
 
 
 @pytest.fixture(scope="session")
-def postgres_engine():
+def shared_postgres_engine():
     """A committed run always gets its own cluster, never the development DB."""
     isolated = (
         os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") == "1"
@@ -42,10 +44,31 @@ def postgres_engine():
     yield from _test_engine(disposable=isolated)
 
 
+@pytest.fixture(scope="session")
+def postgres_engine(shared_postgres_engine):
+    return shared_postgres_engine
+
+
 @pytest.fixture
-def fresh_postgres_engine():
+def queue_config():
+    """Override for custom queues or an unconfigured database."""
+    return DEFAULT_MESSAGING
+
+
+@pytest.fixture(scope="session")
+def require_pgmq(request):
+    """Probe the installed server once, before tests request their own fresh clusters."""
+    if not os.getenv("NEATJOY_TEST_POSTGRES_IMAGE"):
+        engine = request.getfixturevalue("shared_postgres_engine")
+        with engine.connect() as connection:
+            if not connection.scalar(text("SELECT EXISTS (SELECT FROM pg_extension WHERE extname = 'pgmq')")):
+                pytest.skip("Use the Supabase PostgreSQL test image for tests that publish messages")
+
+
+@pytest.fixture
+def fresh_postgres_engine(queue_config):
     """Isolate committed tests that depend on the complete set of Tickets or rule versions."""
-    yield from _test_engine(disposable=True)
+    yield from _test_engine(disposable=True, queue_config=queue_config)
 
 
 @pytest.fixture
@@ -59,10 +82,12 @@ def owner_admin(fresh_postgres_engine):
         migrator.dispose()
 
 
-def _test_engine(*, disposable):
+def _test_engine(*, disposable, queue_config=DEFAULT_MESSAGING):
     with (DisposablePostgres().app_url() if disposable else _local_app_url()) as database_url:
         if database_url.host != "127.0.0.1" or (not disposable and database_url.port != 55322):
             raise ValueError("Local PostgreSQL database required")
+        if disposable and queue_config is not None:
+            _setup_queues(database_url, queue_config)
         engine = create_engine(database_url)
 
         try:
@@ -76,6 +101,20 @@ def _test_engine(*, disposable):
             yield engine
         finally:
             engine.dispose()
+
+
+def _setup_queues(database_url, config):
+    from migrations.database.setup_pgmq import PgmqSetup
+
+    admin = create_engine(database_url.set(username="postgres"))
+    try:
+        if not os.getenv("NEATJOY_TEST_POSTGRES_IMAGE"):
+            with admin.connect() as connection:
+                if not connection.scalar(text("SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name='pgmq')")):
+                    return  # Plain PostgreSQL can still run tests that do not publish.
+        PgmqSetup(config).run(admin)
+    finally:
+        admin.dispose()
 
 
 @pytest.fixture

@@ -1,7 +1,6 @@
 """Run the configuration publisher only on fresh, disposable PostgreSQL clusters."""
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -22,6 +21,7 @@ from backend_core.services.booking_service import BookingService
 from backend_core.services.ticket_service import TicketService
 from setup_config import ConfigSetup
 
+from .disposable_postgres import DISPOSABLE_QUEUE_TESTS
 from .test_booking_request import booking_request
 from .test_booking_rules import _seed
 from .test_input_registration import _customer_property
@@ -30,9 +30,7 @@ from .test_trial_booking_rules import trial_draft
 from .test_worker_integration import build
 
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("NEATJOY_RUN_CONCURRENCY_TESTS") != "1", reason="Requires disposable PostgreSQL",
-)
+pytestmark = DISPOSABLE_QUEUE_TESTS
 
 
 @pytest.fixture

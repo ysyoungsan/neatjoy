@@ -8,12 +8,15 @@ from .state import RecordId
 from .workflow import Contract
 
 
+MESSAGE_SCHEMA_VERSION = 1
+
+
 class QueueMessage(Contract):
     """Common fields. Validate incoming messages with the destination queue's adapter."""
 
     model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
-    schema_version: int = Field(ge=1, le=1)
+    schema_version: int = Field(ge=MESSAGE_SCHEMA_VERSION, le=MESSAGE_SCHEMA_VERSION)
     message_type: str
     ticket_id: RecordId
 
